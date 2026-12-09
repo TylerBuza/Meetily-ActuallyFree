@@ -12,7 +12,6 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useConfig } from '@/contexts/ConfigContext';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
 
 type ModalName = 'languageSettings' | 'modelSelector' | 'errorAlert' | 'chunkDropWarning';
 
@@ -31,7 +30,6 @@ export function SettingsModals({ modals, messages, onClose }: SettingsModalsProp
     showConfidenceIndicator,
     toggleConfidenceIndicator,
   } = useConfig();
-  const { isRecording } = useRecordingState();
 
   return (
     <>
@@ -47,9 +45,12 @@ export function SettingsModals({ modals, messages, onClose }: SettingsModalsProp
           <LanguageSelection
             selectedLanguage={selectedLanguage}
             onLanguageChange={setSelectedLanguage}
-            disabled={isRecording}
-            provider={transcriptModelConfig.provider}
           />
+          {transcriptModelConfig.provider === 'parakeet' && (
+            <p className="text-xs text-af-text-3">
+              Parakeet always auto-detects spoken languages during live capture; this language setting applies to Whisper live transcription and post-call Whisper enhancement.
+            </p>
+          )}
           <DialogFooter>
             <Button onClick={() => onClose('languageSettings')}>Done</Button>
           </DialogFooter>

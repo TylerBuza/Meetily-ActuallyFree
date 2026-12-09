@@ -6,7 +6,9 @@
  * | Ask AI panel. The record card floats over the transcript column.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Copy, Globe, PanelRight } from 'lucide-react';
+import { LANGUAGES } from '@/constants/languages';
 import { cn } from '@/lib/utils';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -56,7 +58,7 @@ export function LiveSession({
     setMeetingTitle,
   } = useTranscripts();
   const { isRecording, isPaused } = useRecordingState();
-  const { transcriptModelConfig } = useConfig();
+  const { transcriptModelConfig, selectedLanguage } = useConfig();
   const { groupById } = useWorkspace();
   const { meetings } = useSidebar();
   const [pendingGroup, chooseGroup] = usePendingGroup();
@@ -70,6 +72,74 @@ export function LiveSession({
   const rootRef = useRef<HTMLDivElement>(null);
   const [narrow, setNarrow] = useState(false);
   const [overlayOpen, setOverlayOpen] = useState(false);
+  const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
+
+  const isParakeet = transcriptModelConfig.provider === 'parakeet';
+  const isAutoLanguage = isParakeet || selectedLanguage === 'auto' || selectedLanguage === 'auto-translate';
+
+  // Detect the spoken language from recent live transcript lines while in auto mode.
+  useEffect(() => {
+    if (!isAutoLanguage || transcripts.length === 0) {
+      setDetectedLanguage(null);
+      return;
+    }
+    let cancelled = false;
+    const recentTexts = transcripts
+      .slice(-20)
+      .map((line) => line.text.trim())
+      .filter(Boolean);
+    if (recentTexts.length === 0) return;
+
+    invoke<{ language: string | null }>('api_detect_transcript_summary_language', {
+      transcriptTexts: recentTexts,
+    })
+      .then((res) => {
+        if (!cancelled && res.language) {
+          setDetectedLanguage(res.language);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAutoLanguage, transcripts.length]);
+
+  const languageBadge = useMemo(() => {
+    const selectedName =
+      LANGUAGES.find((lang) => lang.code === selectedLanguage)?.name ?? selectedLanguage.toUpperCase();
+    const detectedUpper = detectedLanguage ? detectedLanguage.toUpperCase() : null;
+    const detectedName = detectedLanguage
+      ? (LANGUAGES.find((lang) => lang.code === detectedLanguage)?.name ?? detectedUpper)
+      : null;
+
+    if (isParakeet) {
+      return {
+        label: detectedUpper ? `Auto · ${detectedUpper}` : 'Auto',
+        hint: detectedName
+          ? `Live: Parakeet Auto (detected: ${detectedName}) · Post-call/Whisper: ${selectedName}`
+          : `Live: Parakeet Auto · Post-call/Whisper: ${selectedName}`,
+      };
+    }
+    if (selectedLanguage === 'auto-translate') {
+      return {
+        label: 'Auto → EN',
+        hint: 'Translating live transcript to English — click to change',
+      };
+    }
+    if (selectedLanguage === 'auto') {
+      return {
+        label: detectedUpper ? `Auto · ${detectedUpper}` : 'Auto',
+        hint: detectedName
+          ? `Transcription language: Auto (detected: ${detectedName}) — click to change`
+          : 'Transcription language: Auto — click to change',
+      };
+    }
+    return {
+      label: selectedLanguage.toUpperCase(),
+      hint: `Transcription language: ${selectedName} — click to change`,
+    };
+  }, [isParakeet, selectedLanguage, detectedLanguage]);
 
   useEffect(() => {
     const element = rootRef.current;
@@ -222,12 +292,12 @@ export function LiveSession({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1">
-              {transcriptModelConfig.provider === 'localWhisper' && (
-                <Button variant="ghost" size="sm" onClick={onLanguageSettings}>
-                  <Globe />
-                  Language
+              <Hint label={languageBadge.hint}>
+                <Button variant="ghost" size="sm" onClick={onLanguageSettings} className="gap-1.5 text-xs font-medium">
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>{languageBadge.label}</span>
                 </Button>
-              )}
+              </Hint>
               <Hint label="Copy transcript">
                 <Button variant="ghost" size="icon-sm" onClick={copyTranscript} disabled={transcripts.length === 0} aria-label="Copy transcript">
                   <Copy />
