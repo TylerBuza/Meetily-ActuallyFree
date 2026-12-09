@@ -150,33 +150,60 @@ fn is_self_process(name: &str) -> bool {
 }
 
 /// Scan the process list once and, if a (non-ignored) meeting app is present,
-/// return `(friendly_name, process_name)`.
+/// return `(friendly_name, process_name, active_media)`.
 ///
-/// On Windows, when CapabilityAccessManager reports mic/camera holders, we only
-/// alert if a *known* meeting app is among them. We never invent a name from a
-/// random exe (that produced the nonsense "Meetily meeting detected" toast when
-/// this app itself held the mic).
-fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, String, bool)> {
+/// - On Windows, when CapabilityAccessManager reports mic/camera holders, we
+///   only alert if a *known* meeting app is among them.
+/// - On macOS, Core Audio reports per-process microphone input and audio output
+///   (`kAudioProcessPropertyIsRunningInput` / `IsRunningOutput`). macOS requires
+///   active media instead of falling back to idle process names, so background
+///   apps like Microsoft Teams or Zoom updaters do not trigger false alerts.
+///   While a meeting is already active (`active_app == Some(...)`), active
+///   audio output on that same app also keeps the call alive if the user mutes
+///   their mic in an app that drops input capture on mute.
+fn scan_for_meeting_app(
+    settings: &MeetingDetectionSettings,
+    active_app: Option<&str>,
+) -> Option<(String, String, bool)> {
     use sysinfo::System;
 
     let mut sys = System::new();
     sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::new());
 
     #[cfg(windows)]
-    let (media_in_use, browser_meeting_pids) = (windows_media_in_use_exes(), windows_browser_meeting_pids());
-    #[cfg(not(windows))]
-    let (media_in_use, browser_meeting_pids) = (HashSet::new(), HashSet::<u32>::new());
+    let (media_in_use, browser_meeting_pids, require_active_media) = (
+        windows_media_in_use_exes(),
+        windows_browser_meeting_pids(),
+        false,
+    );
+    #[cfg(target_os = "macos")]
+    let (media_in_use, browser_meeting_pids, require_active_media) = (
+        macos_media_in_use_names(&sys, settings, active_app),
+        HashSet::<u32>::new(),
+        true,
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (media_in_use, browser_meeting_pids, require_active_media) = {
+        let _ = active_app;
+        (HashSet::new(), HashSet::<u32>::new(), false)
+    };
 
-    select_meeting_app(settings, media_in_use, sys.processes().values().map(|process| {
-        let name = process.name().to_string_lossy().to_lowercase();
-        let browser_meeting = is_browser(&name) && browser_meeting_pids.contains(&process.pid().as_u32());
-        (name, browser_meeting)
-    }))
+    select_meeting_app(
+        settings,
+        media_in_use,
+        require_active_media,
+        sys.processes().values().map(|process| {
+            let name = process.name().to_string_lossy().to_lowercase();
+            let browser_meeting = is_browser(&name) && browser_meeting_pids.contains(&process.pid().as_u32());
+            (name, browser_meeting)
+        }),
+    )
 }
 
 fn select_meeting_app(
     settings: &MeetingDetectionSettings,
     mut media_in_use: HashSet<String>,
+    require_active_media: bool,
     processes: impl Iterator<Item = (String, bool)>,
 ) -> Option<(String, String, bool)> {
     let ignored: Vec<String> = settings
@@ -197,13 +224,32 @@ fn select_meeting_app(
     // leases are normalized executable names (including packaged Teams); only
     // the actual holder may supply active_media to Labs auto-start.
     media_in_use.retain(|name| !is_skipped(name));
+    if require_active_media && media_in_use.is_empty() {
+        return None;
+    }
+
+    // Collect and pick deterministically so multi-process apps (e.g. Microsoft
+    // Teams on macOS with MSTeams + WebView + ModuleHost + agents) do not flip
+    // between process names across scans as sysinfo's HashMap order changes.
+    let mut best: Option<(String, String, bool)> = None;
+    let mut consider = |candidate: (String, String, bool)| {
+        let replace = match &best {
+            None => true,
+            Some(cur) => (!cur.2 && candidate.2) || (cur.2 == candidate.2 && (candidate.0.as_str(), candidate.1.as_str()) < (cur.0.as_str(), cur.1.as_str())),
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    };
+
     for (name, browser_meeting) in processes {
         let active_media = media_in_use.contains(&name);
-        if is_skipped(&name) || (!media_in_use.is_empty() && !active_media) {
+        if is_skipped(&name) || ((require_active_media || !media_in_use.is_empty()) && !active_media) {
             continue;
         }
         if active_media && browser_meeting {
-            return Some(("Browser meeting".into(), name, true));
+            consider(("Browser meeting".into(), name, true));
+            continue;
         }
         for keyword in &settings.meeting_apps {
             let kw = keyword.trim().to_lowercase();
@@ -211,11 +257,83 @@ fn select_meeting_app(
                 continue;
             }
             if process_matches_keyword(&name, &kw) {
-                return Some((friendly_name(&kw), name, active_media));
+                consider((friendly_name(&kw), name, active_media));
+                break;
             }
         }
     }
-    None
+    best
+}
+
+/// macOS: lowercase process names currently capturing microphone input via Core
+/// Audio (`kAudioProcessPropertyIsRunningInput`). If a meeting is already
+/// active (`active_app == Some(friendly)`), processes belonging to that same
+/// app that are actively playing audio (`kAudioProcessPropertyIsRunningOutput`)
+/// are also included so muting the microphone mid-call does not prematurely end
+/// detection while remote participants are still speaking.
+#[cfg(target_os = "macos")]
+fn macos_media_in_use_names(
+    sys: &sysinfo::System,
+    settings: &MeetingDetectionSettings,
+    active_app: Option<&str>,
+) -> HashSet<String> {
+    let Ok(processes) = cidre::core_audio::System::processes() else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for p in processes {
+        let running_in = p.is_running_input().unwrap_or(false);
+        let running_out = active_app.is_some() && p.is_running_output().unwrap_or(false);
+        if !running_in && !running_out {
+            continue;
+        }
+        let Ok(raw_pid) = p.pid() else { continue };
+        let Ok(pid) = u32::try_from(raw_pid) else { continue };
+        let Some(proc_info) = sys.process(sysinfo::Pid::from_u32(pid)) else { continue };
+        let name = proc_info.name().to_string_lossy().trim().to_lowercase();
+        if name.is_empty() || is_self_process(&name) {
+            continue;
+        }
+        if running_in {
+            out.insert(name);
+            continue;
+        }
+        // Output-only keep-alive: only keep the currently active meeting app
+        // alive, never start a new detection from notification chimes or media.
+        if let Some(expected_app) = active_app {
+            let bundle_id = p
+                .bundle_id()
+                .ok()
+                .map(|b| b.to_string().trim().to_lowercase())
+                .unwrap_or_default();
+            let matches_active = settings.meeting_apps.iter().any(|kw| {
+                let kw = kw.trim().to_lowercase();
+                !kw.is_empty()
+                    && friendly_name(&kw) == expected_app
+                    && (process_matches_keyword(&name, &kw)
+                        || (!bundle_id.is_empty() && process_matches_keyword(&bundle_id, &kw)))
+            });
+            if matches_active {
+                out.insert(name);
+            }
+        }
+    }
+    out
+}
+
+/// Whether two detections represent the same ongoing meeting (same friendly app
+/// and same active-media strength), even if a multi-process app like Microsoft
+/// Teams reports a different helper executable name on a later scan.
+fn is_same_detected_meeting(
+    previous: Option<&(String, String, bool)>,
+    friendly: &str,
+    active_media: bool,
+) -> bool {
+    matches!(
+        previous,
+        Some((prev_friendly, _, prev_active))
+            if prev_friendly == friendly && *prev_active == active_media
+    )
 }
 
 /// Windows: executables currently holding microphone or webcam via
@@ -324,7 +442,7 @@ fn process_matches_keyword(process_name: &str, keyword: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_self_process, process_matches_keyword};
+    use super::{is_same_detected_meeting, is_self_process, process_matches_keyword};
 
     #[test]
     fn ignored_holders_do_not_block_a_prompt_or_authorize_auto_start() {
@@ -332,6 +450,7 @@ mod tests {
         settings.ignored_apps = vec![" LGHub ".into()];
         let scan = |holders: &[&str]| super::select_meeting_app(
             &settings, holders.iter().map(|s| s.to_string()).collect(),
+            false,
             ["lghub_agent.exe", "ms-teams.exe"].into_iter().map(|s| (s.into(), false)),
         );
         let teams = |active| Some(("Microsoft Teams".into(), "ms-teams.exe".into(), active));
@@ -339,6 +458,70 @@ mod tests {
         assert_eq!(scan(&["lghub_agent.exe", "ms-teams.exe"]), teams(true));
         assert_eq!(scan(&["other-recorder.exe"]), None);
         assert_eq!(scan(&["ms-teams-updater.exe"]), None);
+    }
+
+    #[test]
+    fn macos_active_media_requirement_ignores_idle_teams_processes() {
+        let settings = super::MeetingDetectionSettings::default();
+        let idle_teams = [
+            "msteams",
+            "microsoft teams webview",
+            "microsoft teams modulehost",
+            "com.microsoft.teams2.agent",
+            "teamswidgetextension",
+        ];
+        // Idle Teams with no active Core Audio input must not trigger.
+        let detected = super::select_meeting_app(
+            &settings,
+            Default::default(),
+            true,
+            idle_teams.into_iter().map(|s| (s.into(), false)),
+        );
+        assert_eq!(detected, None);
+
+        // Meetily itself holding the mic must not trigger either.
+        let self_only = super::select_meeting_app(
+            &settings,
+            ["meetily".to_string()].into_iter().collect(),
+            true,
+            idle_teams.into_iter().map(|s| (s.into(), false)),
+        );
+        assert_eq!(self_only, None);
+
+        // Once a Teams helper actively captures the mic, detection fires with active_media=true.
+        let in_call = super::select_meeting_app(
+            &settings,
+            ["microsoft teams webview".to_string()].into_iter().collect(),
+            true,
+            idle_teams.into_iter().map(|s| (s.into(), false)),
+        );
+        assert_eq!(
+            in_call,
+            Some(("Microsoft Teams".into(), "microsoft teams webview".into(), true))
+        );
+    }
+
+    #[test]
+    fn multi_process_selection_is_deterministic_and_deduplicated_by_app() {
+        let settings = super::MeetingDetectionSettings::default();
+        let order_a = ["msteams", "microsoft teams webview", "com.microsoft.teams2.agent"];
+        let order_b = ["com.microsoft.teams2.agent", "msteams", "microsoft teams webview"];
+        let res_a = super::select_meeting_app(
+            &settings,
+            Default::default(),
+            false,
+            order_a.into_iter().map(|s| (s.into(), false)),
+        );
+        let res_b = super::select_meeting_app(
+            &settings,
+            Default::default(),
+            false,
+            order_b.into_iter().map(|s| (s.into(), false)),
+        );
+        assert_eq!(res_a, res_b);
+        assert!(is_same_detected_meeting(res_a.as_ref(), "Microsoft Teams", false));
+        assert!(!is_same_detected_meeting(res_a.as_ref(), "Microsoft Teams", true));
+        assert!(!is_same_detected_meeting(res_a.as_ref(), "Zoom", false));
     }
 
     #[test]
@@ -412,7 +595,12 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
             }
 
             let scan_settings = current.clone();
-            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_app(&scan_settings)).await {
+            let active_app = alerted.as_ref().map(|(friendly, _, _)| friendly.clone());
+            let scan = match tokio::task::spawn_blocking(move || {
+                scan_for_meeting_app(&scan_settings, active_app.as_deref())
+            })
+            .await
+            {
                 Ok(scan) => scan,
                 Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
             };
@@ -420,13 +608,13 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
             // A process-only fallback must not keep a formerly active meeting
             // alive after its microphone lease ends while the app stays open.
             let scan = match (alerted.as_ref(), scan) {
-                (Some((_, process, true)), Some((_, candidate, false))) if process == &candidate => None,
+                (Some((prev_app, _, true)), Some((cand_app, _, false))) if prev_app == &cand_app => None,
                 (_, other) => other,
             };
             match scan {
                 Some((friendly, process, active_media)) => {
                     missing_since = None;
-                    if alerted.as_ref() != Some(&(friendly.clone(), process.clone(), active_media)) {
+                    if !is_same_detected_meeting(alerted.as_ref(), &friendly, active_media) {
                         alerted = Some((friendly.clone(), process.clone(), active_media));
                         log::info!("🔔 Meeting app detected: {} ({})", friendly, process);
                         let _ = app.emit(
