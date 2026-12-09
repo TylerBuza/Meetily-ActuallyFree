@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { RecordingSettings } from '@/components/RecordingSettings';
 import { TranscriptSettings } from '@/components/TranscriptSettings';
+import { LanguageSelection } from '@/components/LanguageSelection';
 import { DiarizationSettings } from '@/components/DiarizationSettings';
 import { SummaryModelSettings } from '@/components/SummaryModelSettings';
 import { MeetingDetectionSettings } from '@/components/MeetingDetectionSettings';
@@ -30,7 +31,7 @@ type SectionId = 'general' | 'recording' | 'transcription' | 'summaries' | 'dete
 const SECTIONS: Array<{ id: SectionId; label: string; hint: string; description: string; icon: LucideIcon }> = [
   { id: 'general', label: 'General', hint: 'Theme, name, notifications', description: 'How Meetily looks, what it calls you, and where it keeps your files.', icon: Settings2 },
   { id: 'recording', label: 'Recording', hint: 'Saving, computer audio', description: 'How recordings are saved, and which computer audio they capture.', icon: Mic },
-  { id: 'transcription', label: 'Transcription', hint: 'Speech models, speakers', description: 'The speech models that write the transcript, and telling voices apart.', icon: AudioLines },
+  { id: 'transcription', label: 'Transcription', hint: 'Speech models, language, speakers', description: 'The speech models that write the transcript, and telling voices apart.', icon: AudioLines },
   { id: 'summaries', label: 'Summaries', hint: 'Model, language', description: 'Which AI model writes summaries and answers Ask AI, and in what language.', icon: Sparkles },
   { id: 'detection', label: 'Meeting detection', hint: 'Prompt to record', description: 'Get a prompt to record when a call starts in another app.', icon: Radar },
   { id: 'local', label: 'Local AI', hint: 'Runtime status', description: 'The on-device engines that run transcription and summaries.', icon: Cpu },
@@ -76,7 +77,7 @@ function SettingsInner() {
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
-  const { transcriptModelConfig, setTranscriptModelConfig } = useConfig();
+  const { transcriptModelConfig, setTranscriptModelConfig, selectedLanguage, setSelectedLanguage } = useConfig();
   const [active, setActive] = useState<SectionId>('general');
 
   useEffect(() => {
@@ -161,6 +162,17 @@ function SettingsInner() {
             {active === 'transcription' && (
               <>
                 <TranscriptSettings transcriptModelConfig={transcriptModelConfig} setTranscriptModelConfig={setTranscriptModelConfig} />
+                <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
+                  <LanguageSelection
+                    selectedLanguage={selectedLanguage}
+                    onLanguageChange={setSelectedLanguage}
+                  />
+                  {transcriptModelConfig.provider === 'parakeet' && (
+                    <p className="mt-3 text-xs text-af-text-3">
+                      Parakeet always auto-detects spoken languages during live capture; this language setting applies to Whisper live transcription and post-call Whisper enhancement.
+                    </p>
+                  )}
+                </div>
                 <DiarizationSettings />
                 <OptionalModelDownloads allowUninstall />
               </>
