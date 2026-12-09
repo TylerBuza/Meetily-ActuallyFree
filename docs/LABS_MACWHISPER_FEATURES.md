@@ -40,11 +40,25 @@ Windows browser meeting window titles alongside the existing process and
 NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
 generation prevents duplicate loops after settings changes. The detector emits
 `meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
-missing signals. Labs auto-start acts only on an active Windows media lease;
-process-only detection still prompts. The frontend stores ownership only after
+missing signals. Labs auto-start acts only on an active media signal (a Windows
+media lease, or Core Audio microphone input on macOS);
+process-only detection still prompts on Windows and Linux. The frontend stores ownership only after
 a successful start and runs the usual stop/save workflow only for an owned
 recording. Enabling Labs meeting automation also enables the existing Detection
 monitor; switching Labs off leaves ordinary detection prompts available.
+
+macOS: Core Audio's per-process `kAudioProcessPropertyIsRunningInput`
+(`macos_media_in_use_names`) supplies the active-media signal, and macOS
+requires active media instead of falling back to idle process names (which
+previously fired repeatedly every poll interval on multi-process idle apps such
+as Microsoft Teams because `sysinfo`'s `HashMap` order varies across scans).
+While a meeting is already active, `kAudioProcessPropertyIsRunningOutput` on a
+process belonging to that same app keeps the call alive if the app stops
+capturing microphone input while muted, without allowing output-only audio
+(notification chimes, media playback) to start a new detection. Candidate
+selection in `select_meeting_app` is now deterministic across all platforms and
+`start_monitor` deduplicates ongoing alerts by `(friendly_name, active_media)`
+while keeping the initial matched `process` name for `meeting-ended`.
 
 Windows [#76](https://github.com/TylerBuza/Meetily-ActuallyFree/issues/76):
 the ignore list applies to active mic/camera holders as well as running processes.
@@ -59,7 +73,9 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
 used. Browser PIDs can contain unrelated tabs, and process capture settings are
 independently selected by the user. The detector does not yet meter WASAPI
 sessions or distinguish a muted live call from an idle app with an open media
-lease. macOS and Linux have no active-media automation signal here. A detection
+lease on Windows. Linux still has no active-media automation signal here; on
+macOS, Core Audio camera state is not observed and an app that drops both input
+and output while muted in a silent call would still end after 45 seconds. A detection
 event is not proof a meeting is underway; users should test the Labs action
 against their conferencing apps before relying on it.
 
