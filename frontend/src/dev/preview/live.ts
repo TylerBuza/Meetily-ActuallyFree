@@ -84,8 +84,8 @@ export function handleLiveCommand(cmd: string, args: Record<string, any>): unkno
         pausedAt: 0,
         pausedTotal: 0,
         meetingName: args.meetingName ?? args.meeting_name ?? null,
-        micMuted: false,
-        systemMuted: false,
+        micMuted: args.initialMutes?.microphone ?? false,
+        systemMuted: args.initialMutes?.system ?? false,
         lines: [],
       });
       let index = 0;
@@ -117,7 +117,7 @@ export function handleLiveCommand(cmd: string, args: Record<string, any>): unkno
           duration: 2.4,
         });
       }, 2600);
-      setTimeout(() => void emit('recording-started'), 50);
+      setTimeout(() => void emit('recording-started', liveRecordingState()), 50);
       return null;
     }
     case 'pause_recording':
@@ -147,6 +147,7 @@ export function handleLiveCommand(cmd: string, args: Record<string, any>): unkno
       live.timer = null;
       live.recording = false;
       live.paused = false;
+      live.micMuted = live.systemMuted = false;
       const folder = `/preview/live-${Date.now()}`;
       setTimeout(() => {
         void emit('recording-stopped', { message: 'stopped', folder_path: folder, meeting_name: live.meetingName });

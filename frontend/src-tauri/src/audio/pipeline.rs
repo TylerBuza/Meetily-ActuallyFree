@@ -2155,6 +2155,39 @@ mod ring_buffer_tests {
     }
 
     #[test]
+    fn initial_mutes_apply_to_first_source_blocks_and_reset_after_cleanup() {
+        use super::super::recording_state::InitialMutes;
+
+        let state = RecordingState::new();
+        for (microphone, system) in [(true, false), (false, true), (true, true), (false, false)] {
+            state.start_recording_with_mutes(InitialMutes { microphone, system }).unwrap();
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            state.set_audio_sender(sender);
+            for (source, kind, muted) in [
+                (DeviceType::Microphone, AudioDeviceType::Input, microphone),
+                (DeviceType::System, AudioDeviceType::Output, system),
+            ] {
+                let device = Arc::new(AudioDevice::new("Fixture".into(), kind));
+                let capture = AudioCapture::new(device, state.clone(), 48_000, 1, source.clone(), None);
+                // No UI event or follow-up mute command has run yet.
+                capture.process_audio_data_at(&[0.25; 1_024], 1_024.0 / 48_000.0, false);
+                let first = receiver.try_recv().unwrap();
+                assert_eq!(first.device_type, source);
+                assert_eq!(first.data.len(), 1_024);
+                assert_eq!(first.data.iter().all(|sample| *sample == 0.0), muted);
+            }
+            state.set_microphone_muted(!microphone);
+            assert_eq!(state.is_system_audio_muted(), system);
+            state.set_system_audio_muted(!system);
+            assert_eq!(state.is_microphone_muted(), !microphone);
+            state.cleanup();
+            assert!(!state.is_microphone_muted() && !state.is_system_audio_muted());
+        }
+        state.start_recording().unwrap();
+        assert!(!state.is_microphone_muted() && !state.is_system_audio_muted());
+    }
+
+    #[test]
     fn muted_microphone_capture_sends_aligned_silence() {
         let state = RecordingState::new();
         state.start_recording().unwrap();

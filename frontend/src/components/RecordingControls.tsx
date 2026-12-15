@@ -24,7 +24,8 @@ import { ChevronDown, Layers, Minimize2, Mic, Pause, Play, Square } from 'lucide
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import Analytics from '@/lib/analytics';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
+import type { InitialMutes } from '@/services/recordingService';
 import { useConfig } from '@/contexts/ConfigContext';
 import { usePlatform } from '@/hooks/usePlatform';
 import { usePendingGroup } from '@/hooks/usePendingGroup';
@@ -44,6 +45,8 @@ interface RecordingControlsProps {
   isRecording: boolean;
   onRecordingStop: (callApi?: boolean) => void;
   onRecordingStart: () => Promise<void> | void;
+  idleMutes: InitialMutes;
+  onToggleIdleMute: (source: keyof InitialMutes) => void;
   onTranscriptionError?: (message: string) => void;
   /** Called the moment Stop is pressed. */
   onStopInitiated?: () => void;
@@ -87,6 +90,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   isRecording,
   onRecordingStop,
   onRecordingStart,
+  idleMutes,
+  onToggleIdleMute,
   onTranscriptionError,
   onStopInitiated,
   isRecordingDisabled,
@@ -114,12 +119,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const saveChain = useRef(Promise.resolve());
   const gainTimer = useRef<number | null>(null);
   const pendingGain = useRef<{ which: 'mic' | 'system'; value: number } | null>(null);
-  // Mutes chosen before recording apply the moment it starts.
-  const [idleMicMuted, setIdleMicMuted] = useState(false);
-  const [idleSystemMuted, setIdleSystemMuted] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
-  const [isStarting, setIsStarting] = useState(false);
+  const [startingHere, setStartingHere] = useState(false);
+  const isStarting = startingHere || recordingState.status === RecordingStatus.STARTING;
   const [isStopping, setIsStopping] = useState(false);
   const [isPausing, setIsPausing] = useState(false);
   const [isResuming, setIsResuming] = useState(false);
@@ -248,28 +251,15 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     if (isStarting) setOpenLane(null);
   }, [isStarting]);
 
-  const wasRecording = useRef(false);
-  useEffect(() => {
-    if (isRecording && !wasRecording.current) {
-      if (idleMicMuted) void invoke('set_microphone_muted', { muted: true }).catch(() => undefined);
-      if (idleSystemMuted) void invoke('set_system_audio_muted', { muted: true }).catch(() => undefined);
-    }
-    if (!isRecording && wasRecording.current) {
-      setIdleMicMuted(false);
-      setIdleSystemMuted(false);
-    }
-    wasRecording.current = isRecording;
-  }, [idleMicMuted, idleSystemMuted, isRecording]);
-
   const handleStartRecording = useCallback(async () => {
     if (isStarting) return;
     // Busy for the whole start sequence; loading the model can take a while.
-    setIsStarting(true);
+    setStartingHere(true);
     await invoke('stop_audio_level_monitoring').catch(() => undefined);
     try {
       await onRecordingStart();
     } finally {
-      setIsStarting(false);
+      setStartingHere(false);
     }
   }, [onRecordingStart, isStarting]);
 
@@ -544,11 +534,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             onGainLive={(value) => scheduleGain('mic', value, false)}
             onGainCommit={(value) => scheduleGain('mic', value, true)}
             live={isRecording}
-            muted={isRecording ? isMicrophoneMuted : idleMicMuted}
+            muted={isRecording ? isMicrophoneMuted : idleMutes.microphone}
             meterActive={isRecording && !isPaused && !isMicrophoneMuted}
             onMute={() => {
               if (isRecording) void handleMicrophoneMute();
-              else setIdleMicMuted((current) => !current);
+              else onToggleIdleMute('microphone');
             }}
           />
           <RecordingVoiceLane
@@ -569,11 +559,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             source={appAudioSupported ? <AppAudioSource choice={appAudio} variant="compact" live={isRecording} /> : undefined}
             hideDevice={onlyChosenApps}
             live={isRecording}
-            muted={isRecording ? isSystemAudioMuted : idleSystemMuted}
+            muted={isRecording ? isSystemAudioMuted : idleMutes.system}
             meterActive={isRecording && !isPaused && !isSystemAudioMuted}
             onMute={() => {
               if (isRecording) void handleSystemAudioMute();
-              else setIdleSystemMuted((current) => !current);
+              else onToggleIdleMute('system');
             }}
           />
         </div>

@@ -72,6 +72,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  // A mount read or poll can belong to the session before a native Start/Stop.
+  const eventRevision = useRef(0);
 
   // NEW: Status setter with logging
   const setStatus = useCallback((status: RecordingStatus, message?: string) => {
@@ -90,7 +92,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
    */
   const syncWithBackend = async () => {
     try {
+      const revision = eventRevision.current;
       const backendState = await recordingService.getRecordingState();
+      if (revision !== eventRevision.current) return;
 
       setState(prev => ({
         ...prev,
@@ -143,14 +147,15 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     const setupListeners = async () => {
       try {
         // Recording started
-        const unlistenStarted = await recordingService.onRecordingStarted(() => {
+        const unlistenStarted = await recordingService.onRecordingStarted((payload) => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Recording started event');
           setState(prev => ({
             ...prev,
             isRecording: true,
             isPaused: false,
-            isMicrophoneMuted: false,
-            isSystemAudioMuted: false,
+            isMicrophoneMuted: payload.is_microphone_muted,
+            isSystemAudioMuted: payload.is_system_audio_muted,
             isActive: true,
             status: RecordingStatus.RECORDING,  // NEW: Set status to RECORDING
           }));
@@ -160,6 +165,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
         // Recording stopped
         const unlistenStopped = await recordingService.onRecordingStopped((payload) => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Recording stopped event:', payload);
           setState(prev => {
             // Set status to STOPPING if not already in stop flow

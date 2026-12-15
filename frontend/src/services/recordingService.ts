@@ -31,6 +31,13 @@ export interface AudioMuteChangedPayload {
   muted: boolean;
 }
 
+export interface InitialMutes {
+  microphone: boolean;
+  system: boolean;
+}
+
+type RecordingStartedPayload = Pick<RecordingState, 'is_microphone_muted' | 'is_system_audio_muted'>;
+
 /**
  * Recording Service
  * Singleton service for managing recording lifecycle operations
@@ -78,12 +85,14 @@ export class RecordingService {
   async startRecordingWithDevices(
     micDeviceName: string | null,
     systemDeviceName: string | null,
-    meetingName: string
+    meetingName: string,
+    initialMutes?: InitialMutes
   ): Promise<void> {
     return invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
-      meetingName
+      meetingName,
+      ...(initialMutes && { initialMutes }),
     });
   }
 
@@ -131,8 +140,8 @@ export class RecordingService {
    * @param callback - Function to call when recording starts
    * @returns Promise that resolves to unlisten function
    */
-  async onRecordingStarted(callback: () => void): Promise<UnlistenFn> {
-    return listen('recording-started', callback);
+  async onRecordingStarted(callback: (payload: RecordingStartedPayload) => void): Promise<UnlistenFn> {
+    return listen<RecordingStartedPayload>('recording-started', (event) => callback(event.payload));
   }
 
   /**

@@ -1,5 +1,7 @@
 # Recording callback continuity — issue #40
 
+For the first block of a new session, see [Capture startup](CAPTURE_STARTUP.md).
+
 ## Windows/shared-mixer follow-up — issue #42 (2026-10-01)
 
 Fernando also reported v0.2.18 Windows 11 microphone gaps: exact digital silence

@@ -40,7 +40,7 @@ export default function Home() {
   const { setIsMeetingActive, refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
   const { isRecordingDisabled, setIsRecordingDisabled } = useRecordingStateSync(isRecording, setIsRecordingState, setIsMeetingActive);
-  const { handleRecordingStart } = useRecordingStart(isRecording, setIsRecordingState, showModal);
+  const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart(isRecording, setIsRecordingState, showModal);
   const { handleRecordingStop, setIsStopping } = useRecordingStop(setIsRecordingState, setIsRecordingDisabled);
 
   const {
@@ -159,6 +159,8 @@ export default function Home() {
               isRecording={recordingState.isRecording}
               onRecordingStop={(callApi = true) => handleRecordingStop(callApi)}
               onRecordingStart={handleRecordingStart}
+              idleMutes={idleMutes}
+              onToggleIdleMute={toggleIdleMute}
               onStopInitiated={() => setIsStopping(true)}
               onTranscriptionError={(message) => showModal('errorAlert', message)}
               isRecordingDisabled={isRecordingDisabled}

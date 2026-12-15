@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
 use super::{
+    recording_state::InitialMutes,
     get_device_and_config,
     parse_audio_device,
     default_input_device,   // Get default microphone
@@ -231,23 +232,25 @@ pub struct TranscriptionStatus {
 
 /// Start recording with default devices
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    start_recording_with_meeting_name(app, None).await
+    start_recording_with_meeting_name(app, None, InitialMutes::default()).await
 }
 
 /// Start recording with default devices and optional meeting name
 pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     track(
         Stage::RecordingStart,
-        start_recording_with_meeting_name_inner(app, meeting_name),
+        start_recording_with_meeting_name_inner(app, meeting_name, initial_mutes),
     ).await
 }
 
 async fn start_recording_with_meeting_name_inner<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     info!(
         "Starting recording with default devices, meeting: {:?}",
@@ -478,7 +481,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     #[cfg(target_os = "windows")]
     let resolved_system_device_name = system_device.as_ref().map(|device| device.name.clone());
     let transcription_receiver = track(Stage::CaptureStart, manager
-        .start_recording(microphone_device, system_device, auto_save, Some(level_sender)))
+        .start_recording_with_mutes(microphone_device, system_device, auto_save, Some(level_sender), initial_mutes))
         .await
         .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(&app, error) })?;
 
@@ -566,6 +569,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     // Emit success event
     if let Err(error) = app.emit("recording-started", serde_json::json!({
         "message": "Recording started successfully with parallel processing",
+        "is_microphone_muted": initial_mutes.microphone,
+        "is_system_audio_muted": initial_mutes.system,
         "devices": ["Default Microphone", "Default System Audio"],
         "workers": 3
     })) {
@@ -587,7 +592,7 @@ pub async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None).await
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, InitialMutes::default()).await
 }
 
 /// Start recording with specific devices and optional meeting name
@@ -596,10 +601,11 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     track(
         Stage::RecordingStart,
-        start_recording_with_devices_and_meeting_inner(app, mic_device_name, system_device_name, meeting_name),
+        start_recording_with_devices_and_meeting_inner(app, mic_device_name, system_device_name, meeting_name, initial_mutes),
     ).await
 }
 
@@ -608,6 +614,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
+    initial_mutes: InitialMutes,
 ) -> Result<(), String> {
     info!(
         "Starting recording with specific devices: mic={:?}, system={:?}, meeting={:?}",
@@ -754,7 +761,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     #[cfg(target_os = "windows")]
     let resolved_system_device_name = system_device.as_ref().map(|device| device.name.clone());
     let transcription_receiver = track(Stage::CaptureStart, manager
-        .start_recording(mic_device, system_device, auto_save, Some(level_sender)))
+        .start_recording_with_mutes(mic_device, system_device, auto_save, Some(level_sender), initial_mutes))
         .await
         .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(&app, error) })?;
 
@@ -840,6 +847,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     // Emit success event
     if let Err(error) = app.emit("recording-started", serde_json::json!({
         "message": "Recording started with custom devices and parallel processing",
+        "is_microphone_muted": initial_mutes.microphone,
+        "is_system_audio_muted": initial_mutes.system,
         "devices": [
             mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
             system_device_name.unwrap_or_else(|| "Default System Audio".to_string())

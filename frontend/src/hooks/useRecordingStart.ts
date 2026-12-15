@@ -5,7 +5,7 @@ import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
-import { recordingService } from '@/services/recordingService';
+import { recordingService, type InitialMutes } from '@/services/recordingService';
 import { configService } from '@/services/configService';
 import { readPendingGroup } from '@/lib/groups';
 import { automaticTitle, beginLiveSession } from '@/lib/live-session';
@@ -19,7 +19,11 @@ import { describeStartError } from '@/lib/recording-start-errors';
 interface UseRecordingStartReturn {
   handleRecordingStart: () => Promise<void>;
   isAutoStarting: boolean;
+  idleMutes: InitialMutes;
+  toggleIdleMute: (source: keyof InitialMutes) => void;
 }
+
+const UNMUTED: InitialMutes = { microphone: false, system: false };
 
 type StartSource = 'home_page' | 'sidebar_auto' | 'sidebar_direct';
 
@@ -42,7 +46,17 @@ export function useRecordingStart(
   const { clearTranscripts, setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive, meetings } = useSidebar();
   const { selectedDevices, ensureLanguageReady } = useConfig();
-  const { setStatus } = useRecordingState();
+  const { setStatus, isRecording: live } = useRecordingState();
+
+  // All launch routes use this recorder's choices. Keep them for a failed
+  // attempt; once native capture starts, live mute state belongs to Rust.
+  const [idleMutes, setIdleMutes] = useState(UNMUTED);
+  const toggleIdleMute = (source: keyof InitialMutes) => {
+    setIdleMutes(current => ({ ...current, [source]: !current[source] }));
+  };
+  useEffect(() => {
+    if (live) setIdleMutes(UNMUTED);
+  }, [live]);
 
   const markRecordingStarted = useCallback((requestedAt: number) => {
     try {
@@ -184,7 +198,8 @@ export function useRecordingStart(
       await recordingService.startRecordingWithDevices(
         selectedDevices?.micDevice || null,
         selectedDevices?.systemDevice || null,
-        title
+        title,
+        idleMutes
       );
 
       // RECORDING status itself arrives from Rust via RecordingStateContext.
@@ -226,6 +241,7 @@ export function useRecordingStart(
     setMeetingTitle,
     setStatus,
     selectedDevices,
+    idleMutes,
     setIsRecording,
     clearTranscripts,
     setIsMeetingActive,
@@ -265,5 +281,7 @@ export function useRecordingStart(
   return {
     handleRecordingStart,
     isAutoStarting,
+    idleMutes,
+    toggleIdleMute,
   };
 }

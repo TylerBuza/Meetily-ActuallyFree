@@ -10,7 +10,7 @@ use super::devices::get_safe_recording_devices_macos;
 
 #[cfg(not(target_os = "macos"))]
 use super::devices::{default_input_device, default_output_device};
-use super::recording_state::{RecordingState, AudioChunk, DeviceType as RecordingDeviceType};
+use super::recording_state::{InitialMutes, RecordingState, AudioChunk, DeviceType as RecordingDeviceType};
 use super::pipeline::AudioPipelineManager;
 use super::stream::AudioStreamManager;
 use super::recording_saver::RecordingSaver;
@@ -71,6 +71,19 @@ impl RecordingManager {
         auto_save: bool,
         level_sender: Option<mpsc::UnboundedSender<super::pipeline::AudioLevels>>,
     ) -> Result<mpsc::UnboundedReceiver<AudioChunk>> {
+        self.start_recording_with_mutes(
+            microphone_device, system_device, auto_save, level_sender, InitialMutes::default(),
+        ).await
+    }
+
+    pub async fn start_recording_with_mutes(
+        &mut self,
+        microphone_device: Option<Arc<AudioDevice>>,
+        system_device: Option<Arc<AudioDevice>>,
+        auto_save: bool,
+        level_sender: Option<mpsc::UnboundedSender<super::pipeline::AudioLevels>>,
+        initial_mutes: InitialMutes,
+    ) -> Result<mpsc::UnboundedReceiver<AudioChunk>> {
         info!("Starting recording manager (auto_save: {})", auto_save);
         anyhow::ensure!(!self.per_app_enabled || !self.per_app_targets.is_empty(),
             "Choose at least one application to record, or explicitly select all computer audio.");
@@ -79,7 +92,7 @@ impl RecordingManager {
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel::<AudioChunk>();
 
         // Start recording state first
-        self.state.start_recording()?;
+        self.state.start_recording_with_mutes(initial_mutes)?;
 
         // Get device information for adaptive mixing
         // The pipeline uses device kind (Bluetooth vs Wired) to apply adaptive buffering:

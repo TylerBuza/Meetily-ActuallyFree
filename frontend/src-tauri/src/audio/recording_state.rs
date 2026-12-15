@@ -7,6 +7,13 @@ use anyhow::Result;
 use super::devices::AudioDevice;
 use super::buffer_pool::AudioBufferPool;
 
+/// One start request, independent of saved device and application choices.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+pub struct InitialMutes {
+    pub microphone: bool,
+    pub system: bool,
+}
+
 /// Device type for audio chunks
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeviceType {
@@ -192,14 +199,19 @@ impl RecordingState {
 
     // Recording control
     pub fn start_recording(&self) -> Result<()> {
+        self.start_recording_with_mutes(InitialMutes::default())
+    }
+
+    pub fn start_recording_with_mutes(&self, mutes: InitialMutes) -> Result<()> {
         {
             let mut clock = self.clock.lock().unwrap();
             *clock = RecordingClock { start: Some(Instant::now()), ..Default::default() };
             self.is_paused.store(false, Ordering::SeqCst);
+            // Publish both choices before callbacks can observe a live session.
+            self.set_microphone_muted(mutes.microphone);
+            self.set_system_audio_muted(mutes.system);
             self.is_recording.store(true, Ordering::SeqCst);
         }
-        self.microphone_muted.store(false, Ordering::SeqCst);
-        self.system_audio_muted.store(false, Ordering::SeqCst);
         self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = None;
