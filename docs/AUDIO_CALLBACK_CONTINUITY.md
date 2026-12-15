@@ -363,3 +363,17 @@ stopped its replacement and a failed switch lost the final 20 ms on the other
 lane. The replay now delivers all 960 resampled frames before the fatal callback.
 It also checks active errors, rollback, retry rejection and cleanup failures.
 Physical switching, device-driver timing and saved-file playback remain untested.
+
+On Windows, CPAL 0.15.3 `play()` queues a command; the WASAPI thread calls
+`IAudioClient::Start` later. A replacement microphone (including rollback)
+stays in the opening state until its first nonempty packet, even if every
+sample is zero. The callback signals before pause/mute processing. An error or
+two seconds without confirmation sends the attempt through bounded Stop and
+rollback. The `live_reconnect_tests::wasapi_` cases cover delayed errors, a
+silent microphone, and idle loopback. Before the fix the delayed error published
+the failed mic and lost 960/960 retained frames; the replay now preserves them.
+
+This check is specific to microphone switches. A healthy Windows output loopback
+may deliver **no** packets until playback. CPAL exposes no positive `Start`
+acknowledgement for that case; delayed output-start failure can still arrive as
+a live error. Initial recording startup also retains its existing behavior.
