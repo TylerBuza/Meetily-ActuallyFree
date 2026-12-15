@@ -35,3 +35,16 @@ existing meeting/transcript records, models and preferences were verified after
 the upgrade. The app was reopened without debugging flags. The correction is
 installed locally, not a published release; no live provider title-quality test
 was performed during this qualification.
+
+## HTTP failures before summary completion (#78)
+
+`summary/llm_client.rs::generate_summary` passes the existing 300-second limit
+to `send_summary_request`. The same duration sets reqwest's deadline and supplies
+the timeout message, including while reading JSON or a provider error body.
+An HTTP 504 with a readable response remains a provider error. Cancellation and
+failed requests do not produce a completed summary or generated title.
+
+`cargo test -p meetily --lib summary::llm_client::http_tests` uses loopback HTTP
+with a two-second deadline, stalled headers and bodies, cancellation, malformed
+responses and a gateway error. It does not exercise live providers, local
+inference or the CLI. The HTTP limit remains fixed.
