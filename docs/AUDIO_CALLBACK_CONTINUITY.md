@@ -320,5 +320,24 @@ In a synthetic replay of the `b32023b` queue and batch code, a 384-sample muted
 packet followed by 640 audible samples exposed **384/384** muted samples at
 48 kHz after unmute. Native filter `queued_system_mute` checks the actual ring
 with startup and live mutes, a partially consumed packet, audible suffixes,
-pressure and the probe path. These are callback-boundary checks; they cannot
-date samples still buffered in the OS or qualify hardware capture.
+pressure and the probe path.
+
+On Windows `capture/per_app.rs::read_loopback_packet` checks mute on each
+successful WASAPI packet read, before conversion. Muted and driver-silent
+packets leave the same reusable interleaved buffer filled with zeros. A single
+running target feeds `AudioCapture` directly. With multiple targets the zeros
+enter the existing per-app queues before the 10 ms mixer tick. The new mute
+check adds one atomic read per packet, no extra queue, lock or worker.
+
+In the same pre-fix replay, two startup-muted stereo packets (0.125 and 0.5)
+drained after unmute yielded **480/480** nonzero mono frames at 0.625. On
+Windows `queued_system_mute` also exercises packet preparation, both queues,
+mixing and `AudioCapture`: 480 silent startup frames, 137 audible frames then
+343 silent ones, different mute decisions across apps in one tick, and a
+mute arriving after capture.
+
+These synthetic tests ran in an isolated Windows Rust harness. A focused
+`aarch64-apple-darwin` type check included the recording tap and stream creation
+with the pinned cidre Rust bindings. This does not qualify Apple linking or
+physical capture. Mute is sampled per callback, not retroactively from timestamps
+for audio still buffered in the OS. Pause and queue-overflow policy are separate.

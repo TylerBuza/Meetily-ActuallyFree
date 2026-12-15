@@ -235,8 +235,10 @@ fn get_windows_audio_session_pids() -> std::collections::HashSet<u32> {
 #[cfg(windows)]
 pub mod windows_loopback {
     use super::*;
+    use crate::audio::recording_state::RecordingState;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
     use windows::core::{implement, w, IUnknown, Interface, HRESULT};
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -311,9 +313,28 @@ pub mod windows_loopback {
         }
     }
 
+    // Snapshot output mute at GetBuffer, before conversion or the per-app
+    // mixer queue. Reuse the device-silence path so even a muted packet
+    // advances every channel by its original frame count.
+    fn read_loopback_packet(
+        state: &RecordingState,
+        driver_silent: bool,
+        sample_count: usize,
+        buffer: &mut Vec<f32>,
+        read: impl FnOnce(&mut [f32]),
+    ) {
+        let muted = state.is_system_audio_muted();
+        buffer.clear();
+        buffer.resize(sample_count, 0.0);
+        if !driver_silent && !muted {
+            read(buffer);
+        }
+    }
+
     fn run_single_process_loopback_session<F>(
         target_pid: u32,
         app_name: String,
+        state: Arc<RecordingState>,
         stop_flag: Arc<AtomicBool>,
         ready: std::sync::mpsc::Sender<()>,
         mut on_samples: F,
@@ -526,24 +547,21 @@ pub mod windows_loopback {
                     let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
                     let total_samples = (num_frames * channels as u32) as usize;
 
-                    f32_buffer.clear();
-                    f32_buffer.resize(total_samples, 0.0);
-
-                    if !is_silent {
+                    read_loopback_packet(&state, is_silent, total_samples, &mut f32_buffer, |out| {
                         if bits_per_sample == 32 {
                             let float_slice = unsafe {
                                 std::slice::from_raw_parts(p_data as *const f32, total_samples)
                             };
-                            f32_buffer.copy_from_slice(float_slice);
+                            out.copy_from_slice(float_slice);
                         } else if bits_per_sample == 16 {
                             let i16_slice = unsafe {
                                 std::slice::from_raw_parts(p_data as *const i16, total_samples)
                             };
                             for (i, &s) in i16_slice.iter().enumerate() {
-                                f32_buffer[i] = s as f32 / 32768.0;
+                                out[i] = s as f32 / 32768.0;
                             }
                         }
-                    }
+                    });
 
                     on_samples(&f32_buffer);
 
@@ -561,6 +579,30 @@ pub mod windows_loopback {
         log::info!("🛑 Process loopback stopped for '{}' (PID {})", app_name, target_pid);
     }
 
+    fn enqueue_packet(queue: &mut VecDeque<f32>, data: &[f32]) {
+        let len = queue.len();
+        if len + data.len() > 19_200 {
+            let drop_count = (len + data.len()) - 19_200;
+            queue.drain(..drop_count.min(len));
+        }
+        queue.extend(data.iter().copied());
+    }
+
+    fn mix_queued_packets(queues: &[Mutex<VecDeque<f32>>], mixed: &mut [f32]) {
+        mixed.fill(0.0);
+        for queue in queues {
+            if let Ok(mut queue) = queue.lock() {
+                let count = queue.len().min(mixed.len());
+                for (out, sample) in mixed.iter_mut().zip(queue.drain(..count)) {
+                    *out += sample;
+                }
+            }
+        }
+        for sample in mixed {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+    }
+
     pub fn start_multi_process_loopback(
         device: Arc<crate::audio::devices::AudioDevice>,
         state: Arc<crate::audio::recording_state::RecordingState>,
@@ -574,7 +616,7 @@ pub mod windows_loopback {
         let target_count = target_pids.len();
         let processor = Arc::new(crate::audio::pipeline::AudioCapture::new(
             device,
-            state,
+            state.clone(),
             48000,
             2,
             crate::audio::recording_state::DeviceType::System,
@@ -586,7 +628,7 @@ pub mod windows_loopback {
             let stop_flag_clone = stop_flag.clone();
             let proc = processor.clone();
             let handle = std::thread::spawn(move || {
-                run_single_process_loopback_session(pid, app_name, stop_flag_clone, ready_tx, move |data| {
+                run_single_process_loopback_session(pid, app_name, state, stop_flag_clone, ready_tx, move |data| {
                     proc.process_audio_data(data);
                 });
             });
@@ -595,9 +637,9 @@ pub mod windows_loopback {
         }
 
         // Multiple target apps: create queues and mixer thread
-        let queues: Arc<Vec<std::sync::Mutex<std::collections::VecDeque<f32>>>> = Arc::new(
+        let queues: Arc<Vec<Mutex<VecDeque<f32>>>> = Arc::new(
             (0..target_pids.len())
-                .map(|_| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(9600)))
+                .map(|_| Mutex::new(VecDeque::with_capacity(9600)))
                 .collect(),
         );
 
@@ -607,15 +649,11 @@ pub mod windows_loopback {
             let ready = ready_tx.clone();
             let stop_flag_worker = stop_flag.clone();
             let queues_clone = queues.clone();
+            let state = state.clone();
             let handle = std::thread::spawn(move || {
-                run_single_process_loopback_session(pid, app_name, stop_flag_worker, ready, move |data| {
+                run_single_process_loopback_session(pid, app_name, state, stop_flag_worker, ready, move |data| {
                     if let Ok(mut q) = queues_clone[idx].lock() {
-                        let q_len = q.len();
-                        if q_len + data.len() > 19200 {
-                            let drop_count = (q_len + data.len()) - 19200;
-                            q.drain(0..drop_count.min(q_len));
-                        }
-                        q.extend(data.iter().copied());
+                        enqueue_packet(&mut q, data);
                     }
                 });
             });
@@ -645,26 +683,7 @@ pub mod windows_loopback {
                     next_tick = now;
                 }
 
-                mixed_buffer.fill(0.0);
-
-                for queue_mutex in queues_mixer.iter() {
-                    if let Ok(mut queue) = queue_mutex.lock() {
-                        let count = queue.len().min(SAMPLES_PER_CHUNK);
-                        if count > 0 {
-                            for j in 0..count {
-                                if let Some(s) = queue.pop_front() {
-                                    mixed_buffer[j] += s;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Prevent clipping distortion
-                for sample in mixed_buffer.iter_mut() {
-                    *sample = sample.clamp(-1.0, 1.0);
-                }
-
+                mix_queued_packets(&queues_mixer, &mut mixed_buffer);
                 proc_mixer.process_audio_data(&mixed_buffer);
             }
 
@@ -710,6 +729,75 @@ pub mod windows_loopback {
             stop_flag,
         )?;
         Ok(handles.remove(0))
+    }
+
+    #[cfg(test)]
+    mod queued_system_mute {
+        use super::*;
+        use crate::audio::devices::{AudioDevice, DeviceType as AudioDeviceType};
+        use crate::audio::pipeline::AudioCapture;
+        use crate::audio::recording_state::{DeviceType, InitialMutes};
+
+        #[test]
+        fn process_packets_stay_silent_when_mixed_after_unmute() {
+            let state = RecordingState::new();
+            state.start_recording_with_mutes(InitialMutes { microphone: true, system: true }).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            state.set_audio_sender(tx);
+            let device = Arc::new(AudioDevice::new("Fixture".into(), AudioDeviceType::Output));
+            let capture = AudioCapture::new(device, state.clone(), 48_000, 2, DeviceType::System, None);
+            let queues = [Mutex::new(VecDeque::new()), Mutex::new(VecDeque::new())];
+            let mut packet = vec![1.0; 960];
+            let mut enqueue = |app: usize, data: &[f32], driver_silent| {
+                read_loopback_packet(&state, driver_silent, data.len(), &mut packet, |out| {
+                    out.copy_from_slice(data);
+                });
+                enqueue_packet(&mut queues[app].lock().unwrap(), &packet);
+            };
+
+            // Hold the mixer for two ticks across startup and a live mute.
+            enqueue(0, &[0.125; 960], false);
+            enqueue(1, &[0.5; 960], false);
+            state.set_system_audio_muted(false);
+            enqueue(0, &[0.25, -0.125].repeat(137), false);
+            enqueue(1, &[0.125, 0.25].repeat(137), false);
+            state.set_system_audio_muted(true);
+            enqueue(0, &[0.75; 686], false);
+            enqueue(1, &[0.25; 686], false);
+            state.set_system_audio_muted(false);
+
+            let mut mixed = [0.0; 960];
+            mix_queued_packets(&queues, &mut mixed);
+            capture.process_audio_data(&mixed);
+            let startup = rx.try_recv().unwrap();
+            assert_eq!(startup.device_type, DeviceType::System);
+            assert_eq!(startup.data, vec![0.0; 480]);
+
+            mix_queued_packets(&queues, &mut mixed);
+            assert_eq!(mixed[..274], [0.375, 0.125].repeat(137));
+            assert_eq!(mixed[274..], [0.0; 686]);
+            capture.process_audio_data(&mixed);
+            let live = rx.try_recv().unwrap();
+            assert_eq!(live.data[..137], [0.25; 137]);
+            assert_eq!(live.data[137..], [0.0; 343]);
+
+            // Two workers can observe different mute states in the same mixer tick.
+            enqueue(0, &[0.5; 960], false);
+            state.set_system_audio_muted(true);
+            enqueue(1, &[0.25; 960], false);
+            state.set_system_audio_muted(false);
+            mix_queued_packets(&queues, &mut mixed);
+            assert_eq!(mixed, [0.5; 960]);
+
+            // The opposite transition must still use the current mute on delivery.
+            enqueue(0, &[0.5; 960], false);
+            enqueue(1, &[0.25; 960], true);
+            state.set_system_audio_muted(true);
+            mix_queued_packets(&queues, &mut mixed);
+            assert_eq!(mixed, [0.5; 960]);
+            capture.process_audio_data(&mixed);
+            assert_eq!(rx.try_recv().unwrap().data, vec![0.0; 480]);
+        }
     }
 
     #[cfg(test)]
