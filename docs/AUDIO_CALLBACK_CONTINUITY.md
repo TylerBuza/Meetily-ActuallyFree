@@ -302,3 +302,23 @@ person-speaker links, model hashes, and preference values were preserved. This
 is local installation/startup qualification, not a new microphone capture test.
 The reporter's devices remain untested here. v0.2.18 is prepared as a draft;
 publication is separate from this verified local installation.
+
+## Output mute before asynchronous capture queues
+
+The startup and live controls set the same `RecordingState` flag (see
+[Capture startup](CAPTURE_STARTUP.md)). Checking only when a queue drains is
+too late: unmuting can expose earlier packets. Use silence of the same length
+at capture and keep `AudioCapture`'s current-mute checks on delivery.
+
+On macOS both the global and selected-app recording taps pass the session to
+`CoreAudioCapture::stream_with_state` before device start. `capture/tap_queue.rs`
+checks output mute once per IO packet and pushes zeros directly into the same
+131,072-sample mono ring. This also protects partial 1,024-sample batches in
+`stream.rs`. The independent permission probe uses `stream()` without a session.
+
+In a synthetic replay of the `b32023b` queue and batch code, a 384-sample muted
+packet followed by 640 audible samples exposed **384/384** muted samples at
+48 kHz after unmute. Native filter `queued_system_mute` checks the actual ring
+with startup and live mutes, a partially consumed packet, audible suffixes,
+pressure and the probe path. These are callback-boundary checks; they cannot
+date samples still buffered in the OS or qualify hardware capture.

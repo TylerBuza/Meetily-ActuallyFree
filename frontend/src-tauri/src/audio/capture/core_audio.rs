@@ -9,11 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use anyhow::Result;
 use futures_util::Stream;
-use ringbuf::{
-    traits::{Consumer, Producer, Split},
-    HeapCons, HeapProd, HeapRb,
-};
+use ringbuf::{traits::Consumer, HeapCons};
 use log::{error, info, warn};
+use super::tap_queue::TapQueue;
+use crate::audio::recording_state::RecordingState;
 
 #[cfg(target_os = "macos")]
 use cidre::{arc, av, cat, cf, core_audio as ca, os};
@@ -47,7 +46,7 @@ pub struct CoreAudioStream {
 #[cfg(target_os = "macos")]
 struct AudioContext {
     format: arc::R<av::AudioFormat>,
-    producer: HeapProd<f32>,
+    producer: TapQueue,
     waker_state: Arc<Mutex<WakerState>>,
     current_sample_rate: Arc<AtomicU32>,
     dropped_samples: AtomicU32,
@@ -264,6 +263,10 @@ impl CoreAudioCapture {
 
     /// Create a stream from this capture
     pub fn stream(self) -> Result<CoreAudioStream> {
+        self.stream_with_state(None)
+    }
+
+    pub(crate) fn stream_with_state(self, recording: Option<Arc<RecordingState>>) -> Result<CoreAudioStream> {
         info!("🎙️ CoreAudio: Creating CoreAudioStream...");
 
         // Get tap audio format
@@ -281,10 +284,7 @@ impl CoreAudioCapture {
 
         info!("✅ CoreAudio: Tap audio format: {} Hz, {} channels", asbd.sample_rate, asbd.channels_per_frame);
 
-        // Create ring buffer for lock-free audio transfer
-        let buffer_size = 1024 * 128; // 128KB buffer
-        let rb = HeapRb::<f32>::new(buffer_size);
-        let (producer, consumer) = rb.split();
+        let (producer, consumer) = TapQueue::new(recording);
 
         let waker_state = Arc::new(Mutex::new(WakerState {
             waker: None,
@@ -356,10 +356,8 @@ impl CoreAudioCapture {
 /// Process audio data from the IO proc callback
 #[cfg(target_os = "macos")]
 fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
-    // Push raw samples directly to ring buffer
-    // Let the pipeline handle all gain adjustments (post-mix 3x gain + mic normalization)
     let buffer_size = data.len();
-    let pushed = ctx.producer.push_slice(data);
+    let pushed = ctx.producer.push(data);
 
     if pushed < buffer_size {
         // The tap is system audio, not the mic. Drop on pressure instead of

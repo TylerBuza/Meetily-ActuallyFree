@@ -367,10 +367,10 @@ impl AudioStream {
                 anyhow::anyhow!("Failed to create Core Audio capture: {}", e)
             })?;
 
-        info!("✅ Stream: CoreAudioCapture created, calling stream()...");
-        let core_stream = capture_impl.stream()
+        info!("✅ Stream: CoreAudioCapture created, starting the recording tap...");
+        let core_stream = capture_impl.stream_with_state(Some(state.clone()))
             .map_err(|e| {
-                error!("❌ Stream: capture_impl.stream() failed: {}", e);
+                error!("❌ Stream: starting the recording tap failed: {}", e);
                 anyhow::anyhow!("Failed to create Core Audio stream: {}", e)
             })?;
 
