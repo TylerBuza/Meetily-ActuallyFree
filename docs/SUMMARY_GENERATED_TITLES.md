@@ -1,9 +1,9 @@
 # Summary-generated meeting titles
 
 PR #39 removed the summary-to-meeting-title update; @ampersandru reported the
-regression. `summary/service.rs` now restores it after a successful, accepted
-summary completion and before emitting completion to the frontend. Cancelled or
-superseded summary completions do not run this update.
+regression. `summary/service.rs` extracts a candidate title and `summary/run.rs`
+commits it with an accepted summary before emitting completion to the frontend.
+Cancelled or superseded summary completions do not run this update.
 
 `summary/processor.rs::extract_meeting_name_from_markdown` accepts only a useful
 leading H1, ignoring blank lines before it. It rejects empty/overlong names,
@@ -36,15 +36,108 @@ the upgrade. The app was reopened without debugging flags. The correction is
 installed locally, not a published release; no live provider title-quality test
 was performed during this qualification.
 
-## HTTP failures before summary completion (#78)
+## Summary request timeout (#78)
 
-`summary/llm_client.rs::generate_summary` passes the existing 300-second limit
-to `send_summary_request`. The same duration sets reqwest's deadline and supplies
-the timeout message, including while reading JSON or a provider error body.
-An HTTP 504 with a readable response remains a provider error. Cancellation and
-failed requests do not produce a completed summary or generated title.
+**Settings → Summaries → Summary request timeout** offers 5 minutes (default),
+1–1440 whole minutes, or **No timeout**. Save applies to the next run in any
+meeting. This is a limit on **each request**. A long job can take more time
+than the configured duration when it sends multiple requests. With No timeout,
+Meetily waits for a reply, an error or Stop. A server, proxy or network can
+still end the exchange. Stopping the local request cannot guarantee that a
+remote server stops computing.
 
-`cargo test -p meetily --lib summary::llm_client::http_tests` uses loopback HTTP
-with a two-second deadline, stalled headers and bodies, cancellation, malformed
-responses and a gateway error. It does not exercise live providers, local
-inference or the CLI. The HTTP limit remains fixed.
+`SummaryTimeoutSettings.tsx` calls `api_get_summary_timeout` and
+`api_save_summary_timeout` with the native `SummaryTimeout` representation
+(`{"minutes": n}` or `"unlimited"`). The migration
+`20261214000000_summary_requests.sql` adds a separate SQLite singleton so
+the preference can be saved before choosing a model. No row means 5 minutes;
+only explicit unlimited stores NULL. The UI, repository and SQL constraint
+reject invalid durations. Saving model settings, credentials or a CLI path
+does not write this row. A failed read blocks HTTP submission and a failed
+save preserves the previous setting.
+
+`SummaryRun::start` reads the preference once. `summary/processor.rs` passes
+that run's `RequestPolicy` to each chunk, combination, final report, English
+normalization and translation, including translation from cached English.
+`summary/llm_client.rs::send_summary_request` wraps the entire asynchronous
+exchange (send, headers, success JSON or error body) in a cancellable future
+with a fresh, optional Tokio deadline. The async reqwest 0.11 client has no
+default total deadline. Only expiry of the app timer reports the configured
+seconds. Transport, parsing and HTTP errors, including 504, retain their own
+diagnostics. A provider error during optional English normalization can still
+use the first report; cancellation and app timeout are terminal even there.
+
+This policy covers OpenAI, Claude API, Groq, OpenRouter, Ollama and Custom
+OpenAI-compatible summaries. It adds no request parameters or reasoning
+controls. Built-in generation (900 s), Claude Code CLI generation (300 s),
+the shared Ask AI HTTP adapter (300 s), provider tests and model discovery
+retain their independent limits. For example, the custom server test uses
+30 seconds and Ollama metadata lookup uses 5 seconds.
+
+### Job ownership, Stop and recovery
+
+- `api_process_transcript` reserves a single native worker per meeting, stores
+  a fresh `summary_processes.process_id`, and returns that UUID. A second
+  start cannot replace the running job. `api_get_summary` returns the same
+  `process_id`, status, result, edit flag, title and timestamps. The ID is
+  `processId` in `summary-progress` events and in `api_cancel_summary` arguments.
+- Stop before submission invalidates local preparation. During submission it
+  waits for that exact ID. The native registry arbitrates Stop against the
+  worker claiming the terminal write **before** SQLite I/O. A `true` reply
+  signals the token; `false` means the ID is stale or the worker is already
+  finishing. Neither reply is a terminal notification. Deletion also signals
+  the worker after commit so an unlimited wait cannot outlive its meeting.
+- The worker writes only a matching pending row. Completion commits result,
+  edit reset, action-item marker reset and eligible automatic title together.
+  Cancellation and failure preserve previous content, including edited text
+  and edit provenance. A rejected write emits no success. If the terminal
+  status itself cannot be saved, the next readable status can recover it as
+  interrupted after the worker exits.
+- `useSummaryGeneration.ts` and `lib/summary-watch.ts` own one status reader
+  per open view. It polls pending work every 5 seconds without a job deadline;
+  matching events wake a read. A committed snapshot decides what to display.
+  Reads never overlap. Three consecutive IPC failures pause polling and show
+  **Check again**; a known job remains stoppable. Opening another meeting
+  disposes only that view's timer and listener. The sidebar refreshes titles
+  for completions away from the meeting page.
+- Reopening the page or reloading the WebView reattaches to a live native
+  run. During native setup, a status read retries instead of presenting an
+  older result before the new pending row is visible. After a process
+  restart there is no worker to resume. A status read
+  conditionally marks an ownerless pending row failed and restores previous
+  content, including legacy rows with a NULL ID. Age alone never expires a
+  live run. This uses the desktop app's single-instance ownership of its DB.
+
+### Synthetic verification
+
+From the repo root with the native CPU build prerequisites configured:
+
+```text
+cargo test --locked --no-default-features -p meetily --lib -- summary:: generated_title database::manager::tests database::repositories::meeting::tests live_assistant::meeting_context_tests --test-threads=2
+cargo test --locked --no-default-features -p meetily --lib -- custom_server_waits_past_five_minutes_only_when_requested --ignored
+```
+
+The ordinary loopback tests cover stalled headers, partial success and error
+bodies, delayed responses, cancellation between requests and in language
+passes, gateway errors, and a multi-chunk job exceeding a single request's
+budget. The opt-in wall-clock test serves identical synthetic replies after
+305 seconds to two Custom Server requests: default should fail at 300 seconds
+and unlimited should finish. SQLite fixtures exercise migration, reopen,
+unrelated settings saves, rollback, interrupted jobs and both sides of Stop
+versus completion, including a deliberately blocked database connection.
+
+From `frontend/`, `pnpm dlx bun@1.3.10 scripts/test-isolated.mjs` includes
+`tests/settings/summary-timeout.test.tsx` and `tests/hooks/summary-recovery.test.tsx`.
+They use mocked IPC and React interactions to cover validation, persistence
+errors, delayed starts, navigation, Stop races, retry and more than 200 polls.
+These tests exercise synthetic data, not live inference, a packaged WebView,
+or provider-specific proxy limits.
+
+Local Windows qualification: 122 selected CPU tests passed. The separately
+run 305-second loopback test also passed: the default request reported 300
+seconds and the unlimited request returned the full reply, with identical
+request bodies. All 37 isolated frontend files, standalone TypeScript and
+the production static export passed. In the development browser preview,
+zero disabled saving, 45 minutes saved, and No timeout survived leaving
+and reopening the settings section. That preview uses in-memory IPC;
+SQLite reopen is covered separately by the native fixtures.

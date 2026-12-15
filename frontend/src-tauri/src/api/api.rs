@@ -1002,6 +1002,7 @@ pub async fn api_delete_meeting<R: Runtime>(
 
     match MeetingsRepository::delete_meeting(pool, &meeting_id).await {
         Ok(true) => {
+            crate::summary::cancel_deleted_meeting(&meeting_id);
             log_info!("Successfully deleted meeting {}", meeting_id);
             Ok(serde_json::json!({
                 "status": "success",

@@ -48,6 +48,9 @@ pub struct Transcript {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct SummaryProcess {
     pub meeting_id: String,
+    pub meeting_name: Option<String>,
+    pub process_id: Option<String>,
+    pub user_edited: bool,
     pub status: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,

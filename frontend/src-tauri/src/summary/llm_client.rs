@@ -5,7 +5,52 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-const REQUEST_TIMEOUT_DURATION: Duration = Duration::from_secs(300);
+/// One snapshot per run. Each HTTP call starts a fresh deadline.
+#[derive(Clone, Copy)]
+pub struct RequestPolicy<'a> {
+    pub timeout: Option<Duration>,
+    pub cancellation: Option<&'a CancellationToken>,
+}
+
+impl RequestPolicy<'_> {
+    // Ask AI shares the provider adapters, but has its own fixed deadline.
+    pub const ASSISTANT: Self = Self {
+        timeout: Some(Duration::from_secs(300)),
+        cancellation: None,
+    };
+
+    pub fn check_cancelled(self) -> Result<(), SummaryError> {
+        if self.cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(SummaryError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SummaryError {
+    #[error("Summary generation was cancelled")]
+    Cancelled,
+    #[error("LLM request timed out after {0} seconds")]
+    Timeout(u64),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for SummaryError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl SummaryError {
+    pub fn context(self, stage: &str) -> Self {
+        match self {
+            Self::Failed(message) => Self::Failed(format!("{stage}: {message}")),
+            other => other,
+        }
+    }
+}
 
 // Generic structure for OpenAI-compatible API chat messages
 #[derive(Debug, Serialize)]
@@ -168,7 +213,7 @@ impl LLMProvider {
 /// * `top_p` - Optional top_p (for CustomOpenAI provider)
 /// * `app_data_dir` - Optional app data directory (for BuiltInAI provider)
 /// * `claude_cli_path` - Optional explicit `claude` executable path (for ClaudeCli provider)
-/// * `cancellation_token` - Optional token to cancel the request
+/// * `policy` - HTTP deadline and cancellation for this run
 ///
 /// # Returns
 /// The generated summary text or an error message
@@ -186,25 +231,22 @@ pub async fn generate_summary(
     top_p: Option<f32>,
     app_data_dir: Option<&PathBuf>,
     claude_cli_path: Option<&str>,
-    cancellation_token: Option<&CancellationToken>,
-) -> Result<String, String> {
-    // Check if cancelled before starting
-    if let Some(token) = cancellation_token {
-        if token.is_cancelled() {
-            return Err("Summary generation was cancelled".to_string());
-        }
-    }
+    policy: RequestPolicy<'_>,
+) -> Result<String, SummaryError> {
+    policy.check_cancelled()?;
 
     // Handle ClaudeCli separately (shells out to the user's `claude` CLI, no HTTP API)
     if provider == &LLMProvider::ClaudeCli {
-        return crate::claude_cli::generate(
+        let result = crate::claude_cli::generate(
             claude_cli_path,
             model_name,
             system_prompt,
             user_prompt,
-            cancellation_token,
+            policy.cancellation,
         )
         .await;
+        policy.check_cancelled()?;
+        return result.map_err(SummaryError::Failed);
     }
 
     // Handle BuiltInAI provider separately (uses local sidecar, no HTTP API)
@@ -212,15 +254,16 @@ pub async fn generate_summary(
         let app_data_dir = app_data_dir
             .ok_or_else(|| "app_data_dir is required for BuiltInAI provider".to_string())?;
 
-        return crate::summary::summary_engine::generate_with_builtin(
+        let result = crate::summary::summary_engine::generate_with_builtin(
             app_data_dir,
             model_name,
             system_prompt,
             user_prompt,
-            cancellation_token,
+            policy.cancellation,
         )
-        .await
-        .map_err(|e| e.to_string());
+        .await;
+        policy.check_cancelled()?;
+        return result.map_err(|e| SummaryError::Failed(e.to_string()));
     }
 
     let (api_url, mut headers) = match provider {
@@ -335,67 +378,62 @@ pub async fn generate_summary(
     info!("🐞 LLM Request to {}: model={}", provider_name(provider), model_name);
 
     let request = client.post(api_url).headers(headers).json(&request_body);
-    send_summary_request(
-        request,
-        provider,
-        cancellation_token,
-        REQUEST_TIMEOUT_DURATION,
-    )
-    .await
+    send_summary_request(request, provider, policy).await
 }
 
 async fn send_summary_request(
     request: reqwest::RequestBuilder,
     provider: &LLMProvider,
-    cancellation_token: Option<&CancellationToken>,
-    timeout: Duration,
-) -> Result<String, String> {
-    // Reqwest's single request deadline also covers reading the response body.
-    let timeout_message = || format!("LLM request timed out after {} seconds", timeout.as_secs());
-    let http_error = |context: &str, error: reqwest::Error| {
-        if error.is_timeout() {
-            timeout_message()
-        } else {
-            format!("{context}: {error}")
-        }
+    policy: RequestPolicy<'_>,
+) -> Result<String, SummaryError> {
+    // Race the whole exchange, including error bodies. Only our own timer
+    // expiring is an app timeout; transport timeouts and HTTP 504s stay distinct.
+    // The async reqwest client has no total timeout of its own.
+    let exchange = async {
+        let response = read_summary_response(request, provider);
+        let result = match policy.timeout {
+            Some(limit) => tokio::time::timeout(limit, response)
+                .await
+                .map_err(|_| SummaryError::Timeout(limit.as_secs()))?,
+            None => response.await,
+        };
+        result.map_err(SummaryError::Failed)
     };
-    let request_future = request.timeout(timeout).send();
-
-    // Use tokio::select to race between cancellation and request completion
-    let response = if let Some(token) = cancellation_token {
+    if let Some(token) = policy.cancellation {
         tokio::select! {
-            result = request_future => result,
-            _ = token.cancelled() => {
-                return Err("Summary generation was cancelled".to_string());
-            }
+            biased;
+            _ = token.cancelled() => Err(SummaryError::Cancelled),
+            result = exchange => result,
         }
     } else {
-        request_future.await
+        exchange.await
     }
-    .map_err(|e| http_error("Failed to send request to LLM", e))?;
+}
+
+async fn read_summary_response(
+    request: reqwest::RequestBuilder,
+    provider: &LLMProvider,
+) -> Result<String, String> {
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Failed to send request to LLM: {e}"))?;
 
     if !response.status().is_success() {
-        let error_body = match response.text().await {
-            Ok(body) => body,
-            Err(e) if e.is_timeout() => return Err(timeout_message()),
-            Err(_) => "Unknown error".to_string(),
-        };
-        return Err(format!("LLM API request failed: {}", error_body));
+        let status = response.status();
+        let error_body = response
+            .text()
+            .await
+            .map_err(|e| format!("LLM API request failed ({status}): failed to read response: {e}"))?;
+        return Err(format!("LLM API request failed ({status}): {error_body}"));
     }
 
     // Parse response based on provider
     if provider == &LLMProvider::Claude {
-        let body = response.json::<ClaudeChatResponse>();
-        let chat_response = if let Some(token) = cancellation_token {
-            tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err("Summary generation was cancelled".into()),
-                result = body => result,
-            }
-        } else {
-            body.await
-        }
-        .map_err(|e| http_error("Failed to parse LLM response", e))?;
+        let chat_response = response
+            .json::<ClaudeChatResponse>()
+            .await
+            .map_err(|e| format!("Failed to parse LLM response: {e}"))?;
 
         info!("🐞 LLM Response received from Claude");
 
@@ -404,7 +442,7 @@ async fn send_summary_request(
         let chat_response = response
             .json::<ChatResponse>()
             .await
-            .map_err(|e| http_error("Failed to parse LLM response", e))?;
+            .map_err(|e| format!("Failed to parse LLM response: {e}"))?;
 
         info!("🐞 LLM Response received from {}", provider_name(provider));
 
@@ -436,22 +474,23 @@ fn provider_name(provider: &LLMProvider) -> &str {
 #[cfg(test)]
 mod http_tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    enum Cancellation {
-        Disabled,
-        Enabled,
+    enum Mode {
+        DeadlineOnly,
+        Cancellable,
+        Unlimited,
         CancelAfterWrite,
     }
-    use Cancellation::*;
+    use Mode::*;
 
     // Hold the socket open after the supplied bytes so a partial response
-    // exercises reqwest's deadline rather than an unexpected EOF.
-    async fn failure(reply: &str, provider: LLMProvider, cancellation: Cancellation) -> String {
-        let token = match cancellation {
-            Disabled => None,
-            Enabled | CancelAfterWrite => Some(CancellationToken::new()),
+    // exercises the app deadline rather than an unexpected EOF.
+    async fn failure(reply: &str, provider: LLMProvider, mode: Mode) -> SummaryError {
+        let token = match mode {
+            DeadlineOnly => None,
+            Cancellable | Unlimited | CancelAfterWrite => Some(CancellationToken::new()),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = Client::builder().no_proxy().build().unwrap();
@@ -468,18 +507,23 @@ mod http_tests {
                 }
             }
             socket.write_all(reply.as_bytes()).await.unwrap();
-            if matches!(cancellation, CancelAfterWrite) {
+            if matches!(mode, CancelAfterWrite) {
                 // Give the client time to process any headers before cancellation.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 token.as_ref().unwrap().cancel();
             }
             std::future::pending::<()>().await;
         };
+        let policy = RequestPolicy {
+            timeout: matches!(mode, DeadlineOnly | Cancellable).then_some(Duration::from_secs(2)),
+            cancellation: token.as_ref(),
+        };
         tokio::select! {
             _ = server => unreachable!(),
-            result = send_summary_request(request, &provider, token.as_ref(), Duration::from_secs(2)) =>
+            result = send_summary_request(request, &provider, policy) =>
                 result.unwrap_err(),
-            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("request exceeded test deadline"),
+            _ = tokio::time::sleep(Duration::from_secs(if matches!(mode, CancelAfterWrite) { 1 } else { 5 })) =>
+                panic!("request exceeded test deadline"),
         }
     }
 
@@ -488,45 +532,115 @@ mod http_tests {
         let partial = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{";
         let error = "HTTP/1.1 500 Error\r\nContent-Length: 100\r\n\r\nx";
         let (plain, cancellable, json, claude, api) = tokio::join!(
-            failure("", LLMProvider::OpenAI, Disabled),
-            failure("", LLMProvider::OpenAI, Enabled),
-            failure(partial, LLMProvider::CustomOpenAI, Disabled),
-            failure(partial, LLMProvider::Claude, Enabled),
-            failure(error, LLMProvider::OpenAI, Enabled),
+            failure("", LLMProvider::OpenAI, DeadlineOnly),
+            failure("", LLMProvider::OpenAI, Cancellable),
+            failure(partial, LLMProvider::CustomOpenAI, DeadlineOnly),
+            failure(partial, LLMProvider::Claude, Cancellable),
+            failure(error, LLMProvider::OpenAI, Cancellable),
         );
         for message in [plain, cancellable, json, claude, api] {
-            assert_eq!(message, "LLM request timed out after 2 seconds");
+            assert_eq!(message, SummaryError::Timeout(2));
+            assert_eq!(message.to_string(), "LLM request timed out after 2 seconds");
         }
+    }
+
+    async fn delayed_custom_server(
+        timeout: Option<Duration>,
+        delay: Duration,
+    ) -> Result<String, SummaryError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(headers.starts_with("POST /v1/chat/completions "));
+            let length = headers.to_lowercase().lines()
+                .find_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                .unwrap();
+            let mut request = vec![0; length];
+            socket.read_exact(&mut request).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(body, serde_json::json!({
+                "model": "fixture", "max_tokens": 1024, "temperature": 0.5, "top_p": 0.75,
+                "messages": [{"role":"system","content":"Test"}, {"role":"user","content":"Synthetic"}]
+            }));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{").await.unwrap();
+            tokio::time::sleep(delay).await;
+            socket.write_all(br#""choices":[{"message":{"content":"Ready"}}]}"#).await.unwrap();
+            socket.shutdown().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let token = CancellationToken::new();
+        let policy = RequestPolicy { timeout, cancellation: Some(&token) };
+        tokio::select! {
+            _ = server => unreachable!(),
+            result = generate_summary(
+                &client, &LLMProvider::CustomOpenAI, "fixture", "", "Test", "Synthetic",
+                None, Some(&endpoint), Some(1024), Some(0.5), Some(0.75), None, None, policy,
+            ) => result,
+            _ = tokio::time::sleep(delay + Duration::from_secs(3)) => panic!("delayed reply stalled"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_completion_outlives_a_finite_limit_only_without_a_deadline() {
+        let delay = Duration::from_millis(450);
+        let (finite, unlimited) = tokio::join!(
+            delayed_custom_server(Some(Duration::from_millis(200)), delay),
+            delayed_custom_server(None, delay),
+        );
+        assert!(matches!(finite, Err(SummaryError::Timeout(_))));
+        assert_eq!(unlimited.unwrap(), "Ready");
+        assert_eq!(RequestPolicy::ASSISTANT.timeout, Some(Duration::from_secs(300)));
+    }
+
+    #[tokio::test]
+    #[ignore = "305-second wall-clock check against a synthetic OpenAI-compatible server"]
+    async fn custom_server_waits_past_five_minutes_only_when_requested() {
+        use crate::database::repositories::setting::SummaryTimeout;
+        let delay = Duration::from_secs(305);
+        let (finite, unlimited) = tokio::join!(
+            delayed_custom_server(SummaryTimeout::default().duration(), delay),
+            delayed_custom_server(SummaryTimeout::Unlimited.duration(), delay),
+        );
+        assert_eq!(finite, Err(SummaryError::Timeout(300)));
+        assert_eq!(unlimited.unwrap(), "Ready");
     }
 
     #[tokio::test]
     async fn keeps_cancellation_and_provider_errors_distinct_from_deadlines() {
         let partial = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{";
-        assert_eq!(
-            failure("", LLMProvider::OpenAI, CancelAfterWrite).await,
-            "Summary generation was cancelled"
-        );
-        assert_eq!(
-            failure(partial, LLMProvider::Claude, CancelAfterWrite).await,
-            "Summary generation was cancelled"
-        );
+        let error = "HTTP/1.1 429 Error\r\nContent-Length: 100\r\n\r\nx";
+        for (reply, provider) in [
+            ("", LLMProvider::OpenAI),
+            (partial, LLMProvider::Claude),
+            (partial, LLMProvider::CustomOpenAI),
+            (error, LLMProvider::Ollama),
+        ] {
+            assert_eq!(failure(reply, provider, CancelAfterWrite).await, SummaryError::Cancelled);
+        }
 
-        let gateway = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\n\r\ngateway";
-        assert_eq!(
-            failure(gateway, LLMProvider::OpenAI, Disabled).await,
-            "LLM API request failed: gateway"
-        );
+        let gateway = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 17\r\n\r\ngateway cancelled";
+        for mode in [Cancellable, Unlimited] {
+            assert_eq!(
+                failure(gateway, LLMProvider::OpenAI, mode).await,
+                SummaryError::Failed("LLM API request failed (504 Gateway Timeout): gateway cancelled".into())
+            );
+        }
         let broken = "HTTP/1.1 500 Error\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n";
-        assert_eq!(
-            failure(broken, LLMProvider::OpenAI, Disabled).await,
-            "LLM API request failed: Unknown error"
-        );
+        assert!(failure(broken, LLMProvider::OpenAI, Unlimited).await
+            .to_string().contains("failed to read response"));
         let invalid = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{";
-        assert!(failure(invalid, LLMProvider::OpenAI, Disabled)
-            .await
+        assert!(failure(invalid, LLMProvider::OpenAI, Unlimited)
+            .await.to_string()
             .starts_with("Failed to parse LLM response:"));
-        assert!(failure("not HTTP\r\n\r\n", LLMProvider::OpenAI, Disabled)
-            .await
+        assert!(failure("not HTTP\r\n\r\n", LLMProvider::OpenAI, Unlimited)
+            .await.to_string()
             .starts_with("Failed to send request to LLM:"));
     }
 }

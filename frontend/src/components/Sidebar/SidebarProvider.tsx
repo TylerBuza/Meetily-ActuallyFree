@@ -46,10 +46,6 @@ interface SidebarContextType {
   serverAddress: string;
   transcriptServerAddress: string;
   setTranscriptServerAddress: (address: string) => void;
-  // Summary polling management
-  activeSummaryPolls: Map<string, NodeJS.Timeout>;
-  startSummaryPolling: (meetingId: string, processId: string, onUpdate: (result: any) => void) => void;
-  stopSummaryPolling: (meetingId: string, processId?: string) => void;
   // Refetch meetings from backend
   refetchMeetings: () => Promise<void>;
 
@@ -91,14 +87,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const [isMeetingActive, setIsMeetingActive] = useState(false);
   const [serverAddress, setServerAddress] = useState('');
   const [transcriptServerAddress, setTranscriptServerAddress] = useState('');
-  // Interval handles live in a ref so start/stop stay identity-stable.
-  // Putting them in useState recreated the callbacks on every poll start, which
-  // re-ran page-level effect cleanups and immediately killed the brand-new poll
-  // — auto-summary finished on the backend but the UI never received it.
-  const activeSummaryPollsRef = useRef<Map<string, NodeJS.Timeout>>(new Map());
-  const summaryPollGenerationRef = useRef<Map<string, number>>(new Map());
-  const summaryPollOwnersRef = useRef<Map<string, string>>(new Map());
-  const [activeSummaryPolls, setActiveSummaryPolls] = useState<Map<string, NodeJS.Timeout>>(new Map());
 
   // Use recording state from RecordingStateContext (single source of truth)
   const { isRecording } = useRecordingState();
@@ -140,6 +128,25 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 
   // Renames, group moves and deletes made anywhere refresh the list.
   useEffect(() => onWorkspaceChange(['meetings'], () => void fetchMeetings()), [fetchMeetings]);
+
+  // The open meeting refreshes its own header and sidebar together. Away
+  // from that page a native run can still commit a generated title.
+  useEffect(() => {
+    if (!serverAddress) return;
+    let disposed = false;
+    const listener = import('@tauri-apps/api/event').then(({ listen }) =>
+      listen<{ meetingId: string; stage: string }>('summary-progress', ({ payload }) => {
+        if (disposed || payload.stage !== 'completed') return;
+        const { pathname, search } = window.location;
+        if (pathname.startsWith('/meeting-details') && new URLSearchParams(search).get('id') === payload.meetingId) return;
+        void fetchMeetings();
+      })
+    ).catch((error) => console.warn('Summary title listener unavailable:', error));
+    return () => {
+      disposed = true;
+      void listener.then((unlisten) => unlisten?.());
+    };
+  }, [serverAddress, fetchMeetings]);
 
   useEffect(() => {
     const fetchSettings = async () => {
@@ -245,127 +252,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     Analytics.trackButtonClick('new_recording_ready', 'sidebar');
   };
 
-  // Summary polling management
-  const clearPoll = useCallback((meetingId: string) => {
-    summaryPollOwnersRef.current.delete(meetingId);
-    summaryPollGenerationRef.current.set(
-      meetingId,
-      (summaryPollGenerationRef.current.get(meetingId) ?? 0) + 1
-    );
-    const existing = activeSummaryPollsRef.current.get(meetingId);
-    if (existing) {
-      clearInterval(existing);
-      activeSummaryPollsRef.current.delete(meetingId);
-      setActiveSummaryPolls(new Map(activeSummaryPollsRef.current));
-    }
-  }, []);
-
-  const startSummaryPolling = useCallback((
-    meetingId: string,
-    processId: string,
-    onUpdate: (result: any) => void
-  ) => {
-    // Stop existing poll for this meeting if any
-    clearPoll(meetingId);
-    summaryPollOwnersRef.current.set(meetingId, processId);
-    const pollGeneration = summaryPollGenerationRef.current.get(meetingId) ?? 0;
-    const isCurrentPoll = () =>
-      summaryPollGenerationRef.current.get(meetingId) === pollGeneration;
-
-    console.log(`📊 Starting polling for meeting ${meetingId}, process ${processId}`);
-
-    let pollCount = 0;
-    const MAX_POLLS = 200; // ~16.5 minutes at 5-second intervals
-    let stopped = false;
-    let inFlight = false;
-
-    const tick = async () => {
-      if (stopped || inFlight || !isCurrentPoll()) return;
-      pollCount++;
-
-      if (pollCount >= MAX_POLLS) {
-        console.warn(`⏱️ Polling timeout for ${meetingId} after ${MAX_POLLS} iterations`);
-        stopped = true;
-        clearPoll(meetingId);
-        onUpdate({
-          status: 'error',
-          error: 'Summary generation timed out after 15 minutes. Please try again or check your model configuration.'
-        });
-        return;
-      }
-
-      inFlight = true;
-      try {
-        const result = await invoke('api_get_summary', {
-          meetingId: meetingId,
-        }) as any;
-
-        if (stopped || !isCurrentPoll()) return;
-        console.log(`📊 Polling update for ${meetingId}:`, result.status);
-
-        onUpdate(result);
-        if (!isCurrentPoll()) return;
-
-        const status = (result.status || '').toLowerCase();
-        const terminal =
-          status === 'completed' ||
-          status === 'error' ||
-          status === 'failed' ||
-          status === 'cancelled' ||
-          // Backend may flip to idle once the row is gone; if data is present
-          // treat it as done so the UI still picks up the summary.
-          (status === 'idle' && !!result.data) ||
-          (status === 'idle' && pollCount > 3);
-
-        if (terminal) {
-          console.log(`Polling completed for ${meetingId}, status: ${result.status}`);
-          stopped = true;
-          clearPoll(meetingId);
-        }
-      } catch (error) {
-        if (stopped || !isCurrentPoll()) return;
-        console.error(`Polling error for ${meetingId}:`, error);
-        onUpdate({
-          status: 'error',
-          error: error instanceof Error ? error.message : 'Unknown error'
-        });
-        stopped = true;
-        clearPoll(meetingId);
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    // Poll immediately so the UI doesn't sit idle for 5s, then every 5s.
-    void tick();
-    const pollInterval = setInterval(() => { void tick(); }, 5000);
-    activeSummaryPollsRef.current.set(meetingId, pollInterval);
-    setActiveSummaryPolls(new Map(activeSummaryPollsRef.current));
-  }, [clearPoll]);
-
-  const stopSummaryPolling = useCallback((meetingId: string, processId?: string) => {
-    if (processId && summaryPollOwnersRef.current.get(meetingId) !== processId) return;
-    if (activeSummaryPollsRef.current.has(meetingId)) {
-      console.log(`⏹️ Stopping polling for meeting ${meetingId}`);
-      clearPoll(meetingId);
-    }
-  }, [clearPoll]);
-
-  // Cleanup all polling intervals on unmount
-  useEffect(() => {
-    return () => {
-      console.log('🧹 Cleaning up all summary polling intervals');
-      for (const [meetingId, interval] of activeSummaryPollsRef.current) {
-        clearInterval(interval);
-        summaryPollGenerationRef.current.set(meetingId, (summaryPollGenerationRef.current.get(meetingId) ?? 0) + 1);
-      }
-      activeSummaryPollsRef.current.clear();
-      summaryPollOwnersRef.current.clear();
-    };
-  }, []);
-
-
-
   return (
     <SidebarContext.Provider value={{
       currentMeeting,
@@ -385,9 +271,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
       serverAddress,
       transcriptServerAddress,
       setTranscriptServerAddress,
-      activeSummaryPolls,
-      startSummaryPolling,
-      stopSummaryPolling,
       refetchMeetings: fetchMeetings,
 
     }}>

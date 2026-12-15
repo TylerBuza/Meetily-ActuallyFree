@@ -1,7 +1,8 @@
 use crate::database::repositories::{
     meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
-use crate::summary::llm_client::LLMProvider;
+use crate::summary::llm_client::{LLMProvider, RequestPolicy, SummaryError};
+use crate::summary::run::{GeneratedSummary, SummaryRun};
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{extract_meeting_name_from_markdown, generate_meeting_summary, language_name_from_code};
@@ -9,12 +10,9 @@ use crate::summary::templates::{self, Template};
 use crate::ollama::metadata::ModelMetadataCache;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use once_cell::sync::Lazy;
 
@@ -22,16 +20,6 @@ use once_cell::sync::Lazy;
 static METADATA_CACHE: Lazy<ModelMetadataCache> = Lazy::new(|| {
     ModelMetadataCache::new(Duration::from_secs(300))
 });
-
-#[derive(Clone)]
-pub(crate) struct SummaryRunRegistration {
-    id: uuid::Uuid,
-    token: CancellationToken,
-}
-
-// Global registry for active summary runs (thread-safe)
-static CANCELLATION_REGISTRY: Lazy<Arc<Mutex<HashMap<String, SummaryRunRegistration>>>> =
-    Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
 
 /// Strips the first `#` heading line; returns "" if no `#` is found.
 fn strip_leading_title(markdown: &str) -> String {
@@ -196,66 +184,7 @@ fn extract_cached_english_markdown(
 /// Summary service - handles all summary generation logic
 pub struct SummaryService;
 
-struct SummaryRunGuard {
-    meeting_id: String,
-    registration: SummaryRunRegistration,
-}
-
-impl Drop for SummaryRunGuard {
-    fn drop(&mut self) {
-        SummaryService::cleanup_cancellation_token(&self.meeting_id, &self.registration);
-    }
-}
-
 impl SummaryService {
-    /// Reserves the meeting so overlapping summary runs cannot overwrite each other.
-    pub(crate) fn try_register_cancellation_token(
-        meeting_id: &str,
-    ) -> Option<SummaryRunRegistration> {
-        let registration = SummaryRunRegistration {
-            id: uuid::Uuid::new_v4(),
-            token: CancellationToken::new(),
-        };
-        if let Ok(mut registry) = CANCELLATION_REGISTRY.lock() {
-            if registry.contains_key(meeting_id) {
-                return None;
-            }
-            registry.insert(meeting_id.to_string(), registration.clone());
-            info!("Registered cancellation token for meeting: {}", meeting_id);
-            return Some(registration);
-        }
-        None
-    }
-
-    /// Cancels the summary generation for a meeting
-    pub fn cancel_summary(meeting_id: &str) -> bool {
-        if let Ok(registry) = CANCELLATION_REGISTRY.lock() {
-            if let Some(registration) = registry.get(meeting_id) {
-                info!("Cancelling summary generation for meeting: {}", meeting_id);
-                registration.token.cancel();
-                return true;
-            }
-        }
-        warn!("No active summary generation found for meeting: {}", meeting_id);
-        false
-    }
-
-    /// Cleans up the cancellation token after processing completes
-    pub(crate) fn cleanup_cancellation_token(
-        meeting_id: &str,
-        registration: &SummaryRunRegistration,
-    ) {
-        if let Ok(mut registry) = CANCELLATION_REGISTRY.lock() {
-            let owns_registration = registry
-                .get(meeting_id)
-                .is_some_and(|registered| registered.id == registration.id);
-            if owns_registration {
-                registry.remove(meeting_id);
-                info!("Cleaned up cancellation token for meeting: {}", meeting_id);
-            }
-        }
-    }
-
     async fn read_detected_summary_language(
         pool: &SqlitePool,
         meeting_id: &str,
@@ -308,26 +237,10 @@ impl SummaryService {
         detection.language
     }
 
-    /// Processes transcript in the background and generates summary
-    ///
-    /// This function is designed to be spawned as an async task and does not block
-    /// the main thread. It updates the database with progress and results.
-    ///
-    /// # Arguments
-    /// * `_app` - Tauri app handle (for future use)
-    /// * `pool` - SQLx connection pool
-    /// * `meeting_id` - Unique identifier for the meeting
-    /// * `text` - Full transcript text
-    /// * `model_provider` - LLM provider name (e.g., "ollama", "openai")
-    /// * `model_name` - Specific model (e.g., "gpt-4", "llama3.2:latest")
-    /// * `custom_prompt` - Optional user-provided context
-    /// * `template_id` - Template identifier (e.g., "daily_standup", "standard_meeting")
-    pub(crate) async fn process_transcript_background<R: tauri::Runtime>(
+    pub(super) async fn process_transcript_background<R: tauri::Runtime>(
         app: AppHandle<R>,
         pool: SqlitePool,
-        meeting_id: String,
-        process_id: String,
-        registration: SummaryRunRegistration,
+        run: SummaryRun,
         text: String,
         model_provider: String,
         model_name: String,
@@ -335,40 +248,52 @@ impl SummaryService {
         template_id: String,
         summary_language: Option<String>,
     ) {
-        let _run_guard = SummaryRunGuard {
-            meeting_id: meeting_id.clone(),
-            registration: registration.clone(),
+        let emit_progress = |event| {
+            let _ = app.emit("summary-progress", event);
         };
-        let cancellation_token = registration.token.clone();
-        let start_time = Instant::now();
-        info!(
-            "Starting background processing for meeting_id: {}",
-            meeting_id
-        );
+        emit_progress(run.progress("preparing", "Preparing transcript…"));
 
-        // Push progress to the UI immediately (frontend also polls as fallback).
-        let emit_progress = |stage: &str, message: &str, data: Option<serde_json::Value>| {
-            let _ = app.emit(
-                "summary-progress",
-                serde_json::json!({
-                    "meetingId": meeting_id,
-                    "processId": process_id,
-                    "stage": stage,
-                    "message": message,
-                    "data": data,
-                }),
-            );
-        };
-        emit_progress("preparing", "Preparing transcript…", None);
+        let result = Self::generate(
+            &pool,
+            &run.meeting_id,
+            run.policy(),
+            text,
+            model_provider,
+            model_name,
+            custom_prompt,
+            template_id,
+            summary_language,
+            |message| emit_progress(run.progress("generating", message)),
+        )
+        .await;
 
-        // Parse provider
-        let provider = match LLMProvider::from_str(&model_provider) {
-            Ok(p) => p,
+        // The status row, generated title and action marker commit before
+        // either the event or a polling client can observe a completion.
+        match run.finish(&pool, result).await {
+            Ok(Some(outcome)) => emit_progress(run.terminal_event(outcome)),
+            Ok(None) => info!("Discarded superseded summary {}", run.id),
             Err(e) => {
-                Self::update_process_failed(&pool, &meeting_id, &e).await;
-                return;
+                // Once the guard drops, status recovery can repair the orphan.
+                error!("Failed to persist terminal status for {}: {}", run.id, e);
             }
-        };
+        }
+    }
+
+    async fn generate(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        policy: RequestPolicy<'_>,
+        text: String,
+        model_provider: String,
+        model_name: String,
+        custom_prompt: String,
+        template_id: String,
+        summary_language: Option<String>,
+        generating: impl FnOnce(&str),
+    ) -> Result<GeneratedSummary, SummaryError> {
+        let start_time = Instant::now();
+        policy.check_cancelled()?;
+        let provider = LLMProvider::from_str(&model_provider)?;
 
         // Validate and setup api_key, Flexible for Ollama, BuiltInAI, ClaudeCli, and CustomOpenAI
         let api_key = if provider == LLMProvider::Ollama
@@ -380,24 +305,20 @@ impl SummaryService {
             // (ClaudeCli delegates authentication to the signed-in Claude Code CLI)
             String::new()
         } else {
-            match SettingsRepository::get_api_key(&pool, &model_provider).await {
+            match SettingsRepository::get_api_key(pool, &model_provider).await {
                 Ok(Some(key)) if !key.is_empty() => key,
                 Ok(None) | Ok(Some(_)) => {
-                    let err_msg = format!("API key not found for {}", &model_provider);
-                    Self::update_process_failed(&pool, &meeting_id, &err_msg).await;
-                    return;
+                    return Err(format!("API key not found for {model_provider}").into());
                 }
                 Err(e) => {
-                    let err_msg = format!("Failed to retrieve API key for {}: {}", &model_provider, e);
-                    Self::update_process_failed(&pool, &meeting_id, &err_msg).await;
-                    return;
+                    return Err(format!("Failed to retrieve API key for {model_provider}: {e}").into());
                 }
             }
         };
 
         // Get Ollama endpoint if provider is Ollama
         let ollama_endpoint = if provider == LLMProvider::Ollama {
-            match SettingsRepository::get_model_config(&pool).await {
+            match SettingsRepository::get_model_config(pool).await {
                 Ok(Some(config)) => config.ollama_endpoint,
                 Ok(None) => None,
                 Err(e) => {
@@ -412,7 +333,7 @@ impl SummaryService {
         // Get the explicit Claude Code CLI path if the user set one; None means
         // the backend discovers the executable itself.
         let claude_cli_path = if provider == LLMProvider::ClaudeCli {
-            match SettingsRepository::get_claude_cli_path(&pool).await {
+            match SettingsRepository::get_claude_cli_path(pool).await {
                 Ok(path) => path,
                 Err(e) => {
                     info!("Failed to read Claude Code CLI path: {}, using auto-discovery", e);
@@ -426,7 +347,7 @@ impl SummaryService {
         // Get CustomOpenAI config if provider is CustomOpenAI
         let (custom_openai_endpoint, custom_openai_api_key, custom_openai_max_tokens, custom_openai_temperature, custom_openai_top_p) =
             if provider == LLMProvider::CustomOpenAI {
-                match SettingsRepository::get_custom_openai_config(&pool).await {
+                match SettingsRepository::get_custom_openai_config(pool).await {
                     Ok(Some(config)) => {
                         info!("✓ Using custom OpenAI endpoint: {}", config.endpoint);
                         (
@@ -438,14 +359,10 @@ impl SummaryService {
                         )
                     }
                     Ok(None) => {
-                        let err_msg = "Custom OpenAI provider selected but no configuration found";
-                        Self::update_process_failed(&pool, &meeting_id, err_msg).await;
-                        return;
+                        return Err(SummaryError::Failed("Custom OpenAI provider selected but no configuration found".into()));
                     }
                     Err(e) => {
-                        let err_msg = format!("Failed to retrieve custom OpenAI config: {}", e);
-                        Self::update_process_failed(&pool, &meeting_id, &err_msg).await;
-                        return;
+                        return Err(format!("Failed to retrieve custom OpenAI config: {e}").into());
                     }
                 }
             } else {
@@ -462,20 +379,9 @@ impl SummaryService {
         // Resolve the actual Claude budget BEFORE caching, including defaults.
         // A saved Claude preference must never change another provider's request.
         let final_max_tokens = if provider == LLMProvider::Claude {
-            let configured = match SettingsRepository::get_summary_max_tokens(&pool).await {
-                Ok(value) => value,
-                Err(error) => {
-                    Self::update_process_failed(&pool, &meeting_id, &format!("Could not read summary output limit: {error}")).await;
-                    return;
-                }
-            };
-            match super::llm_client::claude_max_tokens(&model_name, configured) {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    Self::update_process_failed(&pool, &meeting_id, &error).await;
-                    return;
-                }
-            }
+            let configured = SettingsRepository::get_summary_max_tokens(pool).await
+                .map_err(|error| format!("Could not read summary output limit: {error}"))?;
+            Some(super::llm_client::claude_max_tokens(&model_name, configured)?)
         } else if provider == LLMProvider::CustomOpenAI {
             custom_openai_max_tokens
         } else {
@@ -484,7 +390,18 @@ impl SummaryService {
 
         // Dynamically fetch context size based on provider and model
         let token_threshold = if provider == LLMProvider::Ollama {
-            match METADATA_CACHE.get_or_fetch(&model_name, ollama_endpoint.as_deref()).await {
+            // Discovery keeps its own short deadline even for unlimited generation.
+            let probe = METADATA_CACHE.get_or_fetch(&model_name, ollama_endpoint.as_deref());
+            let metadata = if let Some(token) = policy.cancellation {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(SummaryError::Cancelled),
+                    result = probe => result,
+                }
+            } else {
+                probe.await
+            };
+            match metadata {
                 Ok(metadata) => {
                     // Reserve 300 tokens for prompt overhead
                     let optimal = metadata.context_size.saturating_sub(300);
@@ -529,14 +446,14 @@ impl SummaryService {
         };
 
         // Get install-local data directory for BuiltInAI provider (portable build)
-        let app_data_dir = Some(crate::paths::install_data_root());
+        let app_data_dir = (provider == LLMProvider::BuiltInAI).then(crate::paths::install_data_root);
 
         if let Some(code) = &summary_language {
             info!("📝 Summary language preference: {}", code);
         }
 
         let detected_summary_language =
-            Self::read_detected_summary_language(&pool, &meeting_id)
+            Self::read_detected_summary_language(pool, meeting_id)
                 .await
                 .or_else(|| Self::detect_summary_language_from_text(&text));
 
@@ -544,14 +461,8 @@ impl SummaryService {
             info!("📝 Detected transcript summary language: {}", code);
         }
 
-        let template = match templates::get_template(&template_id) {
-            Ok(template) => template,
-            Err(e) => {
-                let err_msg = format!("Failed to load template '{}': {}", template_id, e);
-                Self::update_process_failed(&pool, &meeting_id, &err_msg).await;
-                return;
-            }
-        };
+        let template = templates::get_template(&template_id)
+            .map_err(|e| format!("Failed to load template '{template_id}': {e}"))?;
         let template_fingerprint = template_cache_fingerprint(&template);
 
         let cache_source = build_summary_cache_source(
@@ -569,7 +480,7 @@ impl SummaryService {
             custom_openai_top_p,
         );
 
-        let cached_english = match SummaryProcessesRepository::get_summary_data(&pool, &meeting_id).await {
+        let cached_english = match SummaryProcessesRepository::get_summary_data(pool, meeting_id).await {
             Err(e) => {
                 warn!(
                     "Failed to load prior summary row for cache lookup (meeting_id={}): {}. Falling back to full pass-1 generation.",
@@ -596,14 +507,11 @@ impl SummaryService {
             }),
         };
 
-        emit_progress(
-            "generating",
-            &format!("Generating summary with {model_provider}/{model_name}…"),
-            None,
-        );
+        policy.check_cancelled()?;
+        generating(&format!("Generating summary with {model_provider}/{model_name}…"));
 
         let client = reqwest::Client::new();
-        let result = generate_meeting_summary(
+        let (final_markdown, english_markdown, chunks) = generate_meeting_summary(
             &client,
             &provider,
             &model_name,
@@ -620,136 +528,26 @@ impl SummaryService {
             custom_openai_top_p,
             app_data_dir.as_ref(),
             claude_cli_path.as_deref(),
-            Some(&cancellation_token),
+            policy,
             summary_language.as_deref(),
             detected_summary_language.as_deref(),
             cached_english.as_deref(),
         )
-        .await;
-
-        let duration = start_time.elapsed().as_secs_f64();
-
-        match result {
-            Ok((final_markdown, english_markdown, num_chunks)) => {
-                if cancellation_token.is_cancelled() {
-                    info!("Discarding completed summary after cancellation for meeting_id: {}", meeting_id);
-                    if let Err(db_err) = SummaryProcessesRepository::update_process_cancelled(&pool, &meeting_id).await {
-                        error!("Failed to update DB status to cancelled for {}: {}", meeting_id, db_err);
-                    }
-                    emit_progress("cancelled", "Summary generation cancelled", None);
-                    return;
-                }
-                info!(
-                    "✓ Successfully processed {} chunks for meeting_id: {}. Duration: {:.2}s",
-                    num_chunks, meeting_id, duration
-                );
-                info!("Final markdown generated ({} chars)", final_markdown.len());
-
-                let result_json = build_summary_result_json(
-                    &final_markdown,
-                    &english_markdown,
-                    cache_source,
-                    summary_language.as_deref(),
-                );
-
-                // Update database with completed status
-                match SummaryProcessesRepository::update_process_completed(
-                    &pool,
-                    &meeting_id,
-                    result_json.clone(),
-                    num_chunks,
-                    duration,
-                )
-                .await
-                {
-                    Err(e) => {
-                        error!(
-                            "Failed to save completed process for {}: {}",
-                            meeting_id, e
-                        );
-                        emit_progress("error", &format!("Failed to save summary: {e}"), None);
-                    }
-                    Ok(false) => info!(
-                        "Discarded completed summary because process is no longer pending: {}",
-                        meeting_id
-                    ),
-                    Ok(true) => {
-                        // Commit the generated name before completion is emitted:
-                        // the UI refetches both the meeting and sidebar on that event.
-                        if let Some(title) = extract_meeting_name_from_markdown(&final_markdown) {
-                            if let Err(error) = MeetingsRepository::update_generated_meeting_title(
-                                &pool, &meeting_id, &title,
-                            ).await {
-                                error!("Summary saved, but generated title update failed for {}: {}", meeting_id, error);
-                            }
-                        }
-                        info!(
-                            "Summary saved successfully for meeting_id: {}",
-                            meeting_id
-                        );
-                        emit_progress("completed", "Summary ready", Some(result_json));
-                    }
-                }
-            }
-            Err(e) => {
-                // Check if error is due to cancellation
-                if e.contains("cancelled") {
-                    info!("Summary generation was cancelled for meeting_id: {}", meeting_id);
-                    if let Err(db_err) = SummaryProcessesRepository::update_process_cancelled(&pool, &meeting_id).await {
-                        error!("Failed to update DB status to cancelled for {}: {}", meeting_id, db_err);
-                    }
-                    emit_progress("cancelled", "Summary generation cancelled", None);
-                } else {
-                    Self::update_process_failed(&pool, &meeting_id, &e).await;
-                    emit_progress("error", &e, None);
-                }
-            }
-        }
-    }
-
-    /// Updates the summary process status to failed with error message
-    ///
-    /// # Arguments
-    /// * `pool` - SQLx connection pool
-    /// * `meeting_id` - Meeting identifier
-    /// * `error_msg` - Error message to store
-    async fn update_process_failed(pool: &SqlitePool, meeting_id: &str, error_msg: &str) {
-        error!(
-            "Processing failed for meeting_id {}: {}",
-            meeting_id, error_msg
-        );
-        if let Err(e) =
-            SummaryProcessesRepository::update_process_failed(pool, meeting_id, error_msg).await
-        {
-            error!(
-                "Failed to update DB status to failed for {}: {}",
-                meeting_id, e
-            );
-        }
+        .await?;
+        Ok(GeneratedSummary {
+            data: build_summary_result_json(
+                &final_markdown, &english_markdown, cache_source, summary_language.as_deref(),
+            ),
+            title: extract_meeting_name_from_markdown(&final_markdown),
+            chunks,
+            seconds: start_time.elapsed().as_secs_f64(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn summary_registration_rejects_overlap_and_cleans_up_its_own_token() {
-        let meeting_id = format!("meeting-{}", uuid::Uuid::new_v4());
-        let registration = SummaryService::try_register_cancellation_token(&meeting_id).unwrap();
-        assert!(SummaryService::try_register_cancellation_token(&meeting_id).is_none());
-
-        let unrelated_meeting_id = format!("meeting-{}", uuid::Uuid::new_v4());
-        let unrelated =
-            SummaryService::try_register_cancellation_token(&unrelated_meeting_id).unwrap();
-        SummaryService::cleanup_cancellation_token(&meeting_id, &unrelated);
-        assert!(SummaryService::try_register_cancellation_token(&meeting_id).is_none());
-
-        SummaryService::cleanup_cancellation_token(&meeting_id, &registration);
-        let replacement = SummaryService::try_register_cancellation_token(&meeting_id).unwrap();
-        SummaryService::cleanup_cancellation_token(&meeting_id, &replacement);
-        SummaryService::cleanup_cancellation_token(&unrelated_meeting_id, &unrelated);
-    }
 
     #[test]
     fn test_strip_leading_title_with_body() {

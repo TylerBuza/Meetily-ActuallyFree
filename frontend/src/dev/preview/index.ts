@@ -41,6 +41,7 @@ const state = {
   links: fx.speakerLinks.map((link) => ({ ...link })),
   notes: new Map<string, { markdown: string | null; json: unknown[] | null; updatedAt: string }>(),
   summaries: new Map<string, string | null>(),
+  summaryTimeout: { minutes: 5 } as { minutes: number } | 'unlimited',
   actionItems: [] as ActionItemRow[],
   actionSynced: new Set<string>(),
   transcripts: new Map<string, fx.PreviewTranscript[]>(),
@@ -467,6 +468,11 @@ function handle(cmd: string, args: Args): unknown {
       return new Promise((resolve) => setTimeout(() => resolve(previewPeaks(String(args.filePath).slice(PREVIEW_AUDIO.length))), 300));
     case 'api_get_model_config':
       return { provider: 'ollama', model: 'llama3.2:3b', whisperModel: 'large-v3', apiKey: null, ollamaEndpoint: null };
+    case 'api_get_summary_timeout':
+      return state.summaryTimeout;
+    case 'api_save_summary_timeout':
+      state.summaryTimeout = args.timeout;
+      return null;
     case 'api_get_transcript_config':
       return { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v3-int8', apiKey: null };
     case 'api_list_templates':
@@ -560,7 +566,7 @@ function handle(cmd: string, args: Args): unknown {
     }
     case 'api_get_summary': {
       const text = summary(args.meetingId);
-      return text ? { status: 'completed', data: { markdown: text } } : { status: 'idle', data: null };
+      return { meeting_id: args.meetingId, process_id: null, status: text ? 'completed' : 'idle', data: text ? { markdown: text } : null };
     }
     case 'api_save_meeting_summary': {
       const data = args.summary ?? {};

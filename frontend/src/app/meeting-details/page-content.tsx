@@ -54,7 +54,6 @@ function clampDocumentWidth(width: number, frame: number) {
 export default function PageContent({
   meeting,
   summaryData,
-  summaryUserEdited = false,
   isPostCallRecording = false,
   shouldAutoGenerate = false,
   onAutoGenerateComplete,
@@ -72,11 +71,10 @@ export default function PageContent({
 }: {
   meeting: MeetingMetadata & { transcripts: Transcript[] };
   summaryData: Summary | null;
-  summaryUserEdited?: boolean;
   isPostCallRecording?: boolean;
   shouldAutoGenerate?: boolean;
   onAutoGenerateComplete?: () => void;
-  onSummaryReady?: (summary: Summary) => void;
+  onSummaryReady?: (summary: Summary | null, canAutoGenerate?: boolean) => void;
   onMeetingUpdated?: () => Promise<void>;
   onRefetchTranscripts?: () => Promise<void>;
   segments?: TranscriptSegmentData[];
@@ -195,9 +193,9 @@ export default function PageContent({
 
   // ---- Summary state ---------------------------------------------------------
   const setAiSummary = useCallback(
-    (summary: Summary | null) => {
+    (summary: Summary | null, canAutoGenerate?: boolean) => {
       meetingData.setAiSummary(summary);
-      if (summary && onSummaryReady) onSummaryReady(summary);
+      onSummaryReady?.(summary, canAutoGenerate);
     },
     [meetingData.setAiSummary, onSummaryReady],
   );
@@ -275,10 +273,8 @@ export default function PageContent({
         } finally {
           if (autoSummaryInFlight.get(meeting.id) === attempt) autoSummaryInFlight.delete(meeting.id);
         }
-        if (accepted) {
-          sessionStorage.setItem(key, 'started');
-          onAutoGenerateComplete?.();
-        }
+        if (accepted) sessionStorage.setItem(key, 'started');
+        onAutoGenerateComplete?.();
         return;
       }
       await summaryGeneration.handleGenerateSummary('');
@@ -532,16 +528,25 @@ export default function PageContent({
           <MeetingDocument
             meetingId={meeting.id}
             aiSummary={meetingData.aiSummary}
-            summaryUserEdited={summaryUserEdited}
+            summaryUserEdited={summaryGeneration.userEdited}
+            onSummaryEdited={() => summaryGeneration.setUserEdited(true)}
+            statusUnavailable={summaryGeneration.statusUnavailable}
+            onRetryStatus={summaryGeneration.retryStatus}
             onSummaryChange={handleSummaryChange}
             summaryStatus={summaryGeneration.summaryStatus}
             summaryError={summaryGeneration.summaryError}
             statusMessage={summaryGeneration.getSummaryStatusMessage}
-            onGenerate={() => void summaryGeneration.handleGenerateSummary('')}
+            onGenerate={() => {
+              onAutoGenerateComplete?.();
+              void summaryGeneration.handleGenerateSummary('');
+            }}
             onRegenerate={async (instructions) => {
               await summaryGeneration.handleRegenerateSummary(instructions);
             }}
-            onStop={summaryGeneration.handleStopGeneration}
+            onStop={() => {
+              onAutoGenerateComplete?.();
+              void summaryGeneration.handleStopGeneration();
+            }}
             hasTranscript={hasTranscript}
             transcript={transcriptSegments}
             onSeek={(seconds) => audio.seek(seconds, true)}

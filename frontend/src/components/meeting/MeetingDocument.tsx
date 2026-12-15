@@ -50,15 +50,17 @@ import {
 import { syncMeetingActionItems, type TranscriptLine } from '@/lib/action-item-sync';
 import { extractActionItems } from '@/lib/action-items';
 import { completeSummaryMarkdown } from '@/lib/summary-markdown';
+import type { SummaryStatus } from '@/lib/summary-watch';
 import { labelForCode } from '@/lib/summary-languages';
 import { readMeetingSummaryLanguage, saveMeetingSummaryLanguage } from '@/lib/summary-language-preferences';
-
-type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
 export interface MeetingDocumentProps {
   meetingId: string;
   aiSummary: any;
   summaryUserEdited: boolean;
+  onSummaryEdited: () => void;
+  statusUnavailable: boolean;
+  onRetryStatus: () => void;
   onSummaryChange: (summary: any, source: 'user' | 'system') => void;
   summaryStatus: SummaryStatus;
   summaryError: string | null;
@@ -139,7 +141,10 @@ export function MeetingDocument(props: MeetingDocumentProps) {
 function NotesTab({
   meetingId,
   aiSummary,
-  summaryUserEdited,
+  summaryUserEdited: userEdited,
+  onSummaryEdited,
+  statusUnavailable,
+  onRetryStatus,
   onSummaryChange,
   summaryStatus,
   summaryError,
@@ -206,8 +211,6 @@ function NotesTab({
   const blocks: unknown[] | null = Array.isArray(aiSummary?.summary_json) ? aiSummary.summary_json : null;
   const [revision, setRevision] = useState(0);
   const lastEditorMarkdown = useRef<string | null>(null);
-  const [userEdited, setUserEdited] = useState(summaryUserEdited);
-  useEffect(() => setUserEdited(summaryUserEdited), [summaryUserEdited]);
 
   // Remount the editor only for content it did not produce itself.
   useEffect(() => {
@@ -221,7 +224,9 @@ function NotesTab({
   const transcriptRef = useRef(transcript);
   transcriptRef.current = transcript;
   useEffect(() => {
-    if (!aiSummary || syncing.current || !markdown.trim()) return;
+    // A pending or restored result is the user's previous summary. Do not
+    // rewrite it or its action items as though it were a new completion.
+    if (summaryStatus !== 'completed' || userEdited || !aiSummary || syncing.current || !markdown.trim()) return;
     // Only summaries that arrive from generation or storage are sorted; a
     // section the user is typing into stays where they put it.
     if (lastEditorMarkdown.current !== null && lastEditorMarkdown.current === markdown) return;
@@ -236,7 +241,7 @@ function NotesTab({
       .finally(() => {
         syncing.current = false;
       });
-  }, [aiSummary, markdown, meetingId, onSummaryChange]);
+  }, [aiSummary, markdown, meetingId, onSummaryChange, summaryStatus, userEdited]);
 
   const summarySaver = useAutosave<NotesContent>(async (content) => {
     await invoke('api_save_meeting_summary', {
@@ -244,7 +249,6 @@ function NotesTab({
       summary: { markdown: content.markdown, summary_json: content.json },
       userEdit: true,
     });
-    setUserEdited(true);
   });
 
   const generating = summaryStatus === 'processing' || summaryStatus === 'summarizing' || summaryStatus === 'regenerating';
@@ -284,6 +288,7 @@ function NotesTab({
   const [instructions, setInstructions] = useState('');
   const [regenerating, setRegenerating] = useState(false);
   const [regenerateReason, setRegenerateReason] = useState<string | undefined>();
+  const editedSummarySaved = summarySaver.state === 'idle' || summarySaver.state === 'saved';
   useEffect(() => {
     if (!regenerateRequest?.open) return;
     setInstructions(regenerateRequest.context);
@@ -293,12 +298,11 @@ function NotesTab({
   }, [regenerateRequest, onRegenerateRequestHandled]);
 
   const submitRegenerate = async () => {
+    if (!editedSummarySaved || regenerating || generating || summaryStatus === 'checking') return;
     setRegenerating(true);
     try {
-      await summarySaver.flush();
-      await onRegenerate(instructions.trim());
-      setUserEdited(false);
       setRegenerateOpen(false);
+      await onRegenerate(instructions.trim());
     } finally {
       setRegenerating(false);
     }
@@ -444,8 +448,8 @@ function NotesTab({
                   <Square className="!size-3" fill="currentColor" />
                   Stop
                 </Button>
-              ) : hasSummary ? (
-                <Button variant="secondary" size="sm" className="h-7 text-xs" onClick={() => setRegenerateOpen(true)} disabled={!hasTranscript}>
+              ) : hasSummary && summaryStatus !== 'checking' ? (
+                <Button variant="secondary" size="sm" className="h-7 text-xs" onClick={() => setRegenerateOpen(true)} disabled={!hasTranscript || !editedSummarySaved}>
                   <RefreshCw />
                   Regenerate
                 </Button>
@@ -453,20 +457,28 @@ function NotesTab({
             </div>
           </div>
 
-          {summaryError && !generating && (
+          {statusUnavailable && (
+            <div role="alert" className="mb-3 flex items-center gap-3 text-xs text-af-text-2">
+              Could not check summary status.
+              <Button size="xs" variant="secondary" onClick={onRetryStatus}>Check again</Button>
+            </div>
+          )}
+          {summaryError && !generating && summaryStatus !== 'checking' && (
             <div role="alert" className="mb-3 flex items-start gap-3 rounded-xl border border-af-danger/30 bg-af-danger/[0.07] px-3.5 py-3">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-af-danger" />
               <div className="min-w-0 flex-1">
                 <p className="text-[13px] font-medium text-af-text">The summary could not be generated</p>
                 <p className="mt-0.5 break-words text-xs text-af-text-2">{summaryError}</p>
               </div>
-              <Button size="xs" variant="secondary" onClick={() => (hasSummary ? setRegenerateOpen(true) : onGenerate())}>
+              <Button size="xs" variant="secondary" disabled={!editedSummarySaved} onClick={() => (hasSummary ? setRegenerateOpen(true) : onGenerate())}>
                 Try again
               </Button>
             </div>
           )}
 
-          {generating ? (
+          {summaryStatus === 'checking' ? (
+            !statusUnavailable && <Skeleton className="h-16 w-full" />
+          ) : generating ? (
             <div className="space-y-3 rounded-xl border border-af-border p-4">
               <p className="flex items-center gap-2 text-xs text-af-text-2">
                 <Wand2 className="h-3.5 w-3.5 animate-af-breathe text-af-accent" />
@@ -484,6 +496,7 @@ function NotesTab({
               placeholder="The summary is empty."
               onChange={(content) => {
                 lastEditorMarkdown.current = completeSummaryMarkdown({ markdown: content.markdown });
+                onSummaryEdited();
                 onSummaryChange({ markdown: content.markdown, summary_json: content.json }, 'user');
                 summarySaver.schedule(content);
               }}
@@ -554,7 +567,7 @@ function NotesTab({
             <Button variant="ghost" onClick={() => setRegenerateOpen(false)} disabled={regenerating}>
               Cancel
             </Button>
-            <Button onClick={() => void submitRegenerate()} loading={regenerating}>
+            <Button onClick={() => void submitRegenerate()} loading={regenerating} disabled={!editedSummarySaved || generating || summaryStatus === 'checking'}>
               {userEdited ? 'Replace and regenerate' : 'Regenerate'}
             </Button>
           </DialogFooter>

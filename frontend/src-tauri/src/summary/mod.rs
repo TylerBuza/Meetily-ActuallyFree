@@ -35,6 +35,8 @@ pub(crate) mod language_detection;
 pub mod llm_client;
 pub(crate) mod metadata;
 pub mod processor;
+mod run;
+pub(crate) use run::cancel_deleted_meeting;
 pub mod service;
 pub mod summary_engine;
 pub mod template_commands;

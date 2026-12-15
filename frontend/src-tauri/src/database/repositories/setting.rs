@@ -24,11 +24,64 @@ pub struct SaveTranscriptConfigRequest {
 
 pub struct SettingsRepository;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SummaryTimeout {
+    Minutes(u32),
+    Unlimited,
+}
+
+impl Default for SummaryTimeout {
+    fn default() -> Self {
+        Self::Minutes(5)
+    }
+}
+
+impl SummaryTimeout {
+    pub fn duration(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Minutes(minutes) => Some(std::time::Duration::from_secs(u64::from(minutes) * 60)),
+            Self::Unlimited => None,
+        }
+    }
+}
+
 // Transcript providers: localWhisper, deepgram, elevenLabs, groq, openai
 // Summary providers: openai, claude, claude-cli, ollama, groq, added openrouter
 // NOTE: Handle data exclusion in the higher layer as this is database abstraction layer(using SELECT *)
 
 impl SettingsRepository {
+    pub async fn get_summary_timeout(pool: &SqlitePool) -> Result<SummaryTimeout, sqlx::Error> {
+        let minutes: Option<Option<u32>> =
+            sqlx::query_scalar("SELECT timeout_minutes FROM summary_preferences WHERE id = 1")
+                .fetch_optional(pool)
+                .await?;
+        Ok(match minutes {
+            None => SummaryTimeout::default(),
+            Some(None) => SummaryTimeout::Unlimited,
+            Some(Some(minutes)) => SummaryTimeout::Minutes(minutes),
+        })
+    }
+
+    pub async fn save_summary_timeout(
+        pool: &SqlitePool,
+        timeout: SummaryTimeout,
+    ) -> Result<(), sqlx::Error> {
+        let minutes = match timeout {
+            SummaryTimeout::Unlimited => None,
+            SummaryTimeout::Minutes(value @ 1..=1440) => Some(value),
+            _ => return Err(sqlx::Error::Protocol("Enter 1–1440 whole minutes.".into())),
+        };
+        sqlx::query(
+            "INSERT INTO summary_preferences (id, timeout_minutes) VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET timeout_minutes = excluded.timeout_minutes",
+        )
+        .bind(minutes)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn get_model_config(
         pool: &SqlitePool,
     ) -> std::result::Result<Option<Setting>, sqlx::Error> {

@@ -1,4 +1,5 @@
 use crate::database::models::SummaryProcess;
+use crate::database::repositories::meeting::MeetingsRepository;
 use chrono::Utc;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -12,20 +13,15 @@ impl SummaryProcessesRepository {
         pool: &SqlitePool,
         meeting_id: &str,
     ) -> Result<Option<SummaryProcess>, sqlx::Error> {
-        sqlx::query_as::<_, SummaryProcess>("SELECT * FROM summary_processes WHERE meeting_id = ?")
-            .bind(meeting_id)
-            .fetch_optional(pool)
-            .await
-    }
-
-    /// Whether the user changed the generated summary since it was produced.
-    pub async fn is_user_edited(pool: &SqlitePool, meeting_id: &str) -> Result<bool, sqlx::Error> {
-        let edited: Option<bool> =
-            sqlx::query_scalar("SELECT user_edited FROM summary_processes WHERE meeting_id = ?")
-                .bind(meeting_id)
-                .fetch_optional(pool)
-                .await?;
-        Ok(edited.unwrap_or(false))
+        // A long-running request can be polled many times. Read one snapshot
+        // including title and edit provenance, never the meeting's transcripts.
+        sqlx::query_as::<_, SummaryProcess>(
+            "SELECT p.*, m.title AS meeting_name FROM summary_processes p
+             JOIN meetings m ON m.id = p.meeting_id WHERE p.meeting_id = ?",
+        )
+        .bind(meeting_id)
+        .fetch_optional(pool)
+        .await
     }
 
     /// Saves summary content. `user_edit` marks the text as the user's so
@@ -87,21 +83,10 @@ impl SummaryProcessesRepository {
         Ok(true)
     }
 
-    pub async fn get_summary_data_for_meeting(
-        pool: &SqlitePool,
-        meeting_id: &str,
-    ) -> Result<Option<SummaryProcess>, sqlx::Error> {
-        sqlx::query_as::<_, SummaryProcess>(
-            "SELECT p.* FROM summary_processes p JOIN transcript_chunks t ON p.meeting_id = t.meeting_id WHERE p.meeting_id = ?",
-        )
-        .bind(meeting_id)
-        .fetch_optional(pool)
-        .await
-    }
-
     pub async fn create_or_reset_process(
         pool: &SqlitePool,
         meeting_id: &str,
+        process_id: &str,
     ) -> Result<(), sqlx::Error> {
         log_info!(
             "Creating or resetting summary process for meeting_id: {}",
@@ -110,19 +95,22 @@ impl SummaryProcessesRepository {
         let now = Utc::now();
         sqlx::query(
             r#"
-            INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, start_time, result, error)
-            VALUES (?, 'PENDING', ?, ?, ?, NULL, NULL)
+            INSERT INTO summary_processes (meeting_id, process_id, status, created_at, updated_at, start_time)
+            VALUES (?, ?, 'PENDING', ?, ?, ?)
             ON CONFLICT(meeting_id) DO UPDATE SET
+                process_id = excluded.process_id,
                 status = 'PENDING',
                 updated_at = excluded.updated_at,
                 start_time = excluded.start_time,
-                result_backup = result,
+                end_time = NULL,
+                result_backup = COALESCE(result, result_backup),
                 result_backup_timestamp = excluded.updated_at,
-                result = result,
+                result = COALESCE(result, result_backup),
                 error = NULL
             "#
         )
         .bind(meeting_id)
+        .bind(process_id)
         .bind(now)
         .bind(now)
         .bind(now)
@@ -138,19 +126,22 @@ impl SummaryProcessesRepository {
     pub async fn update_process_completed(
         pool: &SqlitePool,
         meeting_id: &str,
-        result: Value, // Keep this as Value to handle both old and new formats if needed
+        process_id: &str,
+        result: &Value,
+        generated_title: Option<&str>,
         chunk_count: i64,
         processing_time: f64,
     ) -> Result<bool, sqlx::Error> {
         let now = Utc::now();
-        let result_str = serde_json::to_string(&result)
+        let result_str = serde_json::to_string(result)
             .map_err(|e| sqlx::Error::Protocol(format!("Failed to serialize result: {}", e)))?;
 
+        let mut transaction = pool.begin().await?;
         let result = sqlx::query(
             r#"
             UPDATE summary_processes
             SET status = 'completed', result = ?, updated_at = ?, end_time = ?, chunk_count = ?, processing_time = ?, error = NULL, result_backup = NULL, result_backup_timestamp = NULL, user_edited = 0
-            WHERE meeting_id = ? AND status = 'PENDING'
+            WHERE meeting_id = ? AND process_id = ? AND status = 'PENDING'
             "#
         )
         .bind(result_str)
@@ -159,9 +150,11 @@ impl SummaryProcessesRepository {
         .bind(chunk_count)
         .bind(processing_time)
         .bind(meeting_id)
-        .execute(pool)
+        .bind(process_id)
+        .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
+            transaction.rollback().await?;
             return Ok(false);
         }
         // A new summary can carry new action items. Clearing the marker lets the
@@ -169,8 +162,13 @@ impl SummaryProcessesRepository {
         // meeting page is not open when the summary finishes.
         sqlx::query("UPDATE meetings SET action_items_source = NULL WHERE id = ?")
             .bind(meeting_id)
-            .execute(pool)
+            .execute(&mut *transaction)
             .await?;
+        if let Some(title) = generated_title {
+            MeetingsRepository::update_generated_meeting_title(&mut transaction, meeting_id, title)
+                .await?;
+        }
+        transaction.commit().await?;
         log_info!(
             "Summary completed and backup cleared for meeting_id: {}",
             meeting_id
@@ -178,71 +176,42 @@ impl SummaryProcessesRepository {
         Ok(true)
     }
 
-    pub async fn update_process_failed(
+    /// Only a matching pending run may restore a result. A NULL id is used
+    /// solely to recover a pre-migration row after an interrupted run.
+    pub async fn finish_unsuccessful(
         pool: &SqlitePool,
         meeting_id: &str,
-        error: &str,
-    ) -> Result<(), sqlx::Error> {
+        process_id: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
         let now = Utc::now();
-
-        // Restore from backup if it exists, otherwise keep current result
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE summary_processes
             SET
-                status = 'failed',
+                status = ?,
                 error = ?,
                 updated_at = ?,
                 end_time = ?,
-                result = COALESCE(result_backup, result),
+                result = COALESCE(result, result_backup),
                 result_backup = NULL,
                 result_backup_timestamp = NULL
-            WHERE meeting_id = ? AND status = 'PENDING'
+            WHERE meeting_id = ? AND process_id IS ?
+                AND lower(status) IN ('pending', 'processing', 'summarizing')
             "#,
         )
+        .bind(if error.is_some() {
+            "failed"
+        } else {
+            "cancelled"
+        })
         .bind(error)
         .bind(now)
         .bind(now)
         .bind(meeting_id)
+        .bind(process_id)
         .execute(pool)
         .await?;
-        log_info!(
-            "Summary generation failed and backup restored for meeting_id: {}",
-            meeting_id
-        );
-        Ok(())
-    }
-
-    pub async fn update_process_cancelled(
-        pool: &SqlitePool,
-        meeting_id: &str,
-    ) -> Result<(), sqlx::Error> {
-        let now = Utc::now();
-
-        // Restore from backup if it exists, otherwise keep current result
-        sqlx::query(
-            r#"
-            UPDATE summary_processes
-            SET
-                status = 'cancelled',
-                updated_at = ?,
-                end_time = ?,
-                error = 'Generation was cancelled by user',
-                result = COALESCE(result_backup, result),
-                result_backup = NULL,
-                result_backup_timestamp = NULL
-            WHERE meeting_id = ? AND status = 'PENDING'
-            "#,
-        )
-        .bind(now)
-        .bind(now)
-        .bind(meeting_id)
-        .execute(pool)
-        .await?;
-        log_info!(
-            "Marked summary process as cancelled and restored backup for meeting_id: {}",
-            meeting_id
-        );
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 }

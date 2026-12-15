@@ -271,30 +271,27 @@ impl MeetingsRepository {
     /// Generated titles never acquire ownership of a manual title. The SQL
     /// predicate, rather than an earlier read, arbitrates concurrent renames.
     pub async fn update_generated_meeting_title(
-        pool: &SqlitePool,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         meeting_id: &str,
         new_title: &str,
     ) -> Result<bool, SqlxError> {
         if new_title.trim().is_empty() { return Ok(false); }
-        let mut transaction = pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE meetings SET title = ?, updated_at = ? WHERE id = ? AND title_is_manual = 0",
         )
         .bind(new_title.trim())
         .bind(Utc::now())
         .bind(meeting_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
         if updated.rows_affected() == 0 {
-            transaction.rollback().await?;
             return Ok(false);
         }
         // Keep the legacy chunk display name synchronized in the same commit.
         // Recording folder paths, transcript text and timing are not renamed.
         sqlx::query("UPDATE transcript_chunks SET meeting_name = ? WHERE meeting_id = ?")
             .bind(new_title.trim()).bind(meeting_id)
-            .execute(&mut *transaction).await?;
-        transaction.commit().await?;
+            .execute(&mut **transaction).await?;
         Ok(true)
     }
 }
@@ -463,17 +460,25 @@ mod tests {
         assert_eq!((refreshed[0].label.as_str(), refreshed[0].count), ("Speaker 1", 101));
     }
 
+    async fn apply_generated_title(pool: &SqlitePool, title: &str) -> bool {
+        let mut tx = pool.begin().await.unwrap();
+        let applied = MeetingsRepository::update_generated_meeting_title(&mut tx, "meeting-1", title)
+            .await.unwrap();
+        tx.commit().await.unwrap();
+        applied
+    }
+
     #[tokio::test]
     async fn generated_title_updates_automatic_names_but_manual_renames_win() {
         let pool = test_pool().await;
         insert_meeting(&pool, false).await;
-        assert!(MeetingsRepository::update_generated_meeting_title(&pool, "meeting-1", "Budget Review").await.unwrap());
+        assert!(apply_generated_title(&pool, "Budget Review").await);
         let row: (String, bool, String) = sqlx::query_as(
             "SELECT m.title, m.title_is_manual, c.meeting_name FROM meetings m JOIN transcript_chunks c ON c.meeting_id=m.id WHERE m.id='meeting-1'",
         ).fetch_one(&pool).await.unwrap();
         assert_eq!(row, ("Budget Review".into(), false, "Budget Review".into()));
         assert!(MeetingsRepository::update_meeting_title(&pool, "meeting-1", "My title").await.unwrap());
-        assert!(!MeetingsRepository::update_generated_meeting_title(&pool, "meeting-1", "Later summary").await.unwrap());
+        assert!(!apply_generated_title(&pool, "Later summary").await);
         let row: (String, String) = sqlx::query_as(
             "SELECT m.title, c.meeting_name FROM meetings m JOIN transcript_chunks c ON c.meeting_id=m.id WHERE m.id='meeting-1'",
         ).fetch_one(&pool).await.unwrap();
@@ -484,7 +489,7 @@ mod tests {
     async fn generated_title_preserves_existing_manual_names() {
         let pool = test_pool().await;
         insert_meeting(&pool, true).await;
-        assert!(!MeetingsRepository::update_generated_meeting_title(&pool, "meeting-1", "Generated").await.unwrap());
+        assert!(!apply_generated_title(&pool, "Generated").await);
         let title: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id='meeting-1'").fetch_one(&pool).await.unwrap();
         assert_eq!(title, "Original");
     }

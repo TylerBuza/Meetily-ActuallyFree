@@ -1,7 +1,8 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { Transcript, Summary } from '@/types';
 import { ModelConfig } from '@/components/ModelSettingsModal';
-import { useSidebar } from '@/components/Sidebar/SidebarProvider';
+import { watchSummary, type SummaryStatus } from '@/lib/summary-watch';
+import { parseSummaryData } from '@/lib/summary-markdown';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
@@ -40,18 +41,21 @@ async function claudeCliPreflight(): Promise<{ message: string; installed: boole
 
 async function resolveSummaryLanguage(
   meetingId: string,
-  transcriptTexts: string[]
+  transcriptTexts: string[],
+  isCurrent: () => boolean,
 ): Promise<string | null> {
   try {
     const perMeeting = await readMeetingSummaryLanguage(meetingId);
     if (perMeeting.language) return perMeeting.language;
   } catch (err) {
+    if (!isCurrent()) return null;
     console.warn('Failed to load meeting summary language:', err);
     toast.warning('Could not load saved summary language', {
       description: 'Using Auto for this generation.',
     });
   }
 
+  if (!isCurrent()) return null;
   try {
     const cachedDetected = await readCachedDetectedSummaryLanguage(meetingId);
     if (cachedDetected) return cachedDetected;
@@ -59,8 +63,10 @@ async function resolveSummaryLanguage(
     console.warn('Failed to load cached detected summary language:', err);
   }
 
+  if (!isCurrent()) return null;
   try {
     const detection = await detectAndCacheSummaryLanguage(meetingId, transcriptTexts);
+    if (!isCurrent()) return null;
     if (detection.reason === 'tie') {
       toast.warning('Bilingual transcript detected', {
         description: 'Pick a summary language manually if Auto chooses the wrong fallback.',
@@ -73,8 +79,10 @@ async function resolveSummaryLanguage(
   }
 }
 
-type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
-let recoveryPollSequence = 0;
+type StartResponse = { process_id: string };
+// A route remount can precede the start acknowledgement (and even the pending
+// row). Join only that short IPC window; the native worker owns the job itself.
+const pendingStarts = new Map<string, Promise<StartResponse>>();
 
 interface UseSummaryGenerationProps {
   meeting: any;
@@ -83,7 +91,7 @@ interface UseSummaryGenerationProps {
   isModelConfigLoading: boolean;
   selectedTemplate: string;
   onMeetingUpdated?: () => Promise<void>;
-  setAiSummary: (summary: Summary | null) => void;
+  setAiSummary: (summary: Summary | null, canAutoGenerate?: boolean) => void;
   onOpenModelSettings?: () => void;
   /** Tidies each line before it is sent (Labs clean transcript). The saved transcript is not changed. */
   cleanText?: (text: string) => string;
@@ -100,31 +108,117 @@ export function useSummaryGeneration({
   onOpenModelSettings,
   cleanText,
 }: UseSummaryGenerationProps) {
-  const [summaryStatus, setSummaryStatus] = useState<SummaryStatus>('idle');
+  const [summaryStatus, setSummaryStatus] = useState<SummaryStatus>('checking');
   const [summaryError, setSummaryError] = useState<string | null>(null);
 
-  const { startSummaryPolling, stopSummaryPolling } = useSidebar();
-  const completionHandledRef = useRef(false);
+  const [userEdited, setUserEdited] = useState(false);
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
+  const watchRef = useRef<ReturnType<typeof watchSummary> | null>(null);
   const activeMeetingIdRef = useRef(meeting.id);
   const activeProcessIdRef = useRef<string | null>(null);
+  const startingRef = useRef<Promise<StartResponse> | null>(null);
   const mountedRef = useRef(true);
   const summaryRequestGenerationRef = useRef(0);
   const setAiSummaryRef = useRef(setAiSummary);
   const cleanTextRef = useRef(cleanText);
   cleanTextRef.current = cleanText;
   const onMeetingUpdatedRef = useRef(onMeetingUpdated);
-  const stopSummaryPollingRef = useRef(stopSummaryPolling);
   setAiSummaryRef.current = setAiSummary;
   onMeetingUpdatedRef.current = onMeetingUpdated;
-  stopSummaryPollingRef.current = stopSummaryPolling;
   activeMeetingIdRef.current = meeting.id;
 
-  // Push path: Rust emits `summary-progress` so the UI updates without waiting
-  // for the 5s poll. Polling remains as a fallback for missed events.
+  // Initial hydration, recovery and local generation share a single reader.
+  // A progress event only wakes it: the committed snapshot decides the result.
+  const observe = useCallback((meetingId: string, startedId?: string, startFailure?: string) => {
+    watchRef.current?.dispose();
+    activeProcessIdRef.current = startedId ?? null;
+    if (!startedId) setSummaryStatus('checking');
+    setStatusUnavailable(false);
+    let first = true;
+    watchRef.current = watchSummary(meetingId, (snapshot, pending) => {
+      if (activeMeetingIdRef.current !== meetingId) return;
+      const { status, process_id, error } = snapshot;
+      const tracked = !!process_id && process_id === activeProcessIdRef.current;
+      const local = tracked && process_id === startedId;
+      setStatusUnavailable(false);
+      setSummaryError(null);
+      if (pending) {
+        activeProcessIdRef.current = process_id;
+        if (first || !tracked) {
+          setSummaryStatus(snapshot.data ? 'regenerating' : 'processing');
+          setUserEdited(!!snapshot.userEdited);
+          setAiSummaryRef.current(parseSummaryData(snapshot.data), false);
+        }
+        first = false;
+        return;
+      }
+
+      activeProcessIdRef.current = null;
+      const data = parseSummaryData(snapshot.data);
+      setUserEdited(!!snapshot.userEdited);
+      setAiSummaryRef.current(data, status === 'idle' && !data && !startedId && !startFailure);
+      if (first && startFailure) {
+        setSummaryStatus('error');
+        setSummaryError(startFailure);
+        return;
+      }
+      if (status === 'cancelled') {
+        setSummaryStatus('idle');
+        if (tracked) toast.info('Summary generation stopped');
+        return;
+      }
+      if (status === 'failed' || status === 'error' || (status === 'completed' && !data)) {
+        const message = error || (status === 'completed'
+          ? 'Summary completed without content. Please retry.'
+          : 'Summary generation failed. Please retry.');
+        setSummaryStatus('error');
+        setSummaryError(message);
+        if (local) {
+          toast.error(data ? 'Failed to regenerate summary' : 'Failed to generate summary', {
+            description: data ? `${message} Your previous summary has been restored.` : message,
+          });
+          if (/model.*required/i.test(message)) onOpenModelSettings?.();
+          void Analytics.trackSummaryGenerationCompleted(modelConfig.provider, modelConfig.model, false, undefined, message);
+        }
+        return;
+      }
+
+      setSummaryStatus(data ? 'completed' : 'idle');
+      if (tracked && status === 'completed') {
+        if (local) {
+          toast.success('Summary generated successfully!');
+          void Analytics.trackSummaryGenerationCompleted(modelConfig.provider, modelConfig.model, true);
+        }
+        void onMeetingUpdatedRef.current?.().catch((e) => console.warn('Meeting refresh failed:', e));
+      }
+    }, () => {
+      if (activeMeetingIdRef.current !== meetingId) return;
+      // Keep Stop available for a known run even when status IPC is down.
+      setStatusUnavailable(true);
+    });
+  }, [modelConfig.provider, modelConfig.model, onOpenModelSettings]);
+  const observeRef = useRef(observe);
+  observeRef.current = observe;
+
   useEffect(() => {
     summaryRequestGenerationRef.current += 1;
-    completionHandledRef.current = false;
+    mountedRef.current = true;
     let disposed = false;
+    setSummaryError(null);
+    setStatusUnavailable(false);
+    const starting = pendingStarts.get(meeting.id);
+    if (starting) {
+      startingRef.current = starting;
+      setSummaryStatus('processing');
+      const resume = (response?: StartResponse) => {
+        if (disposed || activeMeetingIdRef.current !== meeting.id) return;
+        startingRef.current = null;
+        observeRef.current(meeting.id, response?.process_id);
+      };
+      void starting.then(resume, () => resume());
+    } else {
+      observeRef.current(meeting.id);
+    }
     let unlisten: (() => void) | undefined;
     (async () => {
       try {
@@ -133,12 +227,9 @@ export function useSummaryGeneration({
           meetingId: string;
           processId: string;
           stage: string;
-          message?: string;
-          data?: any;
-        }>('summary-progress', async (event) => {
-          const { meetingId, processId, stage, message, data } = event.payload || ({} as any);
-          if (activeMeetingIdRef.current !== meeting.id) return;
-          if (meetingId && meetingId !== meeting.id) return;
+        }>('summary-progress', (event) => {
+          const { meetingId, processId, stage } = event.payload;
+          if (disposed || activeMeetingIdRef.current !== meetingId || meetingId !== meeting.id) return;
           if (!processId || processId !== activeProcessIdRef.current) return;
 
           if (stage === 'preparing' || stage === 'generating') {
@@ -147,39 +238,7 @@ export function useSummaryGeneration({
             );
             return;
           }
-          if (stage === 'completed' && data) {
-            if (completionHandledRef.current) return;
-            completionHandledRef.current = true;
-            activeProcessIdRef.current = null;
-            if (data.markdown) {
-              setAiSummaryRef.current({ markdown: data.markdown } as any);
-            } else if (data.summary_json) {
-              setAiSummaryRef.current(data as any);
-            } else {
-              setAiSummaryRef.current(data as any);
-            }
-            setSummaryStatus('completed');
-            setSummaryError(null);
-            stopSummaryPollingRef.current(meeting.id);
-            toast.success('Summary generated successfully!', {
-              description: message || 'Your meeting summary is ready',
-              duration: 4000,
-            });
-            await onMeetingUpdatedRef.current?.();
-            return;
-          }
-          if (stage === 'cancelled') {
-            activeProcessIdRef.current = null;
-            setSummaryStatus('idle');
-            stopSummaryPollingRef.current(meeting.id);
-            return;
-          }
-          if (stage === 'error') {
-            activeProcessIdRef.current = null;
-            setSummaryStatus('error');
-            setSummaryError(message || 'Summary generation failed');
-            stopSummaryPollingRef.current(meeting.id);
-          }
+          void watchRef.current?.refresh();
         });
         if (disposed) {
           registeredUnlisten();
@@ -192,78 +251,14 @@ export function useSummaryGeneration({
     })();
     return () => {
       disposed = true;
+      mountedRef.current = false;
+      startingRef.current = null;
+      activeProcessIdRef.current = null;
+      watchRef.current?.dispose();
+      watchRef.current = null;
       unlisten?.();
     };
   }, [meeting.id]);
-
-  // Reattach after navigation without replaying notifications for a historical
-  // completion. A late hydration request cannot overwrite a new local attempt.
-  useEffect(() => {
-    mountedRef.current = true;
-    const meetingId = meeting.id;
-    const generation = summaryRequestGenerationRef.current;
-    let disposed = false;
-    let pollOwner: string | null = null;
-    const isCurrent = () => !disposed && mountedRef.current &&
-      activeMeetingIdRef.current === meetingId && summaryRequestGenerationRef.current === generation;
-    const applySnapshot = async (result: any, resumed: boolean) => {
-      if (!isCurrent() || (result.meeting_id && result.meeting_id !== meetingId)) return;
-      const status = String(result.status ?? '').toLowerCase();
-      if (status === 'pending' || status === 'processing' || status === 'summarizing') {
-        setSummaryStatus(result.data ? 'regenerating' : 'processing');
-        setSummaryError(null);
-        if (result.data) setAiSummaryRef.current(result.data);
-        return;
-      }
-      activeProcessIdRef.current = null;
-      if (result.data) setAiSummaryRef.current(result.data);
-      if (status === 'failed' || status === 'error') {
-        setSummaryStatus('error');
-        setSummaryError(result.error || 'Summary generation failed. Please retry.');
-      } else if (status === 'completed' && !result.data) {
-        setSummaryStatus('error');
-        setSummaryError('Summary completed without content. Please retry.');
-      } else {
-        setSummaryStatus(result.data ? 'completed' : 'idle');
-        setSummaryError(null);
-      }
-      if (resumed && status === 'completed' && result.data && !completionHandledRef.current) {
-        completionHandledRef.current = true;
-        try {
-          await onMeetingUpdatedRef.current?.();
-        } catch (error) {
-          console.warn('Summary completed but meeting refresh failed:', error);
-        }
-      }
-    };
-    void (async () => {
-      try {
-        const result = await invokeTauri('api_get_summary', { meetingId }) as any;
-        if (!isCurrent()) return;
-        await applySnapshot(result, false);
-        if (!isCurrent()) return;
-        if (['pending', 'processing', 'summarizing'].includes(String(result.status).toLowerCase())) {
-          // A unique local owner, not a native process UUID or shared start time.
-          // Cleanup from an older view must not stop a newer view's same-run poll.
-          pollOwner = `resume:${meetingId}:${++recoveryPollSequence}`;
-          activeProcessIdRef.current = pollOwner;
-          startSummaryPolling(meetingId, pollOwner, (snapshot) => { void applySnapshot(snapshot, true); });
-        }
-      } catch (error) {
-        if (isCurrent()) {
-          setSummaryStatus('error');
-          setSummaryError('Could not restore summary status. Reopen this meeting to retry.');
-          console.error('Failed to restore summary status:', error);
-        }
-      }
-    })();
-    return () => {
-      disposed = true;
-      mountedRef.current = false;
-      // Preserve a newer poll that another mounted view may already own.
-      if (pollOwner) stopSummaryPollingRef.current(meetingId, pollOwner);
-    };
-  }, [meeting.id, startSummaryPolling]);
 
   // Helper to get status message
   const getSummaryStatusMessage = useCallback((status: SummaryStatus) => {
@@ -304,11 +299,10 @@ export function useSummaryGeneration({
       summaryRequestGenerationRef.current === requestGeneration;
     if (!isCurrentRequest()) return false;
 
-    completionHandledRef.current = false;
-    activeProcessIdRef.current = null;
     setSummaryStatus(isRegeneration ? 'regenerating' : 'processing');
     setSummaryError(null);
     let backendAccepted = false;
+    let submitted = false;
 
     try {
       if (!transcriptText.trim()) {
@@ -344,12 +338,14 @@ export function useSummaryGeneration({
       // Resolve explicit metadata override first; Auto detects the transcript language.
       const summaryLanguage = await resolveSummaryLanguage(
         meeting.id,
-        transcriptTexts?.length ? transcriptTexts : [transcriptText]
+        transcriptTexts?.length ? transcriptTexts : [transcriptText],
+        isCurrentRequest,
       );
       if (!isCurrentRequest()) return false;
 
       // Process transcript and get process_id
-      const result = await invokeTauri('api_process_transcript', {
+      submitted = true;
+      const start: Promise<StartResponse> = invokeTauri<StartResponse>('api_process_transcript', {
         text: transcriptText,
         model: modelConfig.provider,
         modelName: modelConfig.model,
@@ -359,233 +355,29 @@ export function useSummaryGeneration({
         customPrompt: customPrompt,
         templateId: selectedTemplate,
         summaryLanguage,
-      }) as { process_id?: unknown };
-
-      const process_id = result.process_id;
+      }).finally(() => {
+        if (pendingStarts.get(requestMeetingId) === start) pendingStarts.delete(requestMeetingId);
+        if (startingRef.current === start) startingRef.current = null;
+      });
+      pendingStarts.set(requestMeetingId, start);
+      startingRef.current = start;
+      const { process_id } = await start;
       if (typeof process_id !== 'string' || !process_id.trim()) {
         throw new Error('Summary backend did not accept the generation request.');
       }
       backendAccepted = true;
       if (!isCurrentRequest()) return backendAccepted;
-      activeProcessIdRef.current = process_id;
-      console.log('Process ID:', process_id);
-
-      // Start global polling via context
-      startSummaryPolling(meeting.id, process_id, async (pollingResult) => {
-        if (!isCurrentRequest()) return;
-        console.log('Summary status:', pollingResult);
-
-        // Handle cancellation
-        if (pollingResult.status === 'cancelled') {
-          activeProcessIdRef.current = null;
-          console.log('Summary generation was cancelled');
-
-          // Reload summary from database (backend has already restored from backup)
-          try {
-            const existingSummary = await invokeTauri('api_get_summary', {
-              meetingId: meeting.id
-            }) as any;
-            if (!isCurrentRequest()) return;
-
-            if (existingSummary?.data) {
-              console.log('Restored previous summary after cancellation');
-              setAiSummary(existingSummary.data);
-              setSummaryStatus('completed');
-            } else {
-              setSummaryStatus('idle');
-            }
-          } catch (error) {
-            if (!isCurrentRequest()) return;
-            console.error('Failed to reload summary after cancellation:', error);
-            setSummaryStatus('idle');
-          }
-
-          setSummaryError(null);
-          return;
-        }
-
-        // Handle errors
-        if (pollingResult.status === 'error' || pollingResult.status === 'failed') {
-          activeProcessIdRef.current = null;
-          console.error('Backend returned error:', pollingResult.error);
-          const errorMessage = pollingResult.error || `Summary ${isRegeneration ? 'regeneration' : 'generation'} failed`;
-
-          // If this was a regeneration, try to restore previous summary from database
-          if (isRegeneration) {
-            try {
-              const existingSummary = await invokeTauri('api_get_summary', {
-                meetingId: meeting.id
-              }) as any;
-              if (!isCurrentRequest()) return;
-
-              if (existingSummary?.data) {
-                console.log('Restored previous summary after regeneration failure');
-                setAiSummary(existingSummary.data);
-                setSummaryStatus('completed');
-                setSummaryError(null);
-
-                // Show error toast with restoration message
-                toast.error(`Failed to regenerate summary`, {
-                  description: `${errorMessage}. Your previous summary has been restored.`,
-                });
-
-                await Analytics.trackSummaryGenerationCompleted(
-                  modelConfig.provider,
-                  modelConfig.model,
-                  false,
-                  undefined,
-                  errorMessage
-                );
-                return;
-              }
-            } catch (error) {
-              if (!isCurrentRequest()) return;
-              console.error('Failed to reload summary after error:', error);
-            }
-          }
-
-          // Continue with normal error handling if not regeneration or reload failed
-          setSummaryError(errorMessage);
-          setSummaryStatus('error');
-
-          // Check if this is a "model is required" error
-          const isModelRequiredError = errorMessage.includes('model is required') ||
-            errorMessage.includes('"model":"required"') ||
-            errorMessage.toLowerCase().includes('model') && errorMessage.toLowerCase().includes('required');
-
-          // Show error toast
-          toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
-            description: errorMessage.includes('Connection refused')
-              ? 'Could not connect to LLM service. Please ensure Ollama or your configured LLM provider is running.'
-              : errorMessage,
-          });
-
-          // Auto-open model settings modal if model is missing
-          if (isModelRequiredError && onOpenModelSettings) {
-            console.log('🔧 Model required error detected, opening model settings...');
-            onOpenModelSettings();
-          }
-
-          await Analytics.trackSummaryGenerationCompleted(
-            modelConfig.provider,
-            modelConfig.model,
-            false,
-            undefined,
-            errorMessage
-          );
-          return;
-        }
-
-        // Handle successful completion (also accept idle+data — some paths leave
-        // the row as idle once the result is written).
-        const status = (pollingResult.status || '').toLowerCase();
-        if ((status === 'completed' || (status === 'idle' && pollingResult.data)) && pollingResult.data) {
-          if (completionHandledRef.current) return;
-          completionHandledRef.current = true;
-          activeProcessIdRef.current = null;
-          console.log('Summary generation completed:', pollingResult.data);
-
-          // Check if backend returned markdown format (new flow)
-          if (pollingResult.data.markdown) {
-            console.log('Received markdown format from backend');
-            setAiSummary({ markdown: pollingResult.data.markdown } as any);
-            setSummaryStatus('completed');
-
-            // Show success toast
-            toast.success('Summary generated successfully!', {
-              description: 'Your meeting summary is ready',
-              duration: 4000,
-            });
-
-            await onMeetingUpdated?.();
-
-            await Analytics.trackSummaryGenerationCompleted(
-              modelConfig.provider,
-              modelConfig.model,
-              true
-            );
-            return;
-          }
-
-          // Legacy format handling
-          const summarySections = Object.entries(pollingResult.data).filter(([key]) => key !== 'MeetingName');
-          const allEmpty = summarySections.every(([, section]) => !(section as any).blocks || (section as any).blocks.length === 0);
-
-          if (allEmpty) {
-            console.error('Summary completed but all sections empty');
-            setSummaryError('Summary generation completed but returned empty content.');
-            setSummaryStatus('error');
-
-            await Analytics.trackSummaryGenerationCompleted(
-              modelConfig.provider,
-              modelConfig.model,
-              false,
-              undefined,
-              'Empty summary generated'
-            );
-            return;
-          }
-
-          // Remove MeetingName from data before formatting
-          const { MeetingName, ...summaryData } = pollingResult.data;
-
-          // Format legacy summary data
-          const formattedSummary: Summary = {};
-          const sectionKeys = pollingResult.data._section_order || Object.keys(summaryData);
-
-          for (const key of sectionKeys) {
-            try {
-              const section = summaryData[key];
-              if (section && typeof section === 'object' && 'title' in section && 'blocks' in section) {
-                const typedSection = section as { title?: string; blocks?: any[] };
-
-                if (Array.isArray(typedSection.blocks)) {
-                  formattedSummary[key] = {
-                    title: typedSection.title || key,
-                    blocks: typedSection.blocks.map((block: any) => ({
-                      ...block,
-                      color: 'default',
-                      content: block?.content?.trim() || ''
-                    }))
-                  };
-                } else {
-                  formattedSummary[key] = {
-                    title: typedSection.title || key,
-                    blocks: []
-                  };
-                }
-              }
-            } catch (error) {
-              console.warn(`Error processing section ${key}:`, error);
-            }
-          }
-
-          setAiSummary(formattedSummary);
-          setSummaryStatus('completed');
-
-          // Show success toast
-          toast.success('Summary generated successfully!', {
-            description: 'Your meeting summary is ready',
-            duration: 4000,
-          });
-
-          await Analytics.trackSummaryGenerationCompleted(
-            modelConfig.provider,
-            modelConfig.model,
-            true
-          );
-
-          await onMeetingUpdated?.();
-        }
-      });
+      observeRef.current(meeting.id, process_id);
       return true;
     } catch (error) {
       console.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary:`, error);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      const errorMessage = error instanceof Error ? error.message : String(error);
       if (!isCurrentRequest()) return backendAccepted;
       setSummaryError(errorMessage);
       setSummaryStatus('error');
-      // Note: We don't clear the summary here because the backend has already restored from backup
+      // Another view may already own the run, or its acknowledgement could
+      // have been lost. Reattach to a live row before offering another start.
+      if (submitted) observeRef.current(meeting.id, undefined, errorMessage);
 
       toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
         description: errorMessage,
@@ -605,13 +397,10 @@ export function useSummaryGeneration({
     meeting.created_at,
     modelConfig,
     selectedTemplate,
-    startSummaryPolling,
-    setAiSummary,
-    onMeetingUpdated,
   ]);
 
   // Helper function to fetch ALL transcripts for summary generation
-  const fetchAllTranscripts = useCallback(async (meetingId: string): Promise<Transcript[]> => {
+  const fetchAllTranscripts = useCallback(async (meetingId: string, isCurrent: () => boolean): Promise<Transcript[]> => {
     try {
       console.log('📊 Fetching all transcripts for meeting:', meetingId);
 
@@ -625,7 +414,7 @@ export function useSummaryGeneration({
       const totalCount = firstPage.total_count;
       console.log(`📊 Total transcripts in database: ${totalCount}`);
 
-      if (totalCount === 0) {
+      if (totalCount === 0 || !isCurrent()) {
         return [];
       }
 
@@ -639,6 +428,7 @@ export function useSummaryGeneration({
       console.log(`✅ Fetched ${allData.transcripts.length} transcripts from database`);
       return allData.transcripts;
     } catch (error) {
+      if (!isCurrent()) return [];
       console.error('❌ Error fetching all transcripts:', error);
       toast.error('Failed to fetch transcripts for summary generation');
       return [];
@@ -671,6 +461,7 @@ export function useSummaryGeneration({
 
   // Public API: Generate summary from transcripts
   const handleGenerateSummary = useCallback(async (customPrompt: string = ''): Promise<boolean> => {
+    if (!watchRef.current?.settled || pendingStarts.has(meeting.id) || activeMeetingIdRef.current !== meeting.id) return false;
     const requestMeetingId = meeting.id;
     const requestGeneration = ++summaryRequestGenerationRef.current;
     const isCurrentRequest = () =>
@@ -688,12 +479,14 @@ export function useSummaryGeneration({
     // Flip the UI into "Generating…" immediately — before the (slow) transcript
     // fetch / model checks — so auto-summary doesn't leave the empty-state
     // "Generate summary" button up for the whole prep phase.
+    watchRef.current?.dispose();
+    setStatusUnavailable(false);
     setSummaryStatus('processing');
     setSummaryError(null);
 
     // CHANGE: Fetch ALL transcripts from database, not from pagination state
     console.log('📊 Fetching all transcripts for summary generation...');
-    const allTranscripts = await fetchAllTranscripts(meeting.id);
+    const allTranscripts = await fetchAllTranscripts(meeting.id, isCurrentRequest);
     if (!isCurrentRequest()) return false;
 
     if (!allTranscripts.length) {
@@ -921,15 +714,18 @@ export function useSummaryGeneration({
 
   // Public API: Regenerate summary from the current saved transcript
   const handleRegenerateSummary = useCallback(async (customPrompt = '') => {
+    if (!watchRef.current?.settled || pendingStarts.has(meeting.id) || activeMeetingIdRef.current !== meeting.id) return;
     const requestMeetingId = meeting.id;
     const requestGeneration = ++summaryRequestGenerationRef.current;
     const isCurrentRequest = () =>
       mountedRef.current && activeMeetingIdRef.current === requestMeetingId &&
       summaryRequestGenerationRef.current === requestGeneration;
+    watchRef.current?.dispose();
+    setStatusUnavailable(false);
     setSummaryStatus('regenerating');
     setSummaryError(null);
 
-    const allTranscripts = await fetchAllTranscripts(meeting.id);
+    const allTranscripts = await fetchAllTranscripts(meeting.id, isCurrentRequest);
     if (!isCurrentRequest()) return;
 
     if (!allTranscripts.length) {
@@ -1000,48 +796,47 @@ export function useSummaryGeneration({
 
   // Public API: Stop ongoing summary generation
   const handleStopGeneration = useCallback(async () => {
-    console.log('Stopping summary generation for meeting:', meeting.id);
     const meetingId = meeting.id;
-    const generation = ++summaryRequestGenerationRef.current;
-    const pollOwner = activeProcessIdRef.current;
-    activeProcessIdRef.current = null;
-    completionHandledRef.current = false;
-
-    try {
-      // Call backend to cancel the summary generation
-      await invokeTauri('api_cancel_summary', { meetingId });
-      console.log('✓ Backend cancellation request sent for meeting:', meeting.id);
-    } catch (error) {
-      console.error('Failed to cancel summary generation:', error);
-      if (mountedRef.current && activeMeetingIdRef.current === meetingId &&
-          summaryRequestGenerationRef.current === generation) {
-        setSummaryStatus('error');
-        setSummaryError('Could not cancel the summary. Reopen this meeting to restore its current status.');
-        toast.error('Summary cancellation failed');
-      }
+    if (!mountedRef.current || activeMeetingIdRef.current !== meetingId) return;
+    const generation = summaryRequestGenerationRef.current;
+    const starting = startingRef.current;
+    let processId = activeProcessIdRef.current;
+    if (!processId && !starting) {
+      // Still fetching transcripts / preflighting. Invalidate this attempt
+      // without sending a meeting-wide Stop to an unrelated native job.
+      summaryRequestGenerationRef.current++;
+      setSummaryStatus('idle');
+      setSummaryError(null);
       return;
     }
-
-    if (!mountedRef.current || activeMeetingIdRef.current !== meetingId ||
-        summaryRequestGenerationRef.current !== generation) return;
-
-    // Stop polling
-    stopSummaryPolling(meetingId, pollOwner ?? undefined);
-
-    // Reset status to idle
-    setSummaryStatus('idle');
-    setSummaryError(null);
-
-    // Show toast notification
-    toast.info('Summary generation stopped', {
-      description: 'You can generate a new summary anytime',
-      duration: 3000,
-    });
-  }, [meeting.id, stopSummaryPolling]);
+    // The start IPC can already have spawned work before its reply arrives.
+    // Honor Stop for that exact ID even if this view unmounts in the meantime.
+    if (starting) {
+      try {
+        processId = (await starting).process_id;
+      } catch {
+        return; // The start handler reports the setup failure.
+      }
+    }
+    if (!processId) return;
+    const isCurrent = () => mountedRef.current && activeMeetingIdRef.current === meetingId &&
+      summaryRequestGenerationRef.current === generation && activeProcessIdRef.current === processId;
+    try {
+      await invokeTauri<boolean>('api_cancel_summary', { meetingId, processId });
+    } catch {
+      if (isCurrent()) toast.error('Could not cancel the summary. Check its status and retry Stop.');
+    }
+    // Both accepted and too-late Stop replies need the committed outcome.
+    if (isCurrent()) void watchRef.current?.refresh();
+  }, [meeting.id]);
 
   return {
     summaryStatus,
     summaryError,
+    userEdited,
+    setUserEdited,
+    statusUnavailable,
+    retryStatus: () => void watchRef.current?.refresh(),
     handleGenerateSummary,
     handleRegenerateSummary,
     handleStopGeneration,

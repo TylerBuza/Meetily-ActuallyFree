@@ -14,7 +14,7 @@ use crate::database::repositories::person::{
     build_person_context, truncate_chars, PeopleRepository,
 };
 use crate::database::repositories::setting::SettingsRepository;
-use crate::summary::llm_client::{generate_summary, LLMProvider};
+use crate::summary::llm_client::{generate_summary, LLMProvider, RequestPolicy};
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 use tauri::{AppHandle, Runtime, State};
@@ -134,9 +134,10 @@ async fn generate_assistant_answer(
         model.custom_openai_top_p,
         Some(&model.app_data_dir),
         model.claude_cli_path.as_deref(),
-        None,
+        RequestPolicy::ASSISTANT,
     )
     .await
+    .map_err(|e| e.to_string())
 }
 
 /// Ask the live assistant a question, grounded in the recent meeting transcript.

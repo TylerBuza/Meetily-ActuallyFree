@@ -1,10 +1,9 @@
-use crate::summary::llm_client::{generate_summary, LLMProvider};
+use crate::summary::llm_client::{generate_summary, LLMProvider, RequestPolicy, SummaryError};
 use crate::summary::templates::Template;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use std::path::PathBuf;
-use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 /// Only the template's leading H1 is a title candidate. A heading in the body,
@@ -87,18 +86,20 @@ fn english_normalization_system_prompt() -> &'static str {
 
 fn english_markdown_after_normalization_result(
     original_markdown: &str,
-    normalization_result: Result<String, String>,
-) -> Result<String, String> {
+    normalization_result: Result<String, SummaryError>,
+) -> Result<String, SummaryError> {
     match normalization_result {
         Ok(normalized) => Ok(normalized),
-        Err(e) if e.contains("cancelled") => Err(e),
-        Err(e) => {
+        // The optional normalization pass can fall back on a provider failure,
+        // but Stop or an expired request budget must never publish pass one.
+        Err(SummaryError::Failed(e)) => {
             error!(
                 "English normalization pass failed; returning pass-1 markdown without hard fail: {}",
                 e
             );
             Ok(original_markdown.to_string())
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -343,7 +344,7 @@ fn require_meaningful_summary(markdown: &str, stage: &str) -> Result<String, Str
 /// * `temperature` - Optional temperature (CustomOpenAI provider)
 /// * `top_p` - Optional top_p (CustomOpenAI provider)
 /// * `app_data_dir` - Optional app data directory (BuiltInAI provider)
-/// * `cancellation_token` - Optional cancellation token to stop processing
+/// * `policy` - Shared per-request deadline and cancellation for all passes
 /// * `summary_language` - Optional BCP-47 tag (e.g. "en-GB") to force summary output language
 /// * `detected_transcript_language` - Optional detected transcript language BCP-47 tag
 /// * `cached_english` - Optional previously-generated English summary to skip pass 1 when translating
@@ -369,16 +370,12 @@ pub async fn generate_meeting_summary(
     top_p: Option<f32>,
     app_data_dir: Option<&PathBuf>,
     claude_cli_path: Option<&str>,
-    cancellation_token: Option<&CancellationToken>,
+    policy: RequestPolicy<'_>,
     summary_language: Option<&str>,
     detected_transcript_language: Option<&str>,
     cached_english: Option<&str>,
-) -> Result<(String, String, i64), String> {
-    if let Some(token) = cancellation_token {
-        if token.is_cancelled() {
-            return Err("Summary generation was cancelled".to_string());
-        }
-    }
+) -> Result<(String, String, i64), SummaryError> {
+    policy.check_cancelled()?;
     info!(
         "Starting summary generation with provider: {:?}, model: {}",
         provider, model_name
@@ -413,7 +410,9 @@ pub async fn generate_meeting_summary(
             );
 
             // Reserve 300 tokens for prompt overhead
-            let chunks = chunk_text(text, token_threshold - 300, 100);
+            let chunk_size = token_threshold.checked_sub(300).filter(|&size| size > 100)
+                .ok_or_else(|| "Model context is too small for summary chunks".to_string())?;
+            let chunks = chunk_text(text, chunk_size, 100);
             let num_chunks = chunks.len();
             info!("Split transcript into {} chunks", num_chunks);
 
@@ -421,14 +420,7 @@ pub async fn generate_meeting_summary(
             let system_prompt_chunk = "You are an expert meeting summarizer.";
 
             for (i, chunk) in chunks.iter().enumerate() {
-                // Check for cancellation before processing each chunk
-                if let Some(token) = cancellation_token {
-                    if token.is_cancelled() {
-                        info!("Summary generation cancelled during chunk {}/{}", i + 1, num_chunks);
-                        return Err("Summary generation was cancelled".to_string());
-                    }
-                }
-
+                policy.check_cancelled()?;
                 info!("Processing chunk {}/{}", i + 1, num_chunks);
                 let user_prompt_chunk = build_chunk_summary_user_prompt(chunk);
 
@@ -446,7 +438,7 @@ pub async fn generate_meeting_summary(
                     top_p,
                     app_data_dir,
                     claude_cli_path,
-                    cancellation_token,
+                    policy,
                 )
                 .await
                 {
@@ -459,17 +451,10 @@ pub async fn generate_meeting_summary(
                         info!("✓ Chunk {}/{} processed successfully", i + 1, num_chunks);
                     }
                     Err(e) => {
-                        // Check if error is due to cancellation
-                        if e.contains("cancelled") {
-                            return Err(e);
-                        }
-                        error!("Failed processing chunk {}/{}: {}", i + 1, num_chunks, e);
-                        return Err(format!(
-                            "Summary generation failed while processing transcript chunk {}/{}: {}",
-                            i + 1,
-                            num_chunks,
-                            e
-                        ));
+                        return Err(e.context(&format!(
+                            "Summary generation failed while processing transcript chunk {}/{}",
+                            i + 1, num_chunks
+                        )));
                     }
                 }
             }
@@ -503,7 +488,7 @@ pub async fn generate_meeting_summary(
                     top_p,
                     app_data_dir,
                     claude_cli_path,
-                    cancellation_token,
+                    policy,
                 )
                 .await?;
                 require_meaningful_summary(&combined, "Combined transcript summary")?
@@ -531,14 +516,6 @@ pub async fn generate_meeting_summary(
             final_user_prompt.push_str("\n</user_context>");
         }
 
-        // Check cancellation before final summary generation
-        if let Some(token) = cancellation_token {
-            if token.is_cancelled() {
-                info!("Summary generation cancelled before final summary");
-                return Err("Summary generation was cancelled".to_string());
-            }
-        }
-
         let raw_markdown = generate_summary(
             client,
             provider,
@@ -553,7 +530,7 @@ pub async fn generate_meeting_summary(
             top_p,
             app_data_dir,
             claude_cli_path,
-            cancellation_token,
+            policy,
         )
         .await?;
 
@@ -563,6 +540,7 @@ pub async fn generate_meeting_summary(
         (english_markdown, successful_chunk_count)
     };
 
+    policy.check_cancelled()?;
     let final_markdown = match resolve_final_language_action(summary_language, detected_transcript_language) {
         FinalLanguageAction::Translate(name) => {
             match translate_markdown(
@@ -579,12 +557,12 @@ pub async fn generate_meeting_summary(
                 top_p,
                 app_data_dir,
                 claude_cli_path,
-                cancellation_token,
+                policy,
             )
             .await
             {
                 Ok(translated) => translated,
-                Err(e) => return Err(format!("Translation to {} failed: {}", name, e)),
+                Err(e) => return Err(e.context(&format!("Translation to {name} failed"))),
             }
         }
         FinalLanguageAction::NormalizeEnglish => {
@@ -607,7 +585,7 @@ pub async fn generate_meeting_summary(
                     top_p,
                     app_data_dir,
                     claude_cli_path,
-                    cancellation_token,
+                    policy,
                 )
                 .await,
             )?;
@@ -617,6 +595,7 @@ pub async fn generate_meeting_summary(
         FinalLanguageAction::ReturnEnglish => english_markdown.clone(),
     };
 
+    policy.check_cancelled()?;
     info!("Summary generation completed successfully");
     Ok((final_markdown, english_markdown, successful_chunk_count))
 }
@@ -637,14 +616,8 @@ async fn run_markdown_transform(
     top_p: Option<f32>,
     app_data_dir: Option<&PathBuf>,
     claude_cli_path: Option<&str>,
-    cancellation_token: Option<&CancellationToken>,
-) -> Result<String, String> {
-    if let Some(token) = cancellation_token {
-        if token.is_cancelled() {
-            return Err("Summary generation was cancelled".to_string());
-        }
-    }
-
+    policy: RequestPolicy<'_>,
+) -> Result<String, SummaryError> {
     let raw = generate_summary(
         client,
         provider,
@@ -659,12 +632,12 @@ async fn run_markdown_transform(
         top_p,
         app_data_dir,
         claude_cli_path,
-        cancellation_token,
+        policy,
     )
     .await
-    .map_err(|e| format!("{failure_label} failed: {e}"))?;
+    .map_err(|e| e.context(&format!("{failure_label} failed")))?;
 
-    require_meaningful_summary(&raw, failure_label)
+    require_meaningful_summary(&raw, failure_label).map_err(SummaryError::Failed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -682,8 +655,8 @@ async fn translate_markdown(
     top_p: Option<f32>,
     app_data_dir: Option<&PathBuf>,
     claude_cli_path: Option<&str>,
-    cancellation_token: Option<&CancellationToken>,
-) -> Result<String, String> {
+    policy: RequestPolicy<'_>,
+) -> Result<String, SummaryError> {
     info!("Translation pass: target language = {}", target_language);
 
     let system_prompt = translation_system_prompt(target_language);
@@ -706,7 +679,7 @@ async fn translate_markdown(
         top_p,
         app_data_dir,
         claude_cli_path,
-        cancellation_token,
+        policy,
     )
     .await
 }
@@ -725,8 +698,8 @@ async fn normalize_markdown_to_english(
     top_p: Option<f32>,
     app_data_dir: Option<&PathBuf>,
     claude_cli_path: Option<&str>,
-    cancellation_token: Option<&CancellationToken>,
-) -> Result<String, String> {
+    policy: RequestPolicy<'_>,
+) -> Result<String, SummaryError> {
     info!("English normalization pass: preserving Markdown structure");
 
     let user_prompt = format!(
@@ -748,10 +721,13 @@ async fn normalize_markdown_to_english(
         top_p,
         app_data_dir,
         claude_cli_path,
-        cancellation_token,
+        policy,
     )
     .await
 }
+
+#[cfg(test)]
+mod http_pipeline_tests;
 
 #[cfg(test)]
 mod tests {
@@ -861,7 +837,7 @@ mod tests {
         assert_eq!(
             english_markdown_after_normalization_result(
                 "# Original",
-                Err("normalization failed".to_string())
+                Err(SummaryError::Failed("provider cancelled quota".to_string()))
             )
             .unwrap(),
             "# Original"
@@ -873,7 +849,7 @@ mod tests {
         assert!(
             english_markdown_after_normalization_result(
                 "# Original",
-                Err("Summary generation was cancelled".to_string())
+                Err(SummaryError::Cancelled)
             )
             .is_err()
         );

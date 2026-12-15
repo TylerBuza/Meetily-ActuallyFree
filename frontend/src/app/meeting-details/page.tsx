@@ -24,17 +24,15 @@ function MeetingDetailsContent() {
   const focusTranscriptId = searchParams.get('t');
   const focusTimeParam = searchParams.get('ts');
   const focusTime = focusTimeParam !== null && Number.isFinite(Number(focusTimeParam)) ? Number(focusTimeParam) : null;
-  const { setCurrentMeeting, refetchMeetings, stopSummaryPolling, isCollapsed: sidebarCollapsed } = useSidebar();
+  const { setCurrentMeeting, refetchMeetings } = useSidebar();
   const { isAutoSummary, setModelConfig } = useConfig(); // Get auto-summary toggle state
   const router = useRouter();
   const [meetingDetails, setMeetingDetails] = useState<MeetingDetailsResponse | null>(null);
   const [meetingSummary, setMeetingSummary] = useState<Summary | null>(null);
-  const [summaryUserEdited, setSummaryUserEdited] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
   const [shouldAutoGenerate, setShouldAutoGenerate] = useState<boolean>(false);
   const [hasCheckedAutoGen, setHasCheckedAutoGen] = useState<boolean>(false);
-  const [summaryLoaded, setSummaryLoaded] = useState<boolean>(false);
+  const [canAutoGenerate, setCanAutoGenerate] = useState(false);
   const autoGenerationSetupMeetingRef = useRef<string | null>(null);
   const autoGenerationSetupRef = useRef(0);
   const activeMeetingIdRef = useRef(meetingId);
@@ -45,7 +43,6 @@ function MeetingDetailsContent() {
     metadata,
     segments,
     transcripts,
-    isLoading: isLoadingTranscripts,
     isLoadingMore,
     hasMore,
     totalCount,
@@ -173,171 +170,19 @@ function MeetingDetailsContent() {
     setMeetingDetails(null);
     setMeetingSummary(null);
     setError(null);
-    setIsLoading(true);
     // Reset auto-generation state to allow new meeting to be checked
     setHasCheckedAutoGen(false);
     setShouldAutoGenerate(false);
-    setSummaryLoaded(false);
+    setCanAutoGenerate(false);
     autoGenerationSetupMeetingRef.current = null;
     autoGenerationSetupRef.current += 1;
   }, [meetingId]);
 
-  // Cleanup: stop polling only when leaving this meeting / unmounting.
-  // Keep stopSummaryPolling behind a ref so its identity changes (from the
-  // poll map updating) don't re-run this effect and kill a just-started poll.
-  const stopSummaryPollingRef = useRef(stopSummaryPolling);
-  stopSummaryPollingRef.current = stopSummaryPolling;
   useEffect(() => {
-    return () => {
-      if (meetingId) {
-        console.log('Cleaning up: Stopping summary polling for meeting:', meetingId);
-        stopSummaryPollingRef.current(meetingId);
-      }
-    };
-  }, [meetingId]);
-
-  useEffect(() => {
-    let active = true;
-    console.log('MeetingDetails useEffect triggered - meetingId:', meetingId);
-
     if (!meetingId || meetingId === 'intro-call') {
-      console.warn('No valid meeting ID in URL - meetingId:', meetingId);
       setError("No meeting selected");
-      setIsLoading(false);
       Analytics.trackPageView('meeting_details');
-      return;
     }
-
-    console.log('Valid meeting ID found, fetching details for:', meetingId);
-
-    setMeetingDetails(null);
-    setMeetingSummary(null);
-    setError(null);
-    setIsLoading(true);
-
-    const fetchMeetingSummary = async () => {
-      try {
-        const summary = await invoke('api_get_summary', {
-          meetingId: meetingId,
-        }) as any;
-
-        console.log('FETCH SUMMARY: Raw response:', summary);
-        if (active) setSummaryUserEdited(!!summary?.userEdited);
-
-        // Check if the summary request failed with 404 or error status, or if no summary exists yet (idle)
-        // Note: 'cancelled' and 'failed' statuses can still have data if backup was restored
-        if (summary.status === 'idle' || (!summary.data && summary.status === 'error')) {
-          console.warn('Meeting summary not found or no summary generated yet:', summary.error || 'idle');
-          if (!active) return;
-          setMeetingSummary(null);
-          return;
-        }
-
-        const summaryData = summary.data || {};
-
-        // Parse if it's a JSON string (backend may return double-encoded JSON)
-        let parsedData = summaryData;
-        if (typeof summaryData === 'string') {
-          try {
-            parsedData = JSON.parse(summaryData);
-          } catch (e) {
-            parsedData = {};
-          }
-        }
-
-        console.log('🔍 FETCH SUMMARY: Parsed data:', parsedData);
-
-        // Priority 1: BlockNote JSON format
-        if (parsedData.summary_json) {
-          if (!active) return;
-          setMeetingSummary(parsedData as any);
-          return;
-        }
-
-        // Priority 2: Markdown format
-        if (parsedData.markdown) {
-          if (!active) return;
-          setMeetingSummary(parsedData as any);
-          return;
-        }
-
-        // Legacy format - apply formatting
-        console.log('LEGACY FORMAT: Detected legacy format, applying section formatting');
-
-        const { MeetingName, _section_order, ...restSummaryData } = parsedData;
-
-        // Format the summary data with consistent styling - PRESERVE ORDER
-        const formattedSummary: Summary = {};
-
-        // Use section order if available to maintain exact order and handle duplicates
-        const sectionKeys = _section_order || Object.keys(restSummaryData);
-
-        console.log('LEGACY FORMAT: Processing sections:', sectionKeys);
-
-        for (const key of sectionKeys) {
-          try {
-            const section = restSummaryData[key];
-            // Comprehensive null checks to prevent the error
-            if (section &&
-              typeof section === 'object' &&
-              'title' in section &&
-              'blocks' in section) {
-              const typedSection = section as { title?: string; blocks?: any[] };
-
-              // Ensure blocks is an array before mapping
-              if (Array.isArray(typedSection.blocks)) {
-                formattedSummary[key] = {
-                  title: typedSection.title || key,
-                  blocks: typedSection.blocks.map((block: any) => ({
-                    ...block,
-                    // type: 'bullet',
-                    color: 'default',
-                    content: block?.content?.trim() || ''
-                  }))
-                };
-              } else {
-                // Handle case where blocks is not an array
-                console.warn(`LEGACY FORMAT: Section ${key} has invalid blocks:`, typedSection.blocks);
-                formattedSummary[key] = {
-                  title: typedSection.title || key,
-                  blocks: []
-                };
-              }
-            } else {
-              console.warn(`LEGACY FORMAT: Skipping invalid section ${key}:`, section);
-            }
-          } catch (error) {
-            console.warn(`LEGACY FORMAT: Error processing section ${key}:`, error);
-            // Continue processing other sections
-          }
-        }
-
-        console.log('LEGACY FORMAT: Formatted summary:', formattedSummary);
-        if (!active) return;
-        setMeetingSummary(formattedSummary);
-      } catch (error) {
-        if (!active) return;
-        console.error('FETCH SUMMARY: Error fetching meeting summary:', error);
-        // Don't set error state for summary fetch failure, set to null to show generate button
-        setMeetingSummary(null);
-      }
-    };
-
-    const loadData = async () => {
-      try {
-        await fetchMeetingSummary();
-      } finally {
-        if (active) {
-          setIsLoading(false);
-          setSummaryLoaded(true);
-        }
-      }
-    };
-
-    loadData();
-    return () => {
-      active = false;
-    };
   }, [meetingId]);
 
   // Auto-generation check: runs when meeting is loaded with no summary
@@ -349,8 +194,8 @@ function MeetingDetailsContent() {
       // 3. Meeting has transcripts
       // 4. Haven't checked yet
       if (
-        meetingDetails &&
-        summaryLoaded &&
+        meetingDetails && meetingDetails.id === meetingId &&
+        canAutoGenerate &&
         meetingSummary === null &&
         meetingDetails.transcripts &&
         meetingDetails.transcripts.length > 0 &&
@@ -362,7 +207,15 @@ function MeetingDetailsContent() {
     };
 
     checkAutoGen();
-  }, [meetingDetails, meetingSummary, summaryLoaded, hasCheckedAutoGen, setupAutoGeneration]);
+  }, [meetingId, meetingDetails, meetingSummary, canAutoGenerate, hasCheckedAutoGen, setupAutoGeneration]);
+
+  const finishAutoGeneration = useCallback(() => {
+    if (activeMeetingIdRef.current !== meetingId) return;
+    // Stop or a manual start also supersedes a slow post-call model lookup.
+    autoGenerationSetupRef.current += 1;
+    setHasCheckedAutoGen(true);
+    setShouldAutoGenerate(false);
+  }, [meetingId]);
 
   if (error) {
     return (
@@ -407,13 +260,15 @@ function MeetingDetailsContent() {
   return <PageContent
     meeting={meetingDetails}
     summaryData={meetingSummary}
-    summaryUserEdited={summaryUserEdited}
     focusTranscriptId={focusTranscriptId}
     focusTime={focusTime}
     isPostCallRecording={source === 'recording'}
     shouldAutoGenerate={shouldAutoGenerate}
-    onAutoGenerateComplete={() => setShouldAutoGenerate(false)}
-    onSummaryReady={(summary) => setMeetingSummary(summary)}
+    onAutoGenerateComplete={finishAutoGeneration}
+    onSummaryReady={(summary, idle) => {
+      setMeetingSummary(summary);
+      setCanAutoGenerate(!!idle);
+    }}
     onMeetingUpdated={async () => {
       await Promise.allSettled([fetchMeetingDetails(), refetchMeetings()]);
     }}
