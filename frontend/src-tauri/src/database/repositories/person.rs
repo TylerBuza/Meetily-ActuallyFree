@@ -1722,10 +1722,12 @@ mod tests {
              ('a', 'm1', 'Speaker 3', 'words a', 1.5, 'system'),
              ('b', 'm1', 'You + Speaker 3 + Speaker 6', 'words b', 2.5, 'mic'),
              ('c', 'm1', 'Speaker 30 + Speaker 6', 'words c', 3.5, 'system'),
-             ('d', 'm2', 'Speaker 3 + Speaker 6', 'words d', 4.5, 'system');"
+             ('d', 'm2', 'Speaker 3 + Speaker 6', 'words d', 4.5, 'system'),
+             ('z', 'm1', 'Bob + alice', 'words z', 5.5, 'system'),
+             ('e', 'm1', 'Bob + Jay (You)', 'words e', 5.5, 'mic');"
         ).execute(&pool).await.unwrap();
         let before: Vec<(String, String, f64, String)> = sqlx::query_as(
-            "SELECT id, transcript, audio_start_time, source_type FROM transcripts ORDER BY id"
+            "SELECT id, transcript, audio_start_time, source_type FROM transcripts ORDER BY rowid"
         ).fetch_all(&pool).await.unwrap();
         let renamed = PeopleRepository::rename_meeting_speaker(&pool, "m1", "Speaker 3", "Host").await.unwrap();
         assert_eq!(renamed.count, 2);
@@ -1744,8 +1746,16 @@ mod tests {
         PeopleRepository::rename_meeting_speaker(&pool, "m1", "Speaker 6", "Alice").await.unwrap();
         assert_eq!(label("b").await, "You + Alice");
         assert!(PeopleRepository::reassign_transcript_speaker_component(&pool, "m1", "b", Some("Missing"), "Bob").await.is_err());
+        let renamed = PeopleRepository::rename_meeting_speaker(&pool, "m1", "alice", "Taylor").await.unwrap();
+        assert_eq!(renamed.count, 1);
+        assert_eq!(label("z").await, "Bob + Taylor");
+        assert_eq!(label("b").await, "You + Alice");
+        assert!(PeopleRepository::reassign_transcript_speaker_component(&pool, "m1", "e", Some("You"), "Host").await.is_err());
+        PeopleRepository::reassign_transcript_speaker_component(&pool, "m1", "e", Some("Jay (You)"), "Host").await.unwrap();
+        assert_eq!(label("e").await, "Bob + Host");
+        assert_eq!(label("b").await, "You + Alice");
         let after: Vec<(String, String, f64, String)> = sqlx::query_as(
-            "SELECT id, transcript, audio_start_time, source_type FROM transcripts ORDER BY id"
+            "SELECT id, transcript, audio_start_time, source_type FROM transcripts ORDER BY rowid"
         ).fetch_all(&pool).await.unwrap();
         assert_eq!(before, after);
     }

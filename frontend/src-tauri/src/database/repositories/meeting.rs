@@ -170,8 +170,10 @@ impl MeetingsRepository {
             .bind(labels.as_deref())
             .fetch_one(&mut *tx)
             .await?;
+        // transcripts.id is a random TEXT key. For untimed or simultaneous
+        // rows, retain SQLite's insertion order across normal and review pages.
         let transcripts = sqlx::query_as(&format!(
-            "SELECT * {selection} ORDER BY audio_start_time, id LIMIT ?3 OFFSET ?4"
+            "SELECT * {selection} ORDER BY audio_start_time, rowid LIMIT ?3 OFFSET ?4"
         ))
             .bind(meeting_id)
             .bind(labels.as_deref())
@@ -371,14 +373,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speaker_pages_filter_before_paging_and_break_time_ties_by_id() {
+    async fn speaker_pages_filter_before_paging() {
         let pool = test_pool().await;
         sqlx::query(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<201)
              INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,audio_end_time,speaker)
              SELECT printf('%03d',i), 'm', 'original', 'wall', 1.25, 2.75,
                 CASE WHEN i<=100 THEN 'Speaker 20' WHEN i=201 THEN 'C++ + Speaker 2'
-                ELSE 'Speaker 2' END FROM n ORDER BY i DESC",
+                 ELSE 'Speaker 2' END FROM n ORDER BY i",
         ).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,timestamp,speaker)
                      VALUES ('other','other','','','Speaker 2')")
@@ -401,6 +403,40 @@ mod tests {
         assert_eq!((row.audio_start_time, row.audio_end_time), (Some(1.25), Some(2.75)));
         assert_eq!(page(0, Some(&[])).await.unwrap().1, 0);
         assert_eq!(page(0, None).await.unwrap().1, 201);
+    }
+
+    #[tokio::test]
+    async fn transcript_pages_keep_insertion_order_for_missing_and_equal_times() {
+        let pool = test_pool().await;
+        let rows = [
+            ("ee151111-c7d5-4a45-9885-15aea9de23e5", Some(4.0), "Bob + alice"),
+            ("fbded00b-9a89-4a2a-9829-b93066548fc4", None, "Alice"),
+            ("00afb414-3500-4294-890b-d8ed40f18418", None, "Bob"),
+            ("a076b438-2e2e-49bc-a4df-8001f4784403", None, "Bob + alice"),
+            ("12b99e76-36ab-4b94-a360-385711b5cc75", Some(4.0), "Alice"),
+        ];
+        for (id, time, label) in rows {
+            sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,speaker)
+                         VALUES (?, 'm', ?, 'wall', ?, ?)")
+                .bind(id).bind(id).bind(time).bind(label).execute(&pool).await.unwrap();
+        }
+        let labels = ["Alice".to_string(), "Bob + alice".to_string()];
+        for (filter, order) in [
+            (None, vec![1usize, 2, 3, 0, 4]),
+            (Some(labels.as_slice()), vec![1usize, 3, 0, 4]),
+        ] {
+            for size in [1, 2, 100] {
+                let mut ids = vec![];
+                for offset in (0..order.len()).step_by(size) {
+                    let (page, total) = MeetingsRepository::get_meeting_transcripts_paginated(
+                        &pool, "m", size as i64, offset as i64, filter,
+                    ).await.unwrap();
+                    assert_eq!(total as usize, order.len());
+                    ids.extend(page.into_iter().map(|row| row.id));
+                }
+                assert_eq!(ids, order.iter().map(|&i| rows[i].0).collect::<Vec<_>>());
+            }
+        }
     }
 
     #[tokio::test]

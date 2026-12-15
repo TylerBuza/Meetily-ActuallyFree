@@ -185,7 +185,7 @@ export function PersonCard({
                     onShowLines(part);
                   }}
                 >
-                  <span className="truncate">Show lines{part !== speaker && ` · ${displaySpeaker(part, userName)}`}</span>
+                  <span className="truncate">Show lines{part !== speaker && ` · ${part}`}</span>
                 </Button>
               ))}
               {contact && (

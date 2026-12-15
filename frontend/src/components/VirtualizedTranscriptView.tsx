@@ -178,7 +178,7 @@ const TurnRow = memo(function TurnRow({
 }) {
   const speaker = turn.speaker;
   const isYou = isUserSpeaker(speaker);
-  const label = speaker ? displaySpeaker(speaker, userName) : '';
+  const label = speaker ? (reviewing ? speaker : displaySpeaker(speaker, userName)) : '';
   const shown = shownText(text, textMode) || (text.trim() === '' ? '[Silence]' : text);
   const clickable = !!speaker && (!!onSpeakerClick || !!onRenameSpeaker);
 

@@ -4,32 +4,36 @@ import { ChevronDown, ChevronUp, ChevronsDown, ChevronsUp, Play } from 'lucide-r
 import { Button } from '@/components/ui/button';
 import { VirtualizedTranscriptView, type VirtualizedTranscriptViewProps } from '@/components/VirtualizedTranscriptView';
 import { convertTranscriptsToSegments } from '@/hooks/usePaginatedTranscripts';
-import { useUserName } from '@/hooks/useUserName';
 import type { MeetingMetadata, PaginatedTranscriptsResponse } from '@/types';
-import { displaySpeaker, speakerKey, splitSpeakerLabel } from '@/utils/speakerUtils';
+import { savedSpeakerLabels, speakerKey, splitSpeakerLabel } from '@/utils/speakerUtils';
 
 const PAGE_SIZE = 100;
 
 export function reviewSpeakerAfterEdit(
-  speaker: string,
+  review: { speaker: string; previousLabel?: string },
   edit: { from: string; to: string; scope?: 'all' | 'line' },
 ) {
-  return edit.scope !== 'line' && speakerKey(edit.from) === speakerKey(speaker) ? edit.to : speaker;
+  if (edit.scope === 'line' || speakerKey(edit.from) !== speakerKey(review.speaker)) return review;
+  return { speaker: edit.to, previousLabel: edit.from };
 }
 
 type Props = Pick<VirtualizedTranscriptViewProps, 'textMode' | 'colorIndices' | 'onSpeakerClick'> & {
   meeting: MeetingMetadata;
   speaker: string;
+  previousLabel?: string;
+  onShowRemaining: (label: string) => void;
   onPlay?: (seconds: number) => void;
-  onIdentify: () => void;
+  onIdentify: (label: string) => void;
   onClear: () => void;
 };
 
 export function SpeakerLineReview({
-  meeting, speaker, onPlay, onIdentify, onClear, ...view
+  meeting, speaker, previousLabel, onShowRemaining, onPlay, onIdentify, onClear, ...view
 }: Props) {
-  const userName = useUserName();
-  const label = displaySpeaker(speaker, userName);
+  const variants = useMemo(() => savedSpeakerLabels(meeting.speaker_label_counts, speaker), [meeting.speaker_label_counts, speaker]);
+  const remaining = useMemo(() => previousLabel && speakerKey(previousLabel) !== speakerKey(speaker)
+    ? savedSpeakerLabels(meeting.speaker_label_counts, previousLabel) : [], [meeting.speaker_label_counts, previousLabel, speaker]);
+  const label = variants.map(part => part.label).join(' / ') || speaker;
   const [position, setPosition] = useState(0);
   const [retry, setRetry] = useState(0);
   const controls = useRef<HTMLDivElement>(null);
@@ -121,8 +125,13 @@ export function SpeakerLineReview({
             </Button>
           )}
         </div>
-        <Button size="xs" variant="secondary" disabled={!current} onClick={onIdentify}>Identify</Button>
+        <Button size="xs" variant="secondary" disabled={!current} onClick={() => onIdentify(variants[0].label)}>Identify</Button>
         <Button size="xs" variant="ghost" onClick={onClear}>Show all</Button>
+        {remaining.length > 0 && (
+          <Button size="xs" variant="link" className="max-w-full" onClick={() => onShowRemaining(remaining[0].label)}>
+            <span className="truncate">Review unchanged labels: {remaining.map(part => part.label).join(' / ')}</span>
+          </Button>
+        )}
       </div>
       <div className="min-h-0 flex-1">
         {failed ? (

@@ -33,12 +33,11 @@ import { PLAYBACK_RATES, SLOW_PLAYBACK_RATES, useMeetingAudio } from '@/hooks/us
 import { useWaveform } from '@/hooks/useWaveform';
 import { useLabs } from '@/hooks/useLabs';
 import { cleanTranscriptText } from '@/lib/labs';
-import { useUserName } from '@/hooks/useUserName';
 import { announceChange, getMeetingGroup, setMeetingGroup } from '@/lib/workspace-api';
 import { deleteMeetings, renameMeeting } from '@/lib/meeting-actions';
 import { displayTitle } from '@/lib/meeting-titles';
 import { cn } from '@/lib/utils';
-import { displaySpeaker, meetingSpeakerRoster, speakerColorIndexMap, speakerKey } from '@/utils/speakerUtils';
+import { meetingSpeakerRoster, savedSpeakerLabels, speakerColorIndexMap, speakerKey } from '@/utils/speakerUtils';
 
 // Page remounts join the same backend-start attempt. Only accepted attempts are
 // persisted in sessionStorage below; failed preflight attempts remain retryable.
@@ -92,7 +91,6 @@ export default function PageContent({
   const { setCurrentMeeting } = useSidebar();
   const { modelConfig, setModelConfig } = useConfig();
   const { people } = useWorkspace();
-  const userName = useUserName();
 
   const [templateEditorOpen, setTemplateEditorOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -105,7 +103,7 @@ export default function PageContent({
   const [groupId, setGroupId] = useState<string | null>(null);
   const [follow, setFollow] = useState(true);
   const [cardTarget, setCardTarget] = useState<PersonCardTarget | null>(null);
-  const [review, setReview] = useState<{ speaker: string; initialSpeaker: string; meetingId: string; anchor: HTMLElement } | null>(null);
+  const [review, setReview] = useState<{ speaker: string; previousLabel?: string; initialSpeaker: string; meetingId: string; anchor: HTMLElement } | null>(null);
   const cardAnchor = useRef<HTMLElement | null>(null);
   const transcriptPane = useRef<HTMLElement>(null);
   const openSpeaker = (speaker: string, segmentId: string, anchor: HTMLElement) => {
@@ -359,7 +357,7 @@ export default function PageContent({
     async (rename?: { from: string; to: string; removedName: boolean; scope?: 'all' | 'line' }) => {
       await onRefetchTranscripts?.();
       if (rename) setReview(current => current && current.meetingId === meeting.id
-        ? { ...current, speaker: reviewSpeakerAfterEdit(current.speaker, rename) }
+        ? { ...current, ...reviewSpeakerAfterEdit(current, rename) }
         : current);
       announceChange('people');
       if (rename && meetingData.aiSummary) {
@@ -377,8 +375,9 @@ export default function PageContent({
 
   const mergeSpeakers = async (source: string, target: string) => {
     try {
-      await invoke('rename_meeting_speaker', { meetingId: meeting.id, from: source, to: target });
-      toast.success(`Merged ${displaySpeaker(source, userName)} into ${displaySpeaker(target, userName)}`);
+      const result = await invoke<{ count: number }>('rename_meeting_speaker', { meetingId: meeting.id, from: source, to: target });
+      if (!result.count) throw new Error('No matching lines remain.');
+      toast.success(`Merged “${source}” into “${target}” on ${result.count} ${result.count === 1 ? 'line' : 'lines'}`);
       await refreshAfterSpeakerChange({ from: source, to: target, removedName: false });
     } catch (error) {
       toast.error('Could not merge the speakers', { description: error instanceof Error ? error.message : String(error) });
@@ -387,7 +386,8 @@ export default function PageContent({
 
   const markMe = async (speaker: string) => {
     try {
-      await invoke('rename_meeting_speaker', { meetingId: meeting.id, from: speaker, to: 'You' });
+      const result = await invoke<{ count: number }>('rename_meeting_speaker', { meetingId: meeting.id, from: speaker, to: 'You' });
+      if (!result.count) throw new Error('No matching lines remain.');
       toast.success(`${speaker} is now you`);
       await refreshAfterSpeakerChange({ from: speaker, to: 'You', removedName: false });
     } catch (error) {
@@ -475,8 +475,10 @@ export default function PageContent({
                 key={`${review.meetingId}:${review.initialSpeaker}`}
                 meeting={meeting}
                 speaker={review.speaker}
+                previousLabel={review.previousLabel}
+                onShowRemaining={speaker => setReview({ ...review, initialSpeaker: speaker, speaker, previousLabel: undefined })}
                 onPlay={audio.status === 'ready' ? seconds => audio.seek(seconds, true) : undefined}
-                onIdentify={() => setIdentity({ speaker: review.speaker, transcriptId: null })}
+                onIdentify={speaker => setIdentity({ speaker, transcriptId: null })}
                 onClear={clearReview}
                 onSpeakerClick={openSpeaker}
                 textMode={labs.cleanTranscript ? textMode : 'tidy'}
@@ -566,7 +568,7 @@ export default function PageContent({
           ?? meeting.speaker_label_counts.find(({ label }) => label === cardTarget.speaker)?.count : undefined}
         onIdentify={(speaker, segmentId) => setIdentity({ speaker, transcriptId: segmentId || null })}
         onMerge={(speaker) => setIdentity({ speaker, transcriptId: null })}
-        onMarkMe={markMe}
+        onMarkMe={cardTarget && savedSpeakerLabels(meeting.speaker_label_counts, cardTarget.speaker).length > 1 ? undefined : markMe}
         colorIndex={cardTarget ? colorIndexOf(cardTarget.speaker) : undefined}
         meetingId={meeting.id}
       />
@@ -575,6 +577,7 @@ export default function PageContent({
         onOpenChange={(open) => !open && setIdentity(null)}
         speaker={identity?.speaker ?? null}
         preferredComponent={review?.speaker}
+        labelCounts={meeting.speaker_label_counts}
         transcriptId={identity?.transcriptId}
         meetingId={meeting.id}
         speakers={speakers.map((speaker) => speaker.label)}

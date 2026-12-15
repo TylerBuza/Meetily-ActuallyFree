@@ -136,6 +136,18 @@ export function speakerKey(speaker?: string | null): string {
   return (speaker ?? '').trim().toLowerCase() || '__unknown__';
 }
 
+/** Roster keys group display variants. Saved edits target just one exact component. */
+export function savedSpeakerLabels(labels: readonly SpeakerLabelCount[], speaker: string): SpeakerLabelCount[] {
+  const key = speakerKey(speaker);
+  const counts = new Map<string, number>();
+  for (const { label, count } of labels) {
+    for (const part of new Set(splitSpeakerLabel(label))) {
+      if (speakerKey(part) === key) counts.set(part, (counts.get(part) ?? 0) + count);
+    }
+  }
+  return Array.from(counts, ([label, count]) => ({ label, count }));
+}
+
 /** One entry per person. An overlapping line counts once for each of its voices. */
 export function meetingSpeakerRoster(labels: readonly SpeakerLabelCount[]): SpeakerLabelCount[] {
   const people = new Map<string, SpeakerLabelCount>();

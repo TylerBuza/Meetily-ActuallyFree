@@ -18,7 +18,8 @@ import { Button } from '@/components/ui/button';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import { useUserName } from '@/hooks/useUserName';
 import { announceChange } from '@/lib/workspace-api';
-import { displaySpeaker, isUserSpeaker, speakerDot, splitSpeakerLabel } from '@/utils/speakerUtils';
+import type { SpeakerLabelCount } from '@/types';
+import { displaySpeaker, isUserSpeaker, savedSpeakerLabels, speakerDot, speakerKey, splitSpeakerLabel } from '@/utils/speakerUtils';
 
 export interface SpeakerRenameResult {
   scope: 'all' | 'line';
@@ -35,6 +36,7 @@ export interface SpeakerIdentityDialogProps {
   speaker: string | null;
   /** Prefer the reviewed voice when a line contains more than one. */
   preferredComponent?: string;
+  labelCounts?: SpeakerLabelCount[];
   /** Set when opened from one line; offers "just this line". */
   transcriptId?: string | null;
   /** Saved meeting. Without it the change applies to the live recording. */
@@ -55,6 +57,7 @@ export function SpeakerIdentityDialog({
   onOpenChange,
   speaker,
   preferredComponent,
+  labelCounts,
   transcriptId,
   meetingId,
   speakers = [],
@@ -70,23 +73,36 @@ export function SpeakerIdentityDialog({
   const [selectedSpeaker, setSelectedSpeaker] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const parts = splitSpeakerLabel(speaker ?? '');
+  const variants = labelCounts && parts.length === 1 ? savedSpeakerLabels(labelCounts, parts[0]) : [];
+  const grouped = !transcriptId && variants.length > 1;
+  const components = grouped ? variants.map(part => part.label) : parts;
+  // A normalized match locates a label on this row; only the stored spelling
+  // goes to native code. Never fall back to a bystander on an ambiguous line.
+  const matches = preferredComponent
+    ? parts.filter(part => speakerKey(part) === speakerKey(preferredComponent))
+    : parts;
+  const initial = grouped ? '' : preferredComponent && parts.length > 1
+    ? (matches.length === 1 ? matches[0] : '') : parts[0] ?? '';
   useEffect(() => {
     if (!open) return;
     setQuery('');
     setScope('all');
-    const parts = splitSpeakerLabel(speaker ?? '');
-    setSelectedSpeaker(parts.find(part => part === preferredComponent) ?? parts[0] ?? '');
-  }, [open, transcriptId, speaker, preferredComponent]);
+    setSelectedSpeaker(initial);
+  }, [open, transcriptId, speaker, initial]);
 
-  const components = splitSpeakerLabel(speaker ?? '');
-  const current = components.length > 1 ? selectedSpeaker : (speaker ?? '');
+  const current = components.length > 1
+    ? (components.includes(selectedSpeaker) ? selectedSpeaker : '') : components[0] ?? '';
+  const exactCount = labelCounts && current
+    ? savedSpeakerLabels(labelCounts, current).find(part => part.label === current)?.count : undefined;
+  const shownLabel = (part: string) => meetingId ? part : displaySpeaker(part, userName);
   const canRemove = !!current && !isGenerated(current) && !isUserSpeaker(current);
   const trimmed = query.trim();
   const exact = people.some((person) => person.displayName.toLowerCase() === trimmed.toLowerCase());
   const mergeTargets = useMemo(() => [...new Set(speakers.flatMap(splitSpeakerLabel))].filter((label) => label !== current), [speakers, current]);
 
   const apply = async (target: string) => {
-    if (!speaker || saving) return;
+    if (!current || saving) return;
     const next = target.trim();
     if (!next && !canRemove) return;
     setSaving(true);
@@ -104,15 +120,15 @@ export function SpeakerIdentityDialog({
         scope === 'line' && transcriptId
           ? await invoke<{ speaker: string; count: number; removedName: boolean }>('reassign_transcript_speaker', { meetingId, transcriptId, from: current, to: next })
           : await invoke<{ speaker: string; count: number; removedName: boolean }>('rename_meeting_speaker', { meetingId, from: current, to: next });
+      if (!result.count) throw new Error('No matching lines remain.');
       announceChange('people');
       if (result.removedName) {
         const kept = people.some((person) => person.displayName.toLowerCase() === current.toLowerCase());
         toast.success('Name removed', {
-          description: `Lines are now labelled ${result.speaker}.${kept ? ` ${current} is still in your contacts.` : ''}`,
+          description: `Changed “${current}” to “${result.speaker}” on ${result.count} ${result.count === 1 ? 'line' : 'lines'}.${kept ? ` ${current} is still in your contacts.` : ''}`,
         });
       } else {
-        const shown = result.speaker === 'You' ? displaySpeaker('You', userName) : result.speaker;
-        toast.success(scope === 'line' ? `Speaker on this line is now ${shown}` : `${current} is now ${shown}`, {
+        toast.success(`Changed “${current}” to “${result.speaker}”`, {
           description: scope === 'line' ? undefined : `${result.count} line${result.count === 1 ? '' : 's'} updated.`,
         });
       }
@@ -126,7 +142,7 @@ export function SpeakerIdentityDialog({
   };
 
   const merge = async (target: string) => {
-    if (!speaker || !onMerge || saving) return;
+    if (!current || !onMerge || saving) return;
     setSaving(true);
     try {
       await onMerge(current, target);
@@ -142,7 +158,7 @@ export function SpeakerIdentityDialog({
         <div className="space-y-1 px-5 pb-3 pt-5 pr-12">
           <DialogTitle className="flex items-center gap-2">
             <span aria-hidden className={cn('h-2.5 w-2.5 rounded-full', speakerDot(current, colorIndexOf?.(current)))} />
-            {transcriptId && scope === 'line' ? 'Who said this line?' : `Who is ${displaySpeaker(current, userName)}?`}
+            {!current ? 'Choose the saved label' : transcriptId && scope === 'line' ? 'Who said this line?' : `Who is ${shownLabel(current)}?`}
           </DialogTitle>
           <DialogDescription>Pick a contact, type a new name, or merge with another voice.</DialogDescription>
         </div>
@@ -152,14 +168,22 @@ export function SpeakerIdentityDialog({
             <label className="block text-xs text-af-text-3">
               Speaker to change
               <select aria-label="Speaker to change" value={current} onChange={event => setSelectedSpeaker(event.target.value)} disabled={saving} className="mt-1 w-full rounded border border-af-border bg-af-panel p-2 text-af-text">
-                {components.map(part => <option key={part} value={part}>{displaySpeaker(part, userName)}</option>)}
+                {!initial && <option value="" disabled>Choose a label…</option>}
+                {components.map(part => <option key={part} value={part}>{shownLabel(part)}</option>)}
               </select>
             </label>
-            <p className="mt-1 text-xs text-af-text-3">The other speakers on this line will be kept.</p>
+            <p className="mt-1 text-xs text-af-text-3">{grouped
+              ? 'These labels are grouped for review. Only the selected spelling will change.'
+              : 'The other speakers on this line will be kept.'}</p>
           </div>
         )}
 
-        {transcriptId && (
+        {current && scope === 'all' && exactCount !== undefined && (
+          <p className="px-5 pb-3 text-xs text-af-text-2">
+            Exact label “{current}” · {exactCount} {exactCount === 1 ? 'line' : 'lines'} in this meeting
+          </p>
+        )}
+        {transcriptId && current && (
           <div className="px-5 pb-3">
             <div className="inline-flex w-full rounded-lg border border-af-border bg-af-panel-2 p-[3px]">
               {(['all', 'line'] as const).map((value) => (
@@ -172,14 +196,14 @@ export function SpeakerIdentityDialog({
                     scope === value ? 'bg-af-raised text-af-text shadow-sm' : 'text-af-text-3 hover:text-af-text',
                   )}
                 >
-                  {value === 'all' ? `Every line from ${displaySpeaker(current, userName)}` : 'Just this line'}
+                  {value === 'all' ? `Every “${shownLabel(current)}” line` : 'Just this line'}
                 </button>
               ))}
             </div>
           </div>
         )}
 
-        <Command className="border-t border-af-border" loop>
+        {current && <Command className="border-t border-af-border" loop>
           <CommandInput
             value={query}
             onValueChange={setQuery}
@@ -244,13 +268,13 @@ export function SpeakerIdentityDialog({
                   <CommandItem key={label} value={`merge ${label}`} onSelect={() => merge(label)} disabled={saving}>
                     <GitMerge className="text-af-text-3" />
                     <span className={cn('h-2 w-2 shrink-0 rounded-full', speakerDot(label, colorIndexOf?.(label)))} />
-                    <span className="flex-1 truncate">Merge into {displaySpeaker(label, userName)}</span>
+                    <span className="flex-1 truncate">Merge into {shownLabel(label)}</span>
                   </CommandItem>
                 ))}
               </CommandGroup>
             )}
           </CommandList>
-        </Command>
+        </Command>}
 
         <div className="flex items-center justify-between gap-2 border-t border-af-border px-4 py-3">
           {canRemove ? (

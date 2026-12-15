@@ -34,6 +34,39 @@ test('per-line edit sends the selected component and transcript identity', async
   await chooseHost();
   expect(calls).toEqual([['reassign_transcript_speaker', {meetingId:'meeting', transcriptId:'turn', from:'Speaker 3', to:'Host'}]]);
 });
+for (const [preferred, saved] of [['Alice', 'alice'], ['You', 'Jay (You)']]) {
+  test(`review of ${preferred} selects the exact ${saved} component instead of Bob`, async () => {
+    await act(async () => {
+      root = create(<SpeakerIdentityDialog open onOpenChange={() => {}} speaker={`Bob + ${saved}`}
+        preferredComponent={preferred} transcriptId="turn" meetingId="meeting" />);
+    });
+    expect(root.root.findByType('select').props.value).toBe(saved);
+    await act(async () => root.root.findAllByType('button').find(button => button.children.includes('Just this line'))!.props.onClick());
+    await chooseHost();
+    expect(calls).toEqual([['reassign_transcript_speaker', { meetingId: 'meeting', transcriptId: 'turn', from: saved, to: 'Host' }]]);
+  });
+}
+test('grouped bulk edits require one explicit exact spelling, with its own count', async () => {
+  await act(async () => {
+    root = create(<SpeakerIdentityDialog open onOpenChange={() => {}} speaker="Alice" meetingId="meeting"
+      labelCounts={[{ label: 'Alice', count: 3 }, { label: 'Bob + alice', count: 4 }, { label: 'alice', count: 1 }]} />);
+  });
+  expect(root.root.findByType('select').props.value).toBe('');
+  expect(root.root.findAllByProps({ 'data-choice': 'Host host' })).toHaveLength(0);
+  await act(async () => root.root.findByType('select').props.onChange({ target: { value: 'alice' } }));
+  expect(root.root.findAllByType('p').map(p => p.children.join(''))).toContain('Exact label “alice” · 5 lines in this meeting');
+  await chooseHost();
+  expect(calls).toEqual([['rename_meeting_speaker', { meetingId: 'meeting', from: 'alice', to: 'Host' }]]);
+});
+test('two local aliases on a shared row never default to the first speaker or an automatic alias', async () => {
+  await act(async () => {
+    root = create(<SpeakerIdentityDialog open onOpenChange={() => {}} speaker="Bob + You + Jay (You)"
+      preferredComponent="You" transcriptId="turn" meetingId="meeting" />);
+  });
+  expect(root.root.findByType('select').props.value).toBe('');
+  expect(root.root.findAllByProps({ 'data-choice': 'Host host' })).toHaveLength(0);
+  expect(root.root.findAllByType('option').map(option => option.children[0])).toContain('Jay (You)');
+});
 test('reviewing a shared line starts on the chosen voice and reports the edit scope', async () => {
   const onRenamed = mock(() => {});
   await act(async () => {
