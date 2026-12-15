@@ -12,7 +12,7 @@
  * emits the completion event that makes the main window save and navigate.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Mic, MicOff, Volume2, VolumeX, Pause, Play, Square, Maximize2 } from 'lucide-react';
@@ -42,6 +42,8 @@ export default function MiniBarPage() {
   const [isChangingMicMute, setIsChangingMicMute] = useState(false);
   const [isSystemMuted, setIsSystemMuted] = useState(false);
   const [isChangingSystemMute, setIsChangingSystemMute] = useState(false);
+  // The main window can mute either lane while a native poll is in flight.
+  const muteRevision = useRef({ mic: 0, system: 0 });
   // Once stopping begins the timer freezes, even though the bar stays up
   // until the recording is actually finalised.
   const [isStopping, setIsStopping] = useState(false);
@@ -59,13 +61,14 @@ export default function MiniBarPage() {
     let mounted = true;
     const syncFromNative = async () => {
       try {
+        const { mic, system } = muteRevision.current;
         const state = await recordingService.getRecordingState();
         if (!mounted) return;
         const duration = state.active_duration ?? state.recording_duration;
         if (duration !== null) setElapsed(Math.max(0, Math.floor(duration)));
         setIsPaused(state.is_paused);
-        setIsMicMuted(state.is_microphone_muted);
-        setIsSystemMuted(state.is_system_audio_muted);
+        if (mic === muteRevision.current.mic) setIsMicMuted(state.is_microphone_muted);
+        if (system === muteRevision.current.system) setIsSystemMuted(state.is_system_audio_muted);
       } catch (error) {
         console.error('Compact bar: failed to sync recording state', error);
       }
@@ -85,8 +88,16 @@ export default function MiniBarPage() {
       promise
         .then((stop) => (disposed ? stop() : unsubscribes.push(stop)))
         .catch((error) => console.error(`Compact bar: failed to listen for ${label}`, error));
-    track(recordingService.onSystemAudioMuteChanged(({ muted }) => !disposed && setIsSystemMuted(muted)), 'system audio mute changes');
-    track(recordingService.onMicrophoneMuteChanged(({ muted }) => !disposed && setIsMicMuted(muted)), 'microphone mute changes');
+    track(recordingService.onSystemAudioMuteChanged(({ muted }) => {
+      if (disposed) return;
+      muteRevision.current.system++;
+      setIsSystemMuted(muted);
+    }), 'system audio mute changes');
+    track(recordingService.onMicrophoneMuteChanged(({ muted }) => {
+      if (disposed) return;
+      muteRevision.current.mic++;
+      setIsMicMuted(muted);
+    }), 'microphone mute changes');
     return () => {
       disposed = true;
       unsubscribes.forEach((stop) => stop());

@@ -18,6 +18,13 @@ or opening streams. `recording-started` now includes `is_microphone_muted` and
 `is_system_audio_muted`. `RecordingStateContext` ignores outstanding snapshots
 from before a Start/Stop, pause/resume or source mute event.
 
+The compact bar is a separate WebView. `app/minibar/page.tsx` tracks the
+last mute event per source. Its mount read and 500 ms polls only update a
+lane if no newer event arrived for that lane during the read. In
+`tests/hooks/minibar-state.test.tsx`, an old poll used to turn both Unmute
+clicks into Mute commands. The real component now sends `false` for each and
+still reconciles from the next fresh snapshot using synthetic IPC.
+
 At `5ff89c4` the card applied mutes *after* the started event. A synthetic
 1,024-sample callback per lane before those commands passed 545 nonzero mic
 samples and 1,024 nonzero system samples into the pipeline. Native regression
