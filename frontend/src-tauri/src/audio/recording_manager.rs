@@ -3,7 +3,7 @@ use tokio::sync::mpsc;
 use anyhow::Result;
 use log::{debug, error, info, warn};
 
-use super::devices::{AudioDevice, list_audio_devices};
+use super::devices::{AudioDevice, DeviceType, list_audio_devices};
 
 #[cfg(target_os = "macos")]
 use super::devices::get_safe_recording_devices_macos;
@@ -559,59 +559,32 @@ impl RecordingManager {
         }
     }
 
-    /// Attempt to reconnect a disconnected device
-    /// Returns true if reconnection successful
+    fn reconnect_device(
+        devices: Vec<AudioDevice>,
+        name: &str,
+        kind: DeviceMonitorType,
+    ) -> Option<AudioDevice> {
+        let role = match kind {
+            DeviceMonitorType::Microphone => DeviceType::Input,
+            DeviceMonitorType::SystemAudio => DeviceType::Output,
+        };
+        // A headset can expose its input and loopback under the same name.
+        devices.into_iter().find(|d| d.device_type == role && d.name == name)
+    }
+
+    /// Manual switches and reconnects use the same live stream owner. `false`
+    /// means the requested endpoint was missing and capture was untouched.
     pub async fn attempt_device_reconnect(&mut self, device_name: &str, device_type: DeviceMonitorType) -> Result<bool> {
         info!("🔄 Attempting to reconnect device: {} ({:?})", device_name, device_type);
-
-        // List current devices
-        let available_devices = list_audio_devices().await?;
-
-        // Find the device by name
-        let device = available_devices.iter()
-            .find(|d| d.name == device_name)
-            .cloned();
-
-        if let Some(device) = device {
-            info!("✅ Device '{}' found, recreating stream...", device_name);
-
-            // Determine which device to reconnect based on type
-            let device_arc: Arc<AudioDevice> = Arc::new(device);
-            match device_type {
-                DeviceMonitorType::Microphone => {
-                    // Stop existing mic stream and start new one
-                    // We need to keep system audio running if it exists
-                    let system_device = self.state.get_system_device();
-
-                    // Restart streams with new microphone
-                    self.stream_manager.stop_streams()?;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-                    self.stream_manager.start_streams(Some(device_arc.clone()), system_device, None).await?;
-                    self.state.set_microphone_device(device_arc);
-
-                    info!("✅ Microphone reconnected successfully");
-                    Ok(true)
-                }
-                DeviceMonitorType::SystemAudio => {
-                    // Stop existing system audio stream and start new one
-                    let microphone_device = self.state.get_microphone_device();
-
-                    // Restart streams with new system audio
-                    self.stream_manager.stop_streams()?;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-                    self.stream_manager.start_streams(microphone_device, Some(device_arc.clone()), None).await?;
-                    self.state.set_system_device(device_arc);
-
-                    info!("✅ System audio reconnected successfully");
-                    Ok(true)
-                }
-            }
-        } else {
+        anyhow::ensure!(self.is_recording(), "Recording not active");
+        let devices = list_audio_devices().await?;
+        let Some(device) = Self::reconnect_device(devices, device_name, device_type) else {
             warn!("❌ Device '{}' not yet available", device_name);
-            Ok(false)
-        }
+            return Ok(false);
+        };
+
+        self.stream_manager.replace_endpoint(Arc::new(device)).await?;
+        Ok(true)
     }
 
     /// Handle a device disconnect event
@@ -676,6 +649,24 @@ impl Default for RecordingManager {
 #[cfg(test)]
 mod target_scope_tests {
     use super::*;
+
+    #[test]
+    fn live_reconnect_requires_the_requested_role_and_name() {
+        let mic = AudioDevice::new("Headset".into(), DeviceType::Input);
+        let output = AudioDevice::new("Headset".into(), DeviceType::Output);
+        let other = AudioDevice::new("Desk mic".into(), DeviceType::Input);
+        let find = RecordingManager::reconnect_device;
+        assert_eq!(
+            find(vec![output.clone(), mic.clone()], "Headset", DeviceMonitorType::Microphone),
+            Some(mic.clone())
+        );
+        assert_eq!(
+            find(vec![mic.clone(), output.clone()], "Headset", DeviceMonitorType::SystemAudio),
+            Some(output.clone())
+        );
+        assert!(find(vec![output, other], "Headset", DeviceMonitorType::Microphone).is_none());
+        assert!(find(vec![mic], "Headset", DeviceMonitorType::SystemAudio).is_none());
+    }
 
     #[tokio::test]
     async fn empty_chosen_apps_cannot_start_global_capture() {

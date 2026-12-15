@@ -668,8 +668,15 @@ impl AudioStream {
 /// Audio stream manager for handling multiple streams
 pub struct AudioStreamManager {
     microphone_stream: Option<AudioStream>,
-    system_stream: Option<AudioStream>,
+    system_stream: Option<(SystemScope, AudioStream)>,
     state: Arc<RecordingState>,
+}
+
+// The live tap owns the resolved processes. Its display name is not a device,
+// and resolving the saved apps again could pick up a different set of PIDs.
+enum SystemScope {
+    ChosenApps,
+    Output,
 }
 
 // SAFETY: AudioStreamManager contains AudioStream which we've marked as Send
@@ -682,6 +689,18 @@ impl AudioStreamManager {
             system_stream: None,
             state,
         }
+    }
+
+    fn install_microphone(&mut self, stream: AudioStream) {
+        self.state.set_microphone_device(stream.device.clone());
+        self.state.set_capture_active(DeviceType::Microphone, true);
+        self.microphone_stream = Some(stream);
+    }
+
+    fn install_system(&mut self, stream: AudioStream, scope: SystemScope) {
+        self.state.set_system_device(stream.device.clone());
+        self.state.set_capture_active(DeviceType::System, true);
+        self.system_stream = Some((scope, stream));
     }
 
     /// Start audio streams with optional per-app audio capture for system sound
@@ -699,11 +718,9 @@ impl AudioStreamManager {
         // Start microphone stream
         if let Some(mic_device) = microphone_device {
             info!("🎤 Creating microphone stream: {} (always uses CPAL)", mic_device.name);
-            match AudioStream::create(mic_device.clone(), self.state.clone(), DeviceType::Microphone, recording_sender.clone()).await {
+            match AudioStream::create(mic_device, self.state.clone(), DeviceType::Microphone, recording_sender.clone()).await {
                 Ok(stream) => {
-                    self.state.set_microphone_device(mic_device);
-                    self.state.set_capture_active(DeviceType::Microphone, true);
-                    self.microphone_stream = Some(stream);
+                    self.install_microphone(stream);
                     info!("✅ Microphone stream created successfully");
                 }
                 Err(e) => {
@@ -726,9 +743,7 @@ impl AudioStreamManager {
                 recording_sender.clone(),
             ).await {
                 Ok(stream) => {
-                    self.state.set_system_device(stream.device().clone().into());
-                    self.state.set_capture_active(DeviceType::System, true);
-                    self.system_stream = Some(stream);
+                    self.install_system(stream, SystemScope::ChosenApps);
                     info!("✅ Per-app audio stream created for targets");
                 }
                 Err(e) => {
@@ -739,11 +754,9 @@ impl AudioStreamManager {
             }
         } else if let Some(sys_device) = system_device {
             info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
-            match AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone()).await {
+            match AudioStream::create(sys_device, self.state.clone(), DeviceType::System, recording_sender.clone()).await {
                 Ok(stream) => {
-                    self.state.set_system_device(sys_device);
-                    self.state.set_capture_active(DeviceType::System, true);
-                    self.system_stream = Some(stream);
+                    self.install_system(stream, SystemScope::Output);
                     info!("✅ System audio stream created with {:?} backend", backend);
                 }
                 Err(e) => {
@@ -775,6 +788,75 @@ impl AudioStreamManager {
         self.start_streams_with_per_app(microphone_device, system_device, None, recording_sender).await
     }
 
+    pub(super) async fn replace_endpoint(&mut self, device: Arc<AudioDevice>) -> Result<()> {
+        let state = self.state.clone();
+        self.replace_endpoint_with(device, |device, source| {
+            AudioStream::create(device, state.clone(), source, None)
+        }).await
+    }
+
+    async fn replace_endpoint_with<F>(
+        &mut self,
+        device: Arc<AudioDevice>,
+        mut open: impl FnMut(Arc<AudioDevice>, DeviceType) -> F,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = Result<AudioStream>>,
+    {
+        use super::devices::DeviceType::{Input, Output};
+        anyhow::ensure!(self.state.is_recording(), "Recording not active");
+        let (source, current) = match device.device_type {
+            Input => (DeviceType::Microphone, self.microphone_stream.take()),
+            Output => {
+                anyhow::ensure!(
+                    !matches!(self.system_stream, Some((SystemScope::ChosenApps, _))),
+                    "This recording captures only the chosen apps. Stop recording before switching to an output device."
+                );
+                (DeviceType::System, self.system_stream.take().map(|(_, stream)| stream))
+            }
+        };
+
+        // Opening a stream starts callbacks immediately. Gate and drain the old
+        // producer first; a failed shutdown must not leave two producers alive.
+        let lost_source = |error| {
+            if self.state.is_recording() {
+                // The existing fatal-error callback owns Stop and final save.
+                self.state.report_error(super::recording_state::AudioError::StreamFailed);
+            }
+            error
+        };
+        let previous = current.as_ref().map(|stream| stream.device.clone());
+        if let Some(stream) = current {
+            stream.stop().map_err(lost_source)?;
+        }
+
+        // A terminal callback can stop the recording even while this command
+        // holds the manager lock. Never restart or publish a source after that.
+        anyhow::ensure!(self.state.is_recording(), "Recording ended during device switch");
+        let (stream, result) = match open(device, source.clone()).await {
+            Ok(stream) => (stream, Ok(())),
+            Err(error) => {
+                let Some(previous) = previous.filter(|_| self.state.is_recording()) else {
+                    return Err(error);
+                };
+                let restored = open(previous, source.clone()).await.map_err(|restore| {
+                    lost_source(anyhow::anyhow!("{error}; could not restore the previous device: {restore}"))
+                })?;
+                (restored, Err(error))
+            }
+        };
+        if !self.state.is_recording() {
+            stream.stop()?;
+            anyhow::bail!("Recording ended during device switch");
+        }
+        if source == DeviceType::Microphone {
+            self.install_microphone(stream);
+        } else {
+            self.install_system(stream, SystemScope::Output);
+        }
+        result
+    }
+
     /// Stop all audio streams
     pub fn stop_streams(&mut self) -> Result<()> {
         info!("Stopping all audio streams");
@@ -790,7 +872,7 @@ impl AudioStreamManager {
         }
 
         // Stop system stream
-        if let Some(sys_stream) = self.system_stream.take() {
+        if let Some((_, sys_stream)) = self.system_stream.take() {
             if let Err(e) = sys_stream.stop() {
                 error!("Failed to stop system stream: {}", e);
                 errors.push(e);
@@ -827,6 +909,138 @@ impl Drop for AudioStreamManager {
     fn drop(&mut self) {
         if let Err(e) = self.stop_streams() {
             error!("Error stopping streams during drop: {}", e);
+        }
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod live_reconnect_tests {
+    use super::*;
+    use crate::audio::devices::DeviceType::{Input, Output};
+    use std::future::ready;
+
+    // Exercise the real slots, stop path and recording state without opening
+    // an endpoint. There are no OS capture threads or tap tasks to release.
+    fn synthetic(device: Arc<AudioDevice>) -> AudioStream {
+        #[cfg(windows)]
+        let backend = StreamBackend::ProcessLoopback {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            thread_handles: vec![],
+        };
+        #[cfg(target_os = "macos")]
+        let backend = StreamBackend::CoreAudio { task: None };
+        AudioStream { device, backend, capture: None }
+    }
+
+    fn recording(scope: SystemScope) -> AudioStreamManager {
+        let mut streams = AudioStreamManager::new(RecordingState::new());
+        streams.state.start_recording().unwrap();
+        streams.install_microphone(synthetic(Arc::new(AudioDevice::new("Old mic".into(), Input))));
+        streams.install_system(synthetic(Arc::new(AudioDevice::new("Meeting".into(), Output))), scope);
+        streams.state.finish_capture_setup();
+        streams
+    }
+
+    #[cfg(windows)]
+    fn stop_flag(stream: &AudioStream) -> Arc<AtomicBool> {
+        let StreamBackend::ProcessLoopback { stop_flag, .. } = &stream.backend else {
+            panic!("Expected synthetic loopback");
+        };
+        stop_flag.clone()
+    }
+
+    #[tokio::test]
+    async fn switching_mics_keeps_the_same_app_tap_and_blocks_output_replacement() {
+        let mut streams = recording(SystemScope::ChosenApps);
+        let tap = streams.state.get_system_device().unwrap();
+        let mic = Arc::new(AudioDevice::new("Headset".into(), Input));
+        #[cfg(windows)]
+        let old_mic_stopped = stop_flag(streams.microphone_stream.as_ref().unwrap());
+        #[cfg(windows)]
+        let tap_stopped = stop_flag(&streams.system_stream.as_ref().unwrap().1);
+        streams.state.set_microphone_muted(true);
+        streams.state.pause_recording().unwrap();
+        streams.replace_endpoint_with(mic.clone(), |device, source| {
+            #[cfg(windows)]
+            assert!(old_mic_stopped.load(Ordering::Acquire));
+            assert_eq!(source, DeviceType::Microphone);
+            ready(Ok(synthetic(device)))
+        }).await.unwrap();
+
+        let output = Arc::new(AudioDevice::new("Speakers".into(), Output));
+        let err = streams.replace_endpoint_with(output, |_, _| {
+            ready(Err(anyhow::anyhow!("unexpected output open")))
+        }).await.unwrap_err();
+        assert!(err.to_string().contains("chosen apps"));
+        assert!(streams.state.is_paused() && streams.state.is_microphone_muted());
+        assert_eq!(streams.state.active_capture_sources(), Some((true, true)));
+        assert_eq!(streams.state.get_microphone_device().unwrap(), mic);
+        let (SystemScope::ChosenApps, system) = streams.system_stream.as_ref().unwrap() else {
+            panic!("Selected apps replaced by an output");
+        };
+        assert!(Arc::ptr_eq(&system.device, &tap));
+        #[cfg(windows)]
+        assert!(!tap_stopped.load(Ordering::Acquire));
+        streams.stop_streams().unwrap();
+        #[cfg(windows)]
+        assert!(tap_stopped.load(Ordering::Acquire));
+        assert!(!streams.has_active_streams());
+    }
+
+    #[tokio::test]
+    async fn failed_output_switch_restores_only_the_previous_output_and_returns_error() {
+        let mut streams = recording(SystemScope::Output);
+        let mic = streams.state.get_microphone_device().unwrap();
+        let mut opened = vec![];
+        let next = Arc::new(AudioDevice::new("New".into(), Output));
+        let err = streams.replace_endpoint_with(next, |device, source| {
+            assert_eq!(source, DeviceType::System);
+            opened.push(device.name.clone());
+            ready(if device.name == "New" {
+                Err(anyhow::anyhow!("endpoint busy"))
+            } else {
+                Ok(synthetic(device))
+            })
+        }).await.unwrap_err();
+        assert_eq!(err.to_string(), "endpoint busy");
+        assert_eq!(opened, ["New", "Meeting"]);
+        assert!(Arc::ptr_eq(&streams.microphone_stream.as_ref().unwrap().device, &mic));
+        assert_eq!(streams.state.get_system_device().unwrap().name, "Meeting");
+        assert!(streams.state.is_recording());
+    }
+
+    #[tokio::test]
+    async fn failed_mic_and_rollback_use_fatal_stop_with_tap_still_owned() {
+        let mut streams = recording(SystemScope::ChosenApps);
+        let next = Arc::new(AudioDevice::new("New".into(), Input));
+        let err = streams.replace_endpoint_with(next, |_, source| {
+            assert_eq!(source, DeviceType::Microphone);
+            ready(Err(anyhow::anyhow!("disconnected")))
+        }).await.unwrap_err();
+        assert!(err.to_string().contains("restore"));
+        assert!(streams.state.has_fatal_error() && !streams.state.is_recording());
+        assert_eq!(streams.state.get_error_count(), 1);
+        assert!(matches!(streams.system_stream, Some((SystemScope::ChosenApps, _))));
+        streams.stop_streams().unwrap();
+        assert!(!streams.has_active_streams());
+    }
+
+    #[tokio::test]
+    async fn terminal_callback_during_open_prevents_publication_or_retry() {
+        for opened in [true, false] {
+            let mut streams = recording(SystemScope::ChosenApps);
+            let state = streams.state.clone();
+            let next = Arc::new(AudioDevice::new("New".into(), Input));
+            let result = streams.replace_endpoint_with(next, |device, _| {
+                state.report_error(AudioError::StreamFailed);
+                ready(if opened { Ok(synthetic(device)) } else { Err(anyhow::anyhow!("ended")) })
+            }).await;
+            assert!(result.is_err());
+            assert_eq!(state.get_error_count(), 1);
+            assert!(state.get_microphone_device().is_none());
+            assert_eq!(state.active_capture_sources(), None);
+            assert!(streams.microphone_stream.is_none());
+            assert_eq!(streams.active_stream_count(), 1);
         }
     }
 }
