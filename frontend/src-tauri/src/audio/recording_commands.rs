@@ -15,6 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
 use super::{
+    devices::{AudioDevice, DeviceType},
+    recording_preferences::{load_recording_preferences, RecordingPreferences},
     recording_state::InitialMutes,
     get_device_and_config,
     parse_audio_device,
@@ -230,6 +232,28 @@ pub struct TranscriptionStatus {
 // RECORDING COMMANDS
 // ============================================================================
 
+async fn preferences_for_start<R: Runtime>(app: &AppHandle<R>) -> Result<RecordingPreferences, String> {
+    load_recording_preferences(app).await.map_err(|error| {
+        warn!("Cannot load recording preferences: {error}");
+        "Could not read recording preferences. Check recording_preferences.json before starting again.".to_string()
+    })
+}
+
+// A disconnected endpoint can use the existing same-kind default. A malformed
+// choice must not open another source or tag output as the user's microphone.
+fn capture_device(name: &str, expected: DeviceType) -> Result<AudioDevice, String> {
+    parse_audio_device(name)
+        .ok()
+        .filter(|device| device.device_type == expected)
+        .ok_or_else(|| {
+            let lane = match expected {
+                DeviceType::Input => "microphone",
+                DeviceType::Output => "output",
+            };
+            format!("Invalid recording preferences: Choose a valid {lane} on the recording card.")
+        })
+}
+
 /// Start recording with default devices
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     start_recording_with_meeting_name(app, None, InitialMutes::default()).await
@@ -296,35 +320,13 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     // Create new recording manager
     let mut manager = RecordingManager::new();
 
-    // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name, recordings_folder, per_app_enabled, per_app_targets) =
-        match super::recording_preferences::load_recording_preferences(&app).await {
-            Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}, per_app={}, targets={}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device, prefs.per_app_recording_enabled, prefs.per_app_targets.len());
-                (
-                    prefs.auto_save,
-                    prefs.preferred_mic_device,
-                    prefs.preferred_system_device,
-                    prefs.save_folder,
-                    prefs.per_app_recording_enabled,
-                    prefs.per_app_targets,
-                )
-            }
-            Err(e) => {
-                warn!("Failed to load recording preferences, using defaults: {}", e);
-                (
-                    true,
-                    None,
-                    None,
-                    super::recording_preferences::get_default_recordings_folder(),
-                    false,
-                    Vec::new(),
-                )
-            }
-        };
-    manager.set_recordings_folder(recordings_folder);
-    manager.set_per_app_config(per_app_enabled, per_app_targets);
+    let preferences = preferences_for_start(&app).await?;
+    let auto_save = preferences.auto_save;
+    let preferred_mic_name = preferences.preferred_mic_device;
+    let preferred_system_name = preferences.preferred_system_device;
+    let per_app_enabled = preferences.per_app_recording_enabled;
+    manager.set_recordings_folder(preferences.save_folder);
+    manager.set_per_app_config(per_app_enabled, preferences.per_app_targets);
 
     // ============================================================================
     // MICROPHONE DEVICE RESOLUTION: Preference â†’ Default â†’ Error
@@ -332,41 +334,17 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     let microphone_device = match preferred_mic_name {
         Some(pref_name) => {
             info!("ðŸŽ¤ Attempting to use preferred microphone: '{}'", pref_name);
-            match parse_audio_device(&pref_name) {
-                Ok(device) => {
-                    match get_device_and_config(&device).await {
-                        Ok(_) => {
-                            info!("âœ… Using preferred microphone: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(e) => {
-                            warn!("Preferred microphone '{}' is no longer available: {}", pref_name, e);
-                            warn!("Falling back to the current default microphone...");
-                            Some(Arc::new(default_input_device().map_err(|default_err| {
-                                format!(
-                                    "No microphone device available. Preferred device '{}' was not found, and the default microphone is unavailable: {}",
-                                    pref_name, default_err
-                                )
-                            })?))
-                        }
-                    }
-                }
+            let device = capture_device(&pref_name, DeviceType::Input)?;
+            match get_device_and_config(&device).await {
+                Ok(_) => Some(Arc::new(device)),
                 Err(e) => {
-                    warn!("âš ï¸ Preferred microphone '{}' not available: {}", pref_name, e);
-                    warn!("   Falling back to system default microphone...");
-                    match default_input_device() {
-                        Ok(device) => {
-                            info!("âœ… Using default microphone: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(default_err) => {
-                            error!("âŒ No microphone available (preferred and default both failed)");
-                            return Err(format!(
-                                "No microphone device available. Preferred device '{}' not found, and default microphone unavailable: {}",
-                                pref_name, default_err
-                            ));
-                        }
-                    }
+                    warn!("Preferred microphone '{}' is no longer available: {}; using default", pref_name, e);
+                    Some(Arc::new(default_input_device().map_err(|default_err| {
+                        format!(
+                            "No microphone device available. Preferred device '{}' was not found, and the default microphone is unavailable: {}",
+                            pref_name, default_err
+                        )
+                    })?))
                 }
             }
         }
@@ -412,33 +390,12 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     let system_device = match preferred_system_name {
         Some(pref_name) => {
             info!("ðŸ”Š Attempting to use preferred system audio: '{}'", pref_name);
-            match parse_audio_device(&pref_name) {
-                Ok(device) => {
-                    match get_device_and_config(&device).await {
-                        Ok(_) => {
-                            info!("âœ… Using preferred system audio: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(e) => {
-                            warn!("Preferred system audio '{}' is no longer available: {}", pref_name, e);
-                            default_output_device().ok().map(Arc::new)
-                        }
-                    }
-                }
+            let device = capture_device(&pref_name, DeviceType::Output)?;
+            match get_device_and_config(&device).await {
+                Ok(_) => Some(Arc::new(device)),
                 Err(e) => {
-                    warn!("âš ï¸ Preferred system audio '{}' not available: {}", pref_name, e);
-                    warn!("   Falling back to system default...");
-                    match default_output_device() {
-                        Ok(device) => {
-                            info!("âœ… Using default system audio: '{}'", device.name);
-                            Some(Arc::new(device))
-                        }
-                        Err(default_err) => {
-                            warn!("âš ï¸ No system audio available (preferred and default both failed): {}", default_err);
-                            warn!("   Recording will continue with microphone only");
-                            None // System audio is optional
-                        }
-                    }
+                    warn!("Preferred system audio '{}' is no longer available: {}; using default", pref_name, e);
+                    default_output_device().ok().map(Arc::new)
                 }
             }
         }
@@ -654,11 +611,11 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     info!("âœ… Transcription model validation passed");
 
     let device_diagnostic = Span::start(Stage::DeviceResolution);
+    let preferences = preferences_for_start(&app).await?;
     // Resolve devices against the current enumeration. A syntactically valid
     // persisted name can refer to hardware that has since disconnected.
     let mic_device = if let Some(ref name) = mic_device_name {
-        let preferred = parse_audio_device(name)
-            .map_err(|e| format!("Invalid microphone device '{}': {}", name, e))?;
+        let preferred = capture_device(name, DeviceType::Input)?;
         match get_device_and_config(&preferred).await {
             Ok(_) => Some(Arc::new(preferred)),
             Err(error) => {
@@ -699,8 +656,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
 
     #[cfg(not(target_os = "macos"))]
     let system_device = if let Some(ref name) = system_device_name {
-        let preferred = parse_audio_device(name)
-            .map_err(|e| format!("Invalid system device '{}': {}", name, e))?;
+        let preferred = capture_device(name, DeviceType::Output)?;
         match get_device_and_config(&preferred).await {
             Ok(_) => Some(Arc::new(preferred)),
             Err(error) => {
@@ -722,22 +678,11 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     // Create new recording manager
     let mut manager = RecordingManager::new();
 
-    // Load recording preferences to check auto_save setting
-    let preferences = match super::recording_preferences::load_recording_preferences(&app).await {
-        Ok(prefs) => {
-            info!("ðŸ“‹ Loaded recording preferences: auto_save={}", prefs.auto_save);
-            prefs
-        }
-        Err(e) => {
-            warn!("Failed to load recording preferences, defaulting to auto_save=true: {}", e);
-            super::recording_preferences::RecordingPreferences::default()
-        }
-    };
     let auto_save = preferences.auto_save;
     manager.set_recordings_folder(preferences.save_folder);
     manager.set_per_app_config(
         preferences.per_app_recording_enabled,
-        preferences.per_app_targets.clone(),
+        preferences.per_app_targets,
     );
 
     // Always ensure a meeting name is set so incremental saver initializes
@@ -1369,6 +1314,25 @@ async fn stop_recording_impl<R: Runtime>(
 
     info!("ðŸŽ‰ Recording stopped successfully with ZERO transcript chunks lost");
     Ok(StopOutcome::Completed)
+}
+
+#[cfg(test)]
+mod capture_device_tests {
+    use super::{capture_device, DeviceType};
+
+    #[test]
+    fn capture_device_requires_a_name_and_matching_source_before_resolution() {
+        for name in ["", "   ", "(input)", "  (INPUT)", "Fixture", "Fixture (output)"] {
+            assert!(capture_device(name, DeviceType::Input).unwrap_err().contains("microphone"));
+        }
+        for name in ["(output)", " (Output)", "Fixture (input)"] {
+            assert!(capture_device(name, DeviceType::Output).unwrap_err().contains("output"));
+        }
+        let mic = capture_device("USB (Input)", DeviceType::Input).unwrap();
+        assert_eq!(mic.name, "USB");
+        let out = capture_device("USB (System Audio) (output)", DeviceType::Output).unwrap();
+        assert_eq!(out.name, "USB (System Audio)");
+    }
 }
 
 #[cfg(test)]

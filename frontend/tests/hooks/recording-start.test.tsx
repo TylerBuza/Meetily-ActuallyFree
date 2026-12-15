@@ -164,6 +164,18 @@ test('failed automated start keeps both idle choices for retry without claiming 
   expect(changes).toEqual([]);
 });
 
+test('a malformed device choice reaches native validation instead of selecting the default', async () => {
+  devices.micDevice = '';
+  devices.systemDevice = 'Fixture (output)';
+  failStart = true;
+  await mount();
+  await click('Start recording');
+  expect(starts[0].micDeviceName).toBe('');
+  expect(starts[0].systemDeviceName).toBe(devices.systemDevice);
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(button('Start recording').disabled).toBe(false);
+});
+
 test('cold automatic start has no idle choices and takes ownership on success', async () => {
   markAutomatedStart(call);
   session.set(AUTO_START_KEY, 'true');

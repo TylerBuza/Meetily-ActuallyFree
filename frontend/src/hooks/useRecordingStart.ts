@@ -196,8 +196,8 @@ export function useRecordingStart(
       setStatus(RecordingStatus.STARTING, 'Starting audio capture…');
 
       await recordingService.startRecordingWithDevices(
-        selectedDevices?.micDevice || null,
-        selectedDevices?.systemDevice || null,
+        selectedDevices?.micDevice ?? null,
+        selectedDevices?.systemDevice ?? null,
         title,
         idleMutes
       );

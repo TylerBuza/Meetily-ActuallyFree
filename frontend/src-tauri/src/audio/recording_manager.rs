@@ -87,6 +87,10 @@ impl RecordingManager {
         info!("Starting recording manager (auto_save: {})", auto_save);
         anyhow::ensure!(!self.per_app_enabled || !self.per_app_targets.is_empty(),
             "Choose at least one application to record, or explicitly select all computer audio.");
+        anyhow::ensure!(
+            !self.per_app_enabled || self.per_app_targets.iter().all(|t| !t.executable.trim().is_empty()),
+            "A chosen application has no executable. Choose the application again before starting."
+        );
 
         // Set up transcription channel
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel::<AudioChunk>();
@@ -682,6 +686,21 @@ mod target_scope_tests {
         let err = manager.start_recording(None, None, true, None).await.unwrap_err();
         assert!(err.to_string().contains("Choose at least one application"));
         assert!(!manager.state.is_recording());
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn blank_chosen_app_fails_before_storage_or_capture() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut manager = RecordingManager::new();
+        manager.set_recordings_folder(folder.path().to_path_buf());
+        manager.set_per_app_config(true, vec![crate::audio::recording_preferences::PerAppTarget {
+            id: "fixture".into(), name: "Fixture".into(), executable: " ".into(), icon: None,
+        }]);
+        let mutes = InitialMutes { microphone: true, system: false };
+        let err = manager.start_recording_with_mutes(None, None, true, None, mutes).await.unwrap_err();
+        assert!(err.to_string().contains("no executable"));
+        assert!(!manager.state.is_recording() && !manager.state.is_microphone_muted());
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 }

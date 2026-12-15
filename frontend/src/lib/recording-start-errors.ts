@@ -19,6 +19,11 @@ function errorText(error: unknown): string {
 export function describeStartError(error: unknown): { title: string; message: string } {
   const raw = errorText(error);
   const text = raw.toLowerCase();
+  // Invalid lane choices are not missing hardware or a permission error.
+  const invalidChoice = raw.match(/^(?:Failed to start recording:\s*)?Invalid recording preferences:\s*(.+)$/i);
+  if (invalidChoice) {
+    return { title: 'Check recording settings', message: invalidChoice[1] };
+  }
   // Only "not currently running" means opening an app helps; other per-app
   // failures fall through to the backend's own reason below.
   if (text.includes('target application') && text.includes('currently running')) {

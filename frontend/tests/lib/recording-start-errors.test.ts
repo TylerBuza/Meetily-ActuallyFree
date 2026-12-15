@@ -2,6 +2,14 @@ import { describe, expect, test } from 'bun:test';
 import { describeStartError } from '../../src/lib/recording-start-errors';
 
 describe('describeStartError', () => {
+  test('invalid source choices keep the correction instead of suggesting missing hardware', () => {
+    for (const lane of ['microphone', 'output']) {
+      const message = `Choose a valid ${lane} on the recording card.`;
+      expect(describeStartError(`Failed to start recording: Invalid recording preferences: ${message}`))
+        .toEqual({ title: 'Check recording settings', message });
+    }
+  });
+
   test('advises opening an app only when none of the chosen apps runs', () => {
     expect(describeStartError('Failed to start recording: No target application is currently running').title)
       .toBe('None of your chosen apps is open');

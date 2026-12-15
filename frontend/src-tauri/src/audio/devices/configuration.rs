@@ -64,27 +64,17 @@ impl AudioDevice {
     }
 
     pub fn from_name(name: &str) -> Result<Self> {
-        if name.trim().is_empty() {
+        // Strip exactly the final role suffix, including older mixed-case forms.
+        let (name, device_type) = match name.rsplit_once('(') {
+            Some((name, role)) if role.eq_ignore_ascii_case("input)") => (name, DeviceType::Input),
+            Some((name, role)) if role.eq_ignore_ascii_case("output)") => (name, DeviceType::Output),
+            _ => return Err(anyhow!("Device type (input/output) not specified in the name")),
+        };
+        let name = name.trim();
+        if name.is_empty() {
             return Err(anyhow!("Device name cannot be empty"));
         }
-
-        let (name, device_type) = if name.to_lowercase().ends_with("(input)") {
-            (
-                name.trim_end_matches("(input)").trim().to_string(),
-                DeviceType::Input,
-            )
-        } else if name.to_lowercase().ends_with("(output)") {
-            (
-                name.trim_end_matches("(output)").trim().to_string(),
-                DeviceType::Output,
-            )
-        } else {
-            return Err(anyhow!(
-                "Device type (input/output) not specified in the name"
-            ));
-        };
-
-        Ok(AudioDevice::new(name, device_type))
+        Ok(AudioDevice::new(name.to_string(), device_type))
     }
 }
 

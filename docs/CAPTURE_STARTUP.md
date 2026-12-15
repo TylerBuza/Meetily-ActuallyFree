@@ -28,3 +28,34 @@ uses the real controls, start hook, service and state context with synthetic
 IPC to exercise the launch routes, delayed reads, startup lock, failure,
 retry and next recording. These checks do not qualify a physical endpoint,
 OS loopback, installed WebView, model inference or real speech.
+
+## Saved capture choices
+
+At `5ff89c4`, a synthetic store with `auto_save: false`, chosen-app capture
+enabled and a numeric `executable` decoded to defaults: all computer audio
+and `auto_save: true`. Both Start paths also defaulted after a read error.
+The device parser accepted an output in the microphone slot and vice versa.
+
+`recording_preferences.rs` checks `recording_preferences.json` at first open,
+before registering it with plugin-store 2.4.4. That plugin ignores initial
+read errors and saves registered stores on exit. The checked entries seed
+the plugin's normal cache. A missing file or `{}` still means first use.
+Unreadable files, invalid JSON, malformed preferences and targets without an
+explicit capture mode return errors to both Start and settings callers. No
+repair or reset is attempted for these errors. A running app uses the cached
+store; it does not watch the file for external edits.
+
+Old preferences from before app selection still load. A single legacy target
+migrates as before; an explicitly disabled app filter can retain its choices.
+With the filter enabled, `RecordingManager` rejects empty lists or blank
+executables before starting the pipeline. Both Start paths validate selected
+device names and roles before use. A null choice still selects the default;
+a well-formed but disconnected device retains its existing same-role fallback.
+macOS output continues to follow the current route.
+
+Native filters `capture_preferences_`, `capture_device_tests` and
+`target_scope_tests` cover synthetic files, old formats, role checks and
+rejection before capture. Frontend `tests/hooks/recording-start.test.tsx` and
+`tests/lib/recording-start-errors.test.ts` check that an empty choice reaches
+validation and lane errors offer the correct fix. Native file tests exercise
+the preflight and decoder, not a running Tauri store or its exit handler.

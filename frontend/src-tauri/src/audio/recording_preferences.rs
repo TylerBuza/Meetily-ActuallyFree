@@ -19,16 +19,18 @@
 //!   2. The folder is **not** the app data root, so searching only there finds
 //!      nothing. See `diarization::find_meeting_audio` for the correct lookup.
 
-use log::{info, warn};
+use log::info;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", test))]
-use std::path::{Component, Path};
+use std::path::Component;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_store::StoreExt;
+use tauri_plugin_store::{resolve_store_path, Store, StoreExt};
 
 use anyhow::Result;
 #[cfg(any(target_os = "macos", test))]
@@ -66,7 +68,7 @@ fn set_system_gain_runtime(gain: f32) {
     SYSTEM_GAIN_BITS.store(gain.clamp(0.5, 3.0).to_bits(), Ordering::Relaxed);
 }
 #[cfg(target_os = "macos")]
-use log::error;
+use log::warn;
 
 #[cfg(target_os = "macos")]
 use crate::audio::capture::AudioCaptureBackend;
@@ -293,42 +295,77 @@ pub fn generate_recording_filename(format: &str) -> String {
     format!("recording_{}.{}", timestamp, format)
 }
 
-/// Load recording preferences from store
+const RECORDING_STORE: &str = "recording_preferences.json";
+
+fn read_recording_store(path: &Path) -> Result<HashMap<String, serde_json::Value>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let entries: HashMap<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    if !entries.is_empty() {
+        let value = entries.get("preferences")
+            .ok_or_else(|| anyhow::anyhow!("Missing recording preferences in {RECORDING_STORE}"))?;
+        decode_recording_preferences(Some(value.clone()))?;
+    }
+    Ok(entries)
+}
+
+fn recording_store<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<Store<R>>> {
+    if let Some(store) = app.get_store(RECORDING_STORE) {
+        return Ok(store);
+    }
+    // Plugin-store 2.4.4 ignores initial read/decode errors and saves every
+    // registered store on exit. Check before registration; seed with the checked
+    // data so even a failed second read cannot turn a restricted store into {}.
+    let entries = read_recording_store(&resolve_store_path(app, RECORDING_STORE)?)?;
+    Ok(app.store_builder(RECORDING_STORE).defaults(entries).build()?)
+}
+
+fn decode_recording_preferences(value: Option<serde_json::Value>) -> Result<RecordingPreferences> {
+    let Some(value) = value else {
+        return Ok(RecordingPreferences::default());
+    };
+    // Serde also accepts positional arrays for structs. Only named properties
+    // are a saved choice; never interpret an array slot as an executable.
+    anyhow::ensure!(value.is_object(), "Invalid recording preferences");
+    if let Some(targets) = value.get("per_app_targets").and_then(|v| v.as_array()) {
+        anyhow::ensure!(targets.iter().all(|t| t.is_object()), "Invalid application choices");
+    }
+    let has_scope = value.get("per_app_recording_enabled").is_some();
+    let mut prefs: RecordingPreferences = serde_json::from_value(value)?;
+    // Pre-app versions have neither a scope nor targets. A target without a
+    // mode is ambiguous: disabled mode can also keep a list for later use.
+    let has_target = !prefs.per_app_targets.is_empty()
+        || prefs.per_app_target_app.is_some()
+        || prefs.per_app_target_name.is_some();
+    anyhow::ensure!(has_scope || !has_target, "Missing computer audio choice in {RECORDING_STORE}");
+    if prefs.per_app_targets.is_empty() {
+        if let Some(exe) = &prefs.per_app_target_app {
+            prefs.per_app_targets.push(PerAppTarget {
+                id: exe.clone(),
+                name: prefs.per_app_target_name.clone().unwrap_or_else(|| exe.clone()),
+                executable: exe.clone(),
+                icon: None,
+            });
+        }
+    }
+    Ok(prefs)
+}
+
+/// Only an absent preference gets defaults. Other failures must reach Start
+/// and read-modify-write callers without widening capture or enabling saves.
 pub async fn load_recording_preferences<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<RecordingPreferences> {
-    // Try to load from Tauri store
-    let store = match app.store("recording_preferences.json") {
-        Ok(store) => store,
-        Err(e) => {
-            warn!("Failed to access store: {}, using defaults", e);
-            return Ok(RecordingPreferences::default());
-        }
-    };
+    let store = recording_store(app)?;
+    let prefs = decode_recording_preferences(store.get("preferences"))?;
 
-    // Try to get the preferences from store
-    let prefs = if let Some(value) = store.get("preferences") {
-        match serde_json::from_value::<RecordingPreferences>(value.clone()) {
-            Ok(p) => {
-                info!("Loaded recording preferences from store");
-                // Update macOS backend to current value if needed
-                #[cfg(target_os = "macos")]
-                let p = {
-                    let mut p = p;
-                    let backend = crate::audio::capture::get_current_backend();
-                    p.system_audio_backend = Some(backend.to_string());
-                    p
-                };
-                p
-            }
-            Err(e) => {
-                warn!("Failed to deserialize preferences: {}, using defaults", e);
-                RecordingPreferences::default()
-            }
-        }
-    } else {
-        info!("No stored preferences found, using defaults");
-        RecordingPreferences::default()
+    #[cfg(target_os = "macos")]
+    let prefs = RecordingPreferences {
+        system_audio_backend: Some(crate::audio::capture::get_current_backend().to_string()),
+        ..prefs
     };
 
     #[cfg(target_os = "macos")]
@@ -351,20 +388,6 @@ pub async fn load_recording_preferences<R: Runtime>(
     } else {
         prefs
     };
-
-    let mut prefs = prefs;
-    // Auto-migrate single legacy target to targets list if needed
-    if prefs.per_app_targets.is_empty() {
-        if let Some(exe) = &prefs.per_app_target_app {
-            let name = prefs.per_app_target_name.clone().unwrap_or_else(|| exe.clone());
-            prefs.per_app_targets.push(PerAppTarget {
-                id: exe.clone(),
-                name,
-                executable: exe.clone(),
-                icon: None,
-            });
-        }
-    }
 
     set_mic_gain_runtime(prefs.mic_gain);
     set_system_gain_runtime(prefs.system_gain);
@@ -408,10 +431,7 @@ pub async fn save_recording_preferences<R: Runtime>(
            preferences.preferred_mic_device, preferences.preferred_system_device,
            preferences.mic_gain, preferences.system_gain, preferences.real_time_transcription, preferences.per_app_recording_enabled, preferences.per_app_targets.len(), preferences.per_app_target_app);
 
-    // Get or create store
-    let store = app
-        .store("recording_preferences.json")
-        .map_err(|e| anyhow::anyhow!("Failed to access store: {}", e))?;
+    let store = recording_store(app)?;
 
     // Serialize preferences to JSON value
     let prefs_value = serde_json::to_value(&preferences)
@@ -734,6 +754,72 @@ pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn capture_preferences_reject_unreadable_or_corrupt_stores_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_recording_store(dir.path()).is_err());
+        let path = dir.path().join(RECORDING_STORE);
+        for invalid in [
+            "",
+            r#"{"preferences":"#,
+            r#"{"auto_save":false,"per_app_recording_enabled":true}"#,
+            r#"{"preferences":null}"#,
+            r#"{"preferences":{"save_folder":"fixture","file_format":"mp4","auto_save":"false"}}"#,
+            r#"{"preferences":{"save_folder":"fixture","file_format":"mp4","auto_save":false,
+                "per_app_recording_enabled":true,"per_app_targets":[["a","A","unexpected.exe"]]}}"#,
+            r#"{"preferences":{"save_folder":"fixture","file_format":"mp4","auto_save":false,
+                "per_app_target_name":"Missing executable and mode"}}"#,
+            r#"{"preferences":{"save_folder":"fixture","file_format":"mp4","auto_save":false,
+                "per_app_recording_enabled":true,"per_app_targets":[{"id":"a","name":"A","executable":42}]}}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(read_recording_store(&path).is_err(), "{invalid}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn capture_preferences_distinguish_missing_legacy_and_explicit_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECORDING_STORE);
+        assert!(read_recording_store(&path).unwrap().is_empty());
+        assert!(!path.exists());
+        std::fs::write(&path, "{}").unwrap();
+        let empty = read_recording_store(&path).unwrap();
+        assert!(decode_recording_preferences(empty.get("preferences").cloned()).unwrap().auto_save);
+
+        let mut value = serde_json::json!({
+            "save_folder":"fixture", "file_format":"mp4", "auto_save":false,
+            "preferred_mic_device":"Fixture (input)", "preferred_system_device":null
+        });
+        let legacy = decode_recording_preferences(Some(value.clone())).unwrap();
+        assert!(!legacy.auto_save && !legacy.per_app_recording_enabled);
+        assert_eq!(legacy.preferred_mic_device.as_deref(), Some("Fixture (input)"));
+        assert_eq!(legacy.preferred_system_device, None);
+
+        value["per_app_target_app"] = "a.exe".into();
+        assert!(decode_recording_preferences(Some(value.clone())).is_err());
+        value["per_app_recording_enabled"] = true.into();
+        let single = decode_recording_preferences(Some(value.clone())).unwrap();
+        assert!(single.per_app_recording_enabled && !single.auto_save);
+        assert_eq!(single.per_app_targets.len(), 1);
+        assert_eq!(single.per_app_targets[0].executable, "a.exe");
+
+        value["per_app_target_app"] = serde_json::Value::Null;
+        value["per_app_targets"] = serde_json::json!([{"id":"b", "name":"B", "executable":"b.exe"}]);
+        value.as_object_mut().unwrap().remove("per_app_recording_enabled");
+        assert!(decode_recording_preferences(Some(value.clone())).is_err());
+        // Explicit all-audio may retain a list. Never infer the mode from it.
+        value["per_app_recording_enabled"] = false.into();
+        let stored = serde_json::json!({"preferences":value, "future_key":7});
+        std::fs::write(&path, stored.to_string()).unwrap();
+        let entries = read_recording_store(&path).unwrap();
+        assert_eq!(entries["future_key"], 7);
+        let all = decode_recording_preferences(entries.get("preferences").cloned()).unwrap();
+        assert!(!all.per_app_recording_enabled && !all.auto_save);
+        assert_eq!(all.per_app_targets[0].executable, "b.exe");
+    }
 
     #[test]
     fn old_preferences_default_system_gain_to_unity() {
