@@ -34,3 +34,14 @@ test('per-line edit sends the selected component and transcript identity', async
   await chooseHost();
   expect(calls).toEqual([['reassign_transcript_speaker', {meetingId:'meeting', transcriptId:'turn', from:'Speaker 3', to:'Host'}]]);
 });
+test('reviewing a shared line starts on the chosen voice and reports the edit scope', async () => {
+  const onRenamed = mock(() => {});
+  await act(async () => {
+    root = create(<SpeakerIdentityDialog open onOpenChange={() => {}} speaker="You + Speaker 3"
+      preferredComponent="Speaker 3" transcriptId="turn" meetingId="meeting" onRenamed={onRenamed} />);
+  });
+  expect(root.root.findByType('select').props.value).toBe('Speaker 3');
+  await act(async () => root.root.findAllByType('button').find(button => button.children.includes('Just this line'))!.props.onClick());
+  await chooseHost();
+  expect(onRenamed).toHaveBeenCalledWith({ scope: 'line', from: 'Speaker 3', to: 'Host', count: 1, removedName: false });
+});

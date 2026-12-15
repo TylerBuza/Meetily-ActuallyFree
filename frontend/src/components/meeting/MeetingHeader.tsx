@@ -43,10 +43,8 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { formatDuration, parseDate } from '@/lib/dates';
 import { timeRange } from '@/lib/meeting-titles';
 import { useUserName } from '@/hooks/useUserName';
-import { isUserSpeaker } from '@/utils/speakerUtils';
+import { isUnnamedSpeaker, isUserSpeaker } from '@/utils/speakerUtils';
 import { useDiarizationEngine } from '@/hooks/useDiarizationEngine';
-
-const isGenericSpeaker = (label: string) => /^speaker d+$/i.test(label.trim()) || /^guest$/i.test(label.trim());
 
 export interface MeetingHeaderProps {
   meetingId: string;
@@ -145,13 +143,14 @@ export function MeetingHeader({
           {people.length > 0 && (
             <ul aria-label="People in this meeting" className="-ml-1 mt-2 flex flex-wrap items-center gap-0.5">
               {people.map((label) => {
-                const unnamed = isGenericSpeaker(label);
+                const unnamed = isUnnamedSpeaker(label);
                 return (
                   <li key={label}>
                     <button
                       type="button"
                       onClick={(event) => onPersonClick(label, event.currentTarget)}
-                      title={unnamed ? 'Name this speaker' : undefined}
+                      aria-label={isUserSpeaker(label) ? 'You' : label}
+                      title={unnamed ? 'Review lines or name this speaker' : undefined}
                       className={cn(
                         'inline-flex h-7 max-w-[14rem] items-center gap-1.5 rounded-full py-0.5 pl-0.5 pr-2.5 text-[13px] transition-colors hover:bg-af-hover',
                         unnamed ? 'text-af-text-3 hover:text-af-text-2' : 'text-af-text-2 hover:text-af-text',

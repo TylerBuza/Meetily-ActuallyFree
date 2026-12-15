@@ -19,7 +19,7 @@ export function formatPlayback(seconds: number): string {
 function isTyping(target: EventTarget | null): boolean {
   const element = target as HTMLElement | null;
   if (!element) return false;
-  return !!element.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]');
+  return !!element.closest('button, [role="button"], input, textarea, select, [contenteditable="true"], [role="textbox"]');
 }
 
 export type TranscriptTextMode = 'clean' | 'verbatim';
@@ -98,7 +98,7 @@ export function AudioPlayerBar({
 }: {
   audio: MeetingAudioControls;
   follow: boolean;
-  onFollowChange: (follow: boolean) => void;
+  onFollowChange?: (follow: boolean) => void;
   waveform?: number[] | null;
   rates?: number[];
   textMode?: TranscriptTextMode;
@@ -253,7 +253,7 @@ export function AudioPlayerBar({
         </button>
       </Hint>
       {textSwitch}
-      <Hint label={follow ? 'Stop following the playback' : 'Follow the playback'}>
+      {onFollowChange && <Hint label={follow ? 'Stop following the playback' : 'Follow the playback'}>
         <button
           type="button"
           onClick={() => onFollowChange(!follow)}
@@ -263,7 +263,7 @@ export function AudioPlayerBar({
         >
           <ScrollText className="h-4 w-4" />
         </button>
-      </Hint>
+      </Hint>}
     </div>
   );
 }

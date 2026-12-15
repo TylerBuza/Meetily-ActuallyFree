@@ -21,6 +21,7 @@ import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptVie
 import { MeetingHeader } from '@/components/meeting/MeetingHeader';
 import { MeetingDocument } from '@/components/meeting/MeetingDocument';
 import { AudioPlayerBar } from '@/components/meeting/AudioPlayerBar';
+import { SpeakerLineReview, reviewSpeakerAfterEdit } from '@/components/meeting/SpeakerLineReview';
 import { PersonCard, type PersonCardTarget } from '@/components/people/PersonCard';
 import { SpeakerIdentityDialog } from '@/components/people/SpeakerIdentityDialog';
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
@@ -104,6 +105,21 @@ export default function PageContent({
   const [groupId, setGroupId] = useState<string | null>(null);
   const [follow, setFollow] = useState(true);
   const [cardTarget, setCardTarget] = useState<PersonCardTarget | null>(null);
+  const [review, setReview] = useState<{ speaker: string; initialSpeaker: string; meetingId: string; anchor: HTMLElement } | null>(null);
+  const cardAnchor = useRef<HTMLElement | null>(null);
+  const transcriptPane = useRef<HTMLElement>(null);
+  const openSpeaker = (speaker: string, segmentId: string, anchor: HTMLElement) => {
+    cardAnchor.current = anchor;
+    setCardTarget({ speaker, segmentId, rect: anchor.getBoundingClientRect() });
+  };
+  const clearReview = () => {
+    setReview(null);
+    requestAnimationFrame(() => {
+      const anchor = review?.anchor;
+      (anchor?.isConnected ? anchor : transcriptPane.current)?.focus({ preventScroll: true });
+    });
+  };
+  useEffect(() => setReview(null), [meeting.id, focusTranscriptId, focusTime]);
   const [identity, setIdentity] = useState<{ speaker: string; transcriptId: string | null } | null>(null);
   const [regenerateRequest, setRegenerateRequest] = useState<{ open: boolean; context: string; reason?: string } | null>(null);
 
@@ -322,7 +338,7 @@ export default function PageContent({
   }, [focusTranscriptId, focusTime, transcriptSegments]);
   const focusAttempts = useRef(0);
   useEffect(() => {
-    if (!onLoadMore || (!focusTranscriptId && focusTime == null)) return;
+    if (review || !onLoadMore || (!focusTranscriptId && focusTime == null)) return;
     const last = transcriptSegments[transcriptSegments.length - 1];
     const present = focusTranscriptId
       ? transcriptSegments.some((segment) => segment.id === focusTranscriptId)
@@ -330,7 +346,7 @@ export default function PageContent({
     if (present || !hasMore || isLoadingMore || focusAttempts.current > 40) return;
     focusAttempts.current += 1;
     onLoadMore();
-  }, [focusTranscriptId, focusTime, transcriptSegments, hasMore, isLoadingMore, onLoadMore]);
+  }, [review, focusTranscriptId, focusTime, transcriptSegments, hasMore, isLoadingMore, onLoadMore]);
 
   const focusedAudio = useRef(false);
   useEffect(() => {
@@ -340,8 +356,11 @@ export default function PageContent({
   }, [focusTime, audio]);
 
   const refreshAfterSpeakerChange = useCallback(
-    async (rename?: { from: string; to: string; removedName: boolean }) => {
+    async (rename?: { from: string; to: string; removedName: boolean; scope?: 'all' | 'line' }) => {
       await onRefetchTranscripts?.();
+      if (rename) setReview(current => current && current.meetingId === meeting.id
+        ? { ...current, speaker: reviewSpeakerAfterEdit(current.speaker, rename) }
+        : current);
       announceChange('people');
       if (rename && meetingData.aiSummary) {
         setRegenerateRequest({
@@ -353,7 +372,7 @@ export default function PageContent({
         });
       }
     },
-    [onRefetchTranscripts, meetingData.aiSummary],
+    [onRefetchTranscripts, meetingData.aiSummary, meeting.id],
   );
 
   const mergeSpeakers = async (source: string, target: string) => {
@@ -413,7 +432,7 @@ export default function PageContent({
           return ok;
         }}
         people={speakers.map((speaker) => speaker.label)}
-        onPersonClick={(label, anchor) => setCardTarget({ speaker: label, segmentId: '', rect: anchor.getBoundingClientRect() })}
+        onPersonClick={(label, anchor) => openSpeaker(label, '', anchor)}
         onExport={() => setExportOpen(true)}
         onCopyTranscript={copyOperations.handleCopyTranscript}
         onCopySummary={copyOperations.handleCopySummary}
@@ -429,8 +448,9 @@ export default function PageContent({
         ref={frameRef}
         className={cn('flex min-h-0 min-w-0 flex-1 overflow-hidden', stacked ? 'flex-col' : 'flex-row', draggingSplit && 'select-none')}
       >
-        <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Transcript">
-          <div className="min-h-0 flex-1">
+        <section ref={transcriptPane} tabIndex={-1} className="relative flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Transcript">
+          {/* Keep the normal virtualizer and its scroll position while reviewing. */}
+          <div className={review ? 'invisible absolute inset-0' : 'min-h-0 flex-1'}>
             <VirtualizedTranscriptView
               segments={transcriptSegments}
               disableAutoScroll
@@ -438,21 +458,36 @@ export default function PageContent({
               isLoadingMore={isLoadingMore}
               totalCount={totalCount}
               loadedCount={loadedCount}
-              onLoadMore={onLoadMore}
+              onLoadMore={review ? undefined : onLoadMore}
               playbackTime={audio.status === 'ready' && (audio.playing || audio.currentTime > 0) ? audio.currentTime : null}
-              followPlayback={follow && audio.playing}
+              followPlayback={!review && follow && audio.playing}
               onSeek={audio.status === 'ready' ? (seconds) => audio.seek(seconds, true) : undefined}
               highlightSegmentId={focusLineId}
-              onSpeakerClick={(speaker, segmentId, anchor) => setCardTarget({ speaker, segmentId, rect: anchor.getBoundingClientRect() })}
+              onSpeakerClick={openSpeaker}
               emptyState={<p className="mt-16 text-center text-sm text-af-text-3">This meeting has no transcript.</p>}
               textMode={labs.cleanTranscript ? textMode : 'tidy'}
               colorIndices={colorIndices}
             />
           </div>
+          {review && review.meetingId === meeting.id && (
+            <div className="min-h-0 flex-1">
+              <SpeakerLineReview
+                key={`${review.meetingId}:${review.initialSpeaker}`}
+                meeting={meeting}
+                speaker={review.speaker}
+                onPlay={audio.status === 'ready' ? seconds => audio.seek(seconds, true) : undefined}
+                onIdentify={() => setIdentity({ speaker: review.speaker, transcriptId: null })}
+                onClear={clearReview}
+                onSpeakerClick={openSpeaker}
+                textMode={labs.cleanTranscript ? textMode : 'tidy'}
+                colorIndices={colorIndices}
+              />
+            </div>
+          )}
           <AudioPlayerBar
             audio={audio}
             follow={follow}
-            onFollowChange={setFollow}
+            onFollowChange={review ? undefined : setFollow}
             waveform={labs.transcriptScrubbing ? waveform : null}
             rates={labs.transcriptScrubbing ? SLOW_PLAYBACK_RATES : PLAYBACK_RATES}
             textMode={labs.cleanTranscript ? textMode : undefined}
@@ -524,6 +559,9 @@ export default function PageContent({
       <PersonCard
         target={cardTarget}
         onClose={() => setCardTarget(null)}
+        onShowLines={speaker => {
+          if (cardAnchor.current) setReview({ speaker, initialSpeaker: speaker, meetingId: meeting.id, anchor: cardAnchor.current });
+        }}
         lineCount={cardTarget ? speakers.find(({ label }) => speakerKey(label) === speakerKey(cardTarget.speaker))?.count
           ?? meeting.speaker_label_counts.find(({ label }) => label === cardTarget.speaker)?.count : undefined}
         onIdentify={(speaker, segmentId) => setIdentity({ speaker, transcriptId: segmentId || null })}
@@ -536,6 +574,7 @@ export default function PageContent({
         open={identity !== null}
         onOpenChange={(open) => !open && setIdentity(null)}
         speaker={identity?.speaker ?? null}
+        preferredComponent={review?.speaker}
         transcriptId={identity?.transcriptId}
         meetingId={meeting.id}
         speakers={speakers.map((speaker) => speaker.label)}

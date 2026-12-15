@@ -253,6 +253,26 @@ preference, recording lock and startup synchronization.
   on recording handoff, after “Keep live transcript” refreshed that meeting, and
   after navigating away and back. These checks concern the display of assigned
   labels, not diarization accuracy.
+- Saved meeting **Show lines** (#83): `PersonCard` opens `SpeakerLineReview`
+  in the transcript pane. It matches components using the roster's
+  `splitSpeakerLabel` / `speakerKey`, then passes the matching **raw** labels
+  as optional `speakerLabels` to `api_get_meeting_transcripts`. The repository
+  filters before counting/paging and orders by recording start and row ID.
+  Review holds one 100-row page, discards superseded requests and re-queries on
+  metadata refresh. Normal pagination, export and summaries keep the full
+  meeting scope. Review disables turn merging and playback follow; Previous/
+  Next (or ↑/↓ on the controls) select saved lines, Play starts the existing
+  mixed recording at the original seconds, and Show all or Escape leaves review.
+  Missing times or audio still allow text review. This is continuous playback,
+  not voice isolation. `SpeakerIdentityDialog` reports line vs meeting scope:
+  only meeting-wide edits retarget the reviewed label. Tests:
+  `speaker-line-review.test.tsx`, `combined-speaker-edit.test.tsx` and native
+  `speaker_pages_filter_before_paging_and_break_time_ties_by_id`.
+  Chrome preview at 1440, 650 and 480 px used 205 synthetic rows and a silent
+  WAV. It checked page two of 105 matches, keyboard navigation, advancing
+  playback from toolbar and row timestamps, a bulk rename, a shared-line edit
+  and return to the transcript. This does not qualify real recording alignment
+  or the installed desktop WebView.
 - Markdown export uses `exportMarkdownFrontmatter.ts` and the current
   `useCopyOperations` hook. Named overlap components get separate optional links;
   generic labels do not become contacts. Other formats retain their old rendering.

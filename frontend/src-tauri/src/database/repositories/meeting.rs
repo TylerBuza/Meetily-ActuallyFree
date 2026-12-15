@@ -151,6 +151,7 @@ impl MeetingsRepository {
         meeting_id: &str,
         limit: i64,
         offset: i64,
+        speaker_labels: Option<&[String]>,
     ) -> Result<(Vec<Transcript>, i64), SqlxError> {
         if meeting_id.trim().is_empty() {
             return Err(SqlxError::Protocol(
@@ -158,28 +159,28 @@ impl MeetingsRepository {
             ));
         }
 
-        // Get total count of transcripts for this meeting
-        let total: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM transcripts WHERE meeting_id = ?"
-        )
-        .bind(meeting_id)
-        .fetch_one(pool)
-        .await?;
-
-        // Get paginated transcripts ordered by audio_start_time
-        let transcripts = sqlx::query_as::<_, Transcript>(
-            "SELECT * FROM transcripts
-             WHERE meeting_id = ?
-             ORDER BY audio_start_time ASC
-             LIMIT ? OFFSET ?"
-        )
-        .bind(meeting_id)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?;
-
-        Ok((transcripts, total.0))
+        // The roster resolves components to exact stored labels, including overlaps.
+        // NULL means all lines; an empty list must never expose the full transcript.
+        let labels = speaker_labels.map(|values| serde_json::json!(values).to_string());
+        let selection = "FROM transcripts WHERE meeting_id = ?1
+            AND (?2 IS NULL OR speaker IN (SELECT value FROM json_each(?2)))";
+        let mut tx = pool.begin().await?;
+        let total = sqlx::query_scalar(&format!("SELECT COUNT(*) {selection}"))
+            .bind(meeting_id)
+            .bind(labels.as_deref())
+            .fetch_one(&mut *tx)
+            .await?;
+        let transcripts = sqlx::query_as(&format!(
+            "SELECT * {selection} ORDER BY audio_start_time, id LIMIT ?3 OFFSET ?4"
+        ))
+            .bind(meeting_id)
+            .bind(labels.as_deref())
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((transcripts, total))
     }
 
     pub async fn repair_recording_start(
@@ -335,6 +336,9 @@ mod tests {
                 meeting_id TEXT NOT NULL,
                 transcript TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
+                summary TEXT,
+                action_items TEXT,
+                key_points TEXT,
                 audio_start_time REAL,
                 audio_end_time REAL,
                 duration REAL,
@@ -364,6 +368,39 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn speaker_pages_filter_before_paging_and_break_time_ties_by_id() {
+        let pool = test_pool().await;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<201)
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,audio_end_time,speaker)
+             SELECT printf('%03d',i), 'm', 'original', 'wall', 1.25, 2.75,
+                CASE WHEN i<=100 THEN 'Speaker 20' WHEN i=201 THEN 'C++ + Speaker 2'
+                ELSE 'Speaker 2' END FROM n ORDER BY i DESC",
+        ).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,timestamp,speaker)
+                     VALUES ('other','other','','','Speaker 2')")
+            .execute(&pool).await.unwrap();
+        let labels = ["Speaker 2".to_string(), "C++ + Speaker 2".to_string()];
+        let page = |offset, filter| MeetingsRepository::get_meeting_transcripts_paginated(
+            &pool, "m", 100, offset, filter,
+        );
+        let (first, total) = page(0, Some(&labels)).await.unwrap();
+        assert_eq!((total, first.len()), (101, 100));
+        assert_eq!(first[0].id, "101");
+        assert_eq!(first[99].id, "200");
+        let (last, total) = page(100, Some(&labels)).await.unwrap();
+        assert_eq!((total, last.len()), (101, 1));
+        let row = &last[0];
+        assert_eq!(row.id, "201");
+        assert_eq!(row.speaker.as_deref(), Some("C++ + Speaker 2"));
+        assert_eq!(row.transcript, "original");
+        assert_eq!(row.timestamp, "wall");
+        assert_eq!((row.audio_start_time, row.audio_end_time), (Some(1.25), Some(2.75)));
+        assert_eq!(page(0, Some(&[])).await.unwrap().1, 0);
+        assert_eq!(page(0, None).await.unwrap().1, 201);
     }
 
     #[tokio::test]

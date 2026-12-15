@@ -12,6 +12,7 @@ import { MotionGlobalConfig } from 'framer-motion';
 import * as fx from './fixtures';
 import { handleLiveCommand } from './live';
 import { CUSTOM_CHROME_CLASS } from '@/lib/window-chrome';
+import { replaceSpeakerComponent, splitSpeakerLabel } from '@/utils/speakerUtils';
 
 type Args = Record<string, any>;
 
@@ -548,7 +549,7 @@ function handle(cmd: string, args: Args): unknown {
       };
     }
     case 'api_get_meeting_transcripts': {
-      const rows = transcripts(args.meetingId);
+      const rows = transcripts(args.meetingId).filter(row => !args.speakerLabels || args.speakerLabels.includes(row.speaker));
       const offset = args.offset ?? 0;
       const limit = args.limit ?? 100;
       return { transcripts: rows.slice(offset, offset + limit), total_count: rows.length, has_more: offset + limit < rows.length };
@@ -763,8 +764,8 @@ function handle(cmd: string, args: Args): unknown {
       const target = args.to || 'Speaker 1';
       let count = 0;
       for (const row of rows) {
-        if (row.speaker === args.from) {
-          row.speaker = target;
+        if (row.speaker && splitSpeakerLabel(row.speaker).includes(args.from)) {
+          row.speaker = replaceSpeakerComponent(row.speaker, args.from, target);
           count += 1;
         }
       }
@@ -772,7 +773,9 @@ function handle(cmd: string, args: Args): unknown {
     }
     case 'reassign_transcript_speaker': {
       const row = transcripts(args.meetingId).find((entry) => entry.id === args.transcriptId);
-      if (row) row.speaker = args.to || 'Speaker 1';
+      if (row) row.speaker = args.from && row.speaker
+        ? replaceSpeakerComponent(row.speaker, args.from, args.to || 'Speaker 1')
+        : args.to || 'Speaker 1';
       return { speaker: args.to || 'Speaker 1', count: row ? 1 : 0, removedName: !args.to };
     }
 

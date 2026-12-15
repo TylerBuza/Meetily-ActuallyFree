@@ -34,6 +34,7 @@ export function PersonCard({
   target,
   onClose,
   lineCount,
+  onShowLines,
   onIdentify,
   onMerge,
   onMarkMe,
@@ -48,6 +49,7 @@ export function PersonCard({
   meetingId?: string;
   /** Lines this speaker has in the meeting. */
   lineCount?: number;
+  onShowLines?: (speaker: string) => void;
   onIdentify: (speaker: string, segmentId: string) => void;
   onMerge?: (speaker: string) => void;
   onMarkMe?: (speaker: string) => void;
@@ -172,6 +174,20 @@ export function PersonCard({
             )}
 
             <div className="flex flex-wrap items-center gap-1.5 border-t border-af-border p-2.5">
+              {onShowLines && splitSpeakerLabel(speaker).map(part => (
+                <Button
+                  key={part}
+                  size="sm"
+                  variant="soft"
+                  className="max-w-full"
+                  onClick={() => {
+                    onClose();
+                    onShowLines(part);
+                  }}
+                >
+                  <span className="truncate">Show lines{part !== speaker && ` · ${displaySpeaker(part, userName)}`}</span>
+                </Button>
+              ))}
               {contact && (
                 <Button
                   size="sm"

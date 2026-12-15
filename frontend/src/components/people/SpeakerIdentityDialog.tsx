@@ -21,6 +21,7 @@ import { announceChange } from '@/lib/workspace-api';
 import { displaySpeaker, isUserSpeaker, speakerDot, splitSpeakerLabel } from '@/utils/speakerUtils';
 
 export interface SpeakerRenameResult {
+  scope: 'all' | 'line';
   from: string;
   to: string;
   count: number;
@@ -32,6 +33,8 @@ export interface SpeakerIdentityDialogProps {
   onOpenChange: (open: boolean) => void;
   /** The label being identified, e.g. "Speaker 2". */
   speaker: string | null;
+  /** Prefer the reviewed voice when a line contains more than one. */
+  preferredComponent?: string;
   /** Set when opened from one line; offers "just this line". */
   transcriptId?: string | null;
   /** Saved meeting. Without it the change applies to the live recording. */
@@ -51,6 +54,7 @@ export function SpeakerIdentityDialog({
   open,
   onOpenChange,
   speaker,
+  preferredComponent,
   transcriptId,
   meetingId,
   speakers = [],
@@ -70,8 +74,9 @@ export function SpeakerIdentityDialog({
     if (!open) return;
     setQuery('');
     setScope('all');
-    setSelectedSpeaker(splitSpeakerLabel(speaker ?? '')[0] ?? '');
-  }, [open, transcriptId, speaker]);
+    const parts = splitSpeakerLabel(speaker ?? '');
+    setSelectedSpeaker(parts.find(part => part === preferredComponent) ?? parts[0] ?? '');
+  }, [open, transcriptId, speaker, preferredComponent]);
 
   const components = splitSpeakerLabel(speaker ?? '');
   const current = components.length > 1 ? selectedSpeaker : (speaker ?? '');
@@ -91,7 +96,7 @@ export function SpeakerIdentityDialog({
         toast.success(scope === 'line' ? 'Speaker on this line changed' : `${current} is now ${next === 'You' ? displaySpeaker('You', userName) : next}`, {
           description: next && next !== 'You' ? 'Saved as a contact when the recording ends.' : undefined,
         });
-        await onRenamed?.({ from: current, to: next, count: 0, removedName: !next });
+        await onRenamed?.({ scope, from: current, to: next, count: 0, removedName: !next });
         onOpenChange(false);
         return;
       }
@@ -111,7 +116,7 @@ export function SpeakerIdentityDialog({
           description: scope === 'line' ? undefined : `${result.count} line${result.count === 1 ? '' : 's'} updated.`,
         });
       }
-      await onRenamed?.({ from: current, to: result.speaker, count: result.count, removedName: result.removedName });
+      await onRenamed?.({ scope, from: current, to: result.speaker, count: result.count, removedName: result.removedName });
       onOpenChange(false);
     } catch (error) {
       toast.error('Could not update the speaker', { description: error instanceof Error ? error.message : String(error) });

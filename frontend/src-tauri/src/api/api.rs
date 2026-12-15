@@ -1105,6 +1105,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
     meeting_id: String,
     limit: i64,
     offset: i64,
+    speaker_labels: Option<Vec<String>>,
     state: tauri::State<'_, AppState>,
 ) -> Result<PaginatedTranscriptsResponse, String> {
     log_info!(
@@ -1116,7 +1117,9 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
 
     let pool = state.db_manager.pool();
 
-    match MeetingsRepository::get_meeting_transcripts_paginated(pool, &meeting_id, limit, offset).await {
+    match MeetingsRepository::get_meeting_transcripts_paginated(
+        pool, &meeting_id, limit, offset, speaker_labels.as_deref(),
+    ).await {
         Ok((transcripts, total_count)) => {
             log_info!(
                 "Successfully retrieved {} transcripts for meeting {} (total: {})",

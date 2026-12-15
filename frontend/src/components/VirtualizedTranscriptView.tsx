@@ -20,7 +20,7 @@
 import { memo, startTransition, useEffect, useMemo, useReducer, useRef } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { motion } from 'framer-motion';
-import { GitMerge, Mic } from 'lucide-react';
+import { GitMerge, Mic, Play } from 'lucide-react';
 import { useAutoScroll } from '@/hooks/useAutoScroll';
 import { useTranscriptStreaming } from '@/hooks/useTranscriptStreaming';
 import { useUserName } from '@/hooks/useUserName';
@@ -66,7 +66,9 @@ export interface VirtualizedTranscriptViewProps {
   /** Keep the playing turn in view. */
   followPlayback?: boolean;
   /** Timestamp clicked. */
-  onSeek?: (seconds: number) => void;
+  onSeek?: (seconds: number, segmentId: string) => void;
+  /** In speaker review every saved line has its own seek target and selection. */
+  reviewIndex?: number;
   /** Scroll to and briefly flash the turn containing this line. */
   highlightSegmentId?: string | null;
   /** Empty state for the idle recorder (it shows its own home content). */
@@ -153,6 +155,7 @@ const TurnRow = memo(function TurnRow({
   userName,
   active,
   flash,
+  reviewing,
   onSpeakerClick,
   onRenameSpeaker,
   onMergeSpeaker,
@@ -167,6 +170,7 @@ const TurnRow = memo(function TurnRow({
   userName: string;
   active: boolean;
   flash: boolean;
+  reviewing: boolean;
   onSpeakerClick?: VirtualizedTranscriptViewProps['onSpeakerClick'];
   onRenameSpeaker?: VirtualizedTranscriptViewProps['onRenameSpeaker'];
   onMergeSpeaker?: VirtualizedTranscriptViewProps['onMergeSpeaker'];
@@ -179,7 +183,7 @@ const TurnRow = memo(function TurnRow({
   const clickable = !!speaker && (!!onSpeakerClick || !!onRenameSpeaker);
 
   return (
-    <div id={`segment-${turn.id}`} className={cn('flex pb-3', isYou ? 'justify-end pl-8' : 'justify-start pr-8')}>
+    <div id={`${reviewing ? 'review' : 'segment'}-${turn.id}`} aria-current={reviewing && active || undefined} className={cn('flex pb-3', isYou ? 'justify-end pl-8' : 'justify-start pr-8')}>
       <div className={cn('flex min-w-0 max-w-[92%] flex-col gap-1', isYou ? 'items-end' : 'items-start')}>
         <div className={cn('flex items-center gap-2', isYou && 'flex-row-reverse')}>
           <span aria-hidden className={cn('h-2 w-2 shrink-0 rounded-full', speakerDot(speaker, colorIndex))} />
@@ -213,14 +217,16 @@ const TurnRow = memo(function TurnRow({
               )}
             </span>
           )}
-          {onSeek ? (
+          {turn.missingAudioTime ? (
+            <span className="text-xs text-af-text-4">No timestamp</span>
+          ) : onSeek ? (
             <button
               type="button"
-              onClick={() => onSeek(turn.timestamp)}
-              className="rounded px-1 text-[11px] tabular-nums text-af-text-4 transition-colors hover:bg-af-hover hover:text-af-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/60"
+              onClick={() => onSeek(turn.timestamp, turn.id)}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1 text-[11px] tabular-nums text-af-text-4 transition-colors hover:bg-af-hover hover:text-af-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/60"
               aria-label={`Play from ${clock(turn.timestamp)}`}
             >
-              {clock(turn.timestamp)}
+              {reviewing && <Play size={13} aria-hidden />}{clock(turn.timestamp)}
             </button>
           ) : (
             <span className="text-[11px] tabular-nums text-af-text-4">{clock(turn.timestamp)}</span>
@@ -263,13 +269,17 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   followPlayback = false,
   onSeek,
   highlightSegmentId,
+  reviewIndex,
   emptyState,
   bottomInset = 0,
   textMode = 'tidy',
   colorIndices: givenColorIndices,
 }) => {
   const userName = useUserName();
-  const turns = useMemo(() => mergeTurns(segments), [segments]);
+  const reviewing = reviewIndex !== undefined;
+  const turns = useMemo(() => reviewing
+    ? segments.map(segment => ({ ...segment, memberIds: [segment.id] }))
+    : mergeTurns(segments), [segments, reviewing]);
   // One colour per speaker in first-spoken order, so a renamed speaker keeps theirs.
   const ownColorIndices = useMemo(
     () => speakerColorIndexMap(turns.map((turn) => turn.speaker ?? '').filter(Boolean)),
@@ -316,9 +326,19 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     if (useVirtualization) {
       virtualizer.scrollToIndex(index, { align: 'center' });
     } else {
-      document.getElementById(`segment-${turns[index].id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      document.getElementById(`${reviewing ? 'review' : 'segment'}-${turns[index].id}`)?.scrollIntoView({
+        block: reviewing ? 'nearest' : 'center', behavior: 'smooth',
+      });
     }
   };
+
+  const selectedId = reviewIndex === undefined ? undefined : turns[reviewIndex]?.id;
+  useEffect(() => {
+    if (reviewIndex === undefined || !selectedId) return;
+    const frame = requestAnimationFrame(() => scrollToTurn(reviewIndex));
+    return () => cancelAnimationFrame(frame);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewIndex, selectedId]);
 
   // Follow playback.
   const lastFollowed = useRef(-1);
@@ -379,7 +399,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
       colorIndex={turn.speaker ? colorIndices.get(speakerKey(turn.speaker)) : undefined}
       isStreaming={streamingSegmentId === turn.id}
       userName={userName}
-      active={index === activeIndex}
+      active={index === (reviewIndex ?? activeIndex)}
+      reviewing={reviewing}
       flash={index === flashIndex}
       onSpeakerClick={onSpeakerClick}
       onRenameSpeaker={onRenameSpeaker}
