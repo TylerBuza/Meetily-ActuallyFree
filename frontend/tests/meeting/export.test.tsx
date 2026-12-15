@@ -3,6 +3,7 @@ import { act, create } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { exportMeetings, type ExportPart } from '../../src/lib/meeting-export';
+import { getMeetingNotes } from '../../src/lib/workspace-api';
 
 const meetings = [{ id: 'a', title: 'Kickoff' }, { id: 'b', title: 'Design review' }];
 const all = new Set<ExportPart>(['notes', 'actions', 'summary', 'transcript']);
@@ -10,7 +11,7 @@ const rows = [
   { id: '1', text: 'First line', speaker: 'You + Ana', audio_start_time: 0 },
   { id: '2', text: 'Last line', speaker: 'Speaker 2', audio_start_time: 3723.9 },
 ];
-type ReadArgs = { meetingId: string; limit?: number };
+type ReadArgs = { meetingId: string; limit?: number; forExport?: boolean };
 function fixture(command: string, { meetingId, limit = 1 }: ReadArgs) {
   switch (command) {
     case 'api_get_meeting_notes': return { markdown: `Notes ${meetingId}` };
@@ -104,6 +105,22 @@ test('invalid replies and content from a different meeting are not empty section
     await expect(exportMeetings([meetings[0]], new Set([part]), 'txt')).rejects.toThrow(/Kickoff/);
   }
   expect(saves).toBe(0);
+});
+
+test('only export requests strict stored content reads, including failed jobs with a saved result', async () => {
+  read = (command, { meetingId, forExport }) => {
+    if (meetingId === 'b') return { meeting_id: meetingId, status: 'failed', data: 'Legacy plain text' };
+    if (forExport) throw new Error('Unreadable saved content.');
+    return command === 'api_get_meeting_notes'
+      ? { updatedAt: '2026-01-01' }
+      : { meeting_id: meetingId, status: 'failed', userEdited: false, data: null };
+  };
+  expect(await getMeetingNotes('a')).toEqual({ updatedAt: '2026-01-01' });
+  await expect(exportMeetings(meetings, new Set(['notes']), 'markdown')).rejects.toThrow(/Your notes.*Kickoff/);
+  await expect(exportMeetings(meetings, new Set(['summary']), 'markdown')).rejects.toThrow(/AI summary.*Kickoff/);
+  expect({ saves, destination }).toEqual({ saves: 0, destination: 'Existing document' });
+  expect(await exportMeetings([meetings[1]], new Set(['summary']), 'markdown')).toBe(true);
+  expect(destination).toContain('## AI summary\n\nLegacy plain text');
 });
 
 test('empty and unavailable sections keep the title; unselected sections are not read', async () => {

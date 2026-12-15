@@ -237,8 +237,8 @@ export interface MeetingNotes {
   updatedAt: string;
 }
 
-export const getMeetingNotes = (meetingId: string) =>
-  invoke<MeetingNotes | null>('api_get_meeting_notes', { meetingId });
+export const getMeetingNotes = (meetingId: string, options?: { forExport: boolean }) =>
+  invoke<MeetingNotes | null>('api_get_meeting_notes', { meetingId, ...options });
 export const saveMeetingNotes = (meetingId: string, markdown: string | null, json: unknown[] | null) =>
   invoke<void>('api_save_meeting_notes', { meetingId, markdown, json });
 

@@ -5,9 +5,15 @@ use crate::database::repositories::{
     setting::SummaryTimeout::{self, Minutes, Unlimited},
     transcript_chunk::TranscriptChunksRepository,
 };
-use crate::summary::commands::{api_cancel_summary, summary_snapshot};
+use crate::summary::commands::{
+    api_cancel_summary, summary_snapshot as read_snapshot, SummaryResponse,
+};
 use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+async fn summary_snapshot(pool: &SqlitePool, id: String) -> Result<SummaryResponse, String> {
+    read_snapshot(pool, id, false).await
+}
 
 async fn fixture() -> (SqlitePool, String) {
     let pool = SqlitePoolOptions::new()
@@ -516,6 +522,88 @@ async fn manual_rename_wins_and_a_rejected_title_write_rolls_back_the_whole_comp
             .unwrap(),
         "My title"
     );
+}
+
+#[tokio::test]
+async fn meeting_export_rejects_damaged_results_regardless_of_job_status() {
+    let (pool, id) = fixture().await;
+    let damaged = r#"{"markdown":"fixture""#;
+    for (status, raw) in [
+        ("failed", damaged.to_string()),
+        ("cancelled", "  [{".to_string()),
+        ("pending", damaged.to_string()),
+        ("completed", serde_json::to_string(damaged).unwrap()),
+    ] {
+        sqlx::query("UPDATE summary_processes SET status = ?, result = ?, user_edited = 0")
+            .bind(status)
+            .bind(&raw)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if status == "failed" {
+            let ordinary = summary_snapshot(&pool, id.clone()).await.unwrap();
+            assert!(ordinary.data.is_none());
+        }
+        let error = read_snapshot(&pool, id.clone(), true).await.unwrap_err();
+        assert_eq!(error, "Unreadable saved summary.");
+        let saved = SummaryProcessesRepository::get_summary_data(&pool, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, status);
+        assert_eq!(saved.result, Some(raw));
+    }
+}
+
+#[tokio::test]
+async fn meeting_export_preserves_legacy_text_and_never_recovers_pending_jobs() {
+    let (pool, id) = fixture().await;
+    let saved = json!({"markdown": "Saved"});
+    for (raw, expected) in [
+        (None, None),
+        (Some(String::new()), Some(json!(""))),
+        (Some("Legacy text".to_string()), Some(json!("Legacy text"))),
+        (Some(r#""JSON text""#.to_string()), Some(json!("JSON text"))),
+        (Some(saved.to_string()), Some(saved.clone())),
+        (
+            Some(json!(saved.to_string()).to_string()),
+            Some(saved.clone()),
+        ),
+    ] {
+        sqlx::query("UPDATE summary_processes SET status = 'failed', result = ?, user_edited = 0")
+            .bind(raw)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let exported = read_snapshot(&pool, id.clone(), true).await.unwrap();
+        assert_eq!(exported.data, expected);
+    }
+
+    // A normal generation keeps the previous result and backup in sync.
+    sqlx::query("UPDATE summary_processes SET status = 'processing', result_backup = result")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pending = read_snapshot(&pool, id.clone(), true).await.unwrap();
+    assert_eq!(pending.status, "processing");
+    assert_eq!(pending.data, Some(saved));
+
+    // A status read would restore a missing or rewritten result from backup.
+    sqlx::query(r#"UPDATE summary_processes SET result = '{"markdown":"Stripped"}'"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = read_snapshot(&pool, id.clone(), true).await.unwrap_err();
+    assert_eq!(error, "Saved summary is awaiting recovery.");
+    sqlx::raw_sql(
+        "UPDATE summary_processes SET result = NULL;
+         PRAGMA query_only = ON;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = read_snapshot(&pool, id, true).await.unwrap_err();
+    assert_eq!(error, "Saved summary is awaiting recovery.");
 }
 
 #[tokio::test]

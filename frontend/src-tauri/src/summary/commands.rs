@@ -266,23 +266,47 @@ pub async fn api_get_summary<R: Runtime>(
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     _auth_token: Option<String>,
+    for_export: Option<bool>,
 ) -> Result<SummaryResponse, String> {
-    summary_snapshot(state.db_manager.pool(), meeting_id).await
+    summary_snapshot(
+        state.db_manager.pool(),
+        meeting_id,
+        for_export.unwrap_or(false),
+    )
+    .await
 }
 
 pub(super) async fn summary_snapshot(
     pool: &sqlx::SqlitePool,
     meeting_id: String,
+    for_export: bool,
 ) -> Result<SummaryResponse, String> {
-    match SummaryRun::status(pool, &meeting_id).await {
+    // Status polling owns interrupted-job recovery. Export must be read-only,
+    // even when opening the meeting would restore a pending job's backup.
+    let snapshot = if for_export {
+        SummaryProcessesRepository::get_summary_data(pool, &meeting_id).await
+    } else {
+        SummaryRun::status(pool, &meeting_id).await
+    };
+    match snapshot {
         Ok(Some(process)) => {
             let action_version = process.action_version();
             let status = process.status.to_lowercase();
             let error = process.error;
 
-            // Parse result data if it exists (regardless of status)
-            // This allows displaying restored summaries after cancellation or failure
-            let data = if let Some(result_str) = process.result {
+            // A failed or cancelled generation can still have a saved result.
+            let data = if for_export {
+                // Older pending jobs could have a stripped result alongside
+                // the original backup. Don't export a version recovery would replace.
+                let pending = matches!(status.as_str(), "pending" | "processing" | "summarizing");
+                if process.result_backup.is_some()
+                    && (process.result.is_none()
+                        || (pending && process.result != process.result_backup))
+                {
+                    return Err("Saved summary is awaiting recovery.".into());
+                }
+                process.result.map(parse_export_summary).transpose()?
+            } else if let Some(result_str) = process.result {
                 match serde_json::from_str::<serde_json::Value>(&result_str) {
                     Ok(parsed) => Some(parsed),
                     Err(e) => {
@@ -330,10 +354,29 @@ pub(super) async fn summary_snapshot(
                 action_version: None,
             })
         }
+        Err(_) if for_export => Err("Could not read saved summary.".into()),
         Err(e) => {
             log_error!("Error retrieving summary for {}: {}", meeting_id, e);
             Err(format!("Failed to retrieve summary: {}", e))
         }
+    }
+}
+
+fn parse_export_summary(raw: String) -> Result<serde_json::Value, String> {
+    // Match visible_summary_text's legacy plain-text fallback. A damaged
+    // object or array (including double-encoded results) is not Markdown.
+    let structured = |text: &str| {
+        let text = text.trim_start();
+        text.starts_with('{') || text.starts_with('[')
+    };
+    let unreadable = "Unreadable saved summary.";
+    match serde_json::from_str(&raw) {
+        Ok(serde_json::Value::String(text)) if structured(&text) => {
+            serde_json::from_str(&text).map_err(|_| unreadable.to_string())
+        }
+        Ok(value) => Ok(value),
+        Err(_) if !structured(&raw) => Ok(serde_json::Value::String(raw)),
+        Err(_) => Err(unreadable.into()),
     }
 }
 

@@ -47,7 +47,7 @@ function demoteHeadings(markdown: string, levels: number): string {
 async function readSection(meetingId: string, part: ExportPart): Promise<string> {
   switch (part) {
     case 'notes': {
-      const notes = await getMeetingNotes(meetingId);
+      const notes = await getMeetingNotes(meetingId, { forExport: true });
       if (notes === null) return '';
       // Native omits both optional fields for a cleared notes row.
       if (!notes || typeof notes !== 'object' || (!notes.updatedAt && !('markdown' in notes) && !('json' in notes))) {
@@ -68,7 +68,7 @@ async function readSection(meetingId: string, part: ExportPart): Promise<string>
       }).join('\n');
     }
     case 'summary': {
-      const snapshot = await invoke<SummarySnapshot>('api_get_summary', { meetingId });
+      const snapshot = await invoke<SummarySnapshot>('api_get_summary', { meetingId, forExport: true });
       // A failed/cancelled regeneration may still have the previous result.
       // A completed job with no readable result is not an absent summary.
       if (snapshot?.meeting_id !== meetingId || typeof snapshot.status !== 'string') {
