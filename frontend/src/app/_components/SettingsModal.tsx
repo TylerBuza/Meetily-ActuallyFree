@@ -12,7 +12,6 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useConfig } from '@/contexts/ConfigContext';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
 
 type ModalName = 'languageSettings' | 'modelSelector' | 'errorAlert' | 'chunkDropWarning';
 
@@ -24,14 +23,11 @@ interface SettingsModalsProps {
 
 export function SettingsModals({ modals, messages, onClose }: SettingsModalsProps) {
   const {
-    selectedLanguage,
-    setSelectedLanguage,
     transcriptModelConfig,
     setTranscriptModelConfig,
     showConfidenceIndicator,
     toggleConfidenceIndicator,
   } = useConfig();
-  const { isRecording } = useRecordingState();
 
   return (
     <>
@@ -42,14 +38,9 @@ export function SettingsModals({ modals, messages, onClose }: SettingsModalsProp
               <Globe className="h-4 w-4 text-af-accent" />
               Transcription language
             </DialogTitle>
-            <DialogDescription>The language people speak in your meetings. Auto-detect works for most calls.</DialogDescription>
+            <DialogDescription>Change this before recording in Settings → Transcription.</DialogDescription>
           </DialogHeader>
-          <LanguageSelection
-            selectedLanguage={selectedLanguage}
-            onLanguageChange={setSelectedLanguage}
-            disabled={isRecording}
-            provider={transcriptModelConfig.provider}
-          />
+          <LanguageSelection />
           <DialogFooter>
             <Button onClick={() => onClose('languageSettings')}>Done</Button>
           </DialogFooter>

@@ -6,6 +6,7 @@ import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { recordingService } from '@/services/recordingService';
+import { configService } from '@/services/configService';
 import { readPendingGroup } from '@/lib/groups';
 import { automaticTitle, beginLiveSession } from '@/lib/live-session';
 import { AUTO_START_KEY, START_RECORDING_EVENT } from '@/lib/recording-launch';
@@ -40,7 +41,7 @@ export function useRecordingStart(
 
   const { clearTranscripts, setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive, meetings } = useSidebar();
-  const { selectedDevices, transcriptModelConfig } = useConfig();
+  const { selectedDevices, ensureLanguageReady } = useConfig();
   const { setStatus } = useRecordingState();
 
   const markRecordingStarted = useCallback((requestedAt: number) => {
@@ -52,14 +53,18 @@ export function useRecordingStart(
     }
   }, []);
 
-  // Prefer Parakeet for live (fast). Whisper is for post-call enhance/retranscribe.
-  // Prefetch the configured provider so Start Recording feels snappy after idle unload.
+  // Cold auto-start can precede ConfigProvider hydration. Read the persisted
+  // provider like the native start path, in parallel with the runtime check.
   const prefetchSttModel = useCallback(async (): Promise<boolean> => {
     runtimeErrorRef.current = null;
+    let transcriptModelConfig;
     try {
-      await invoke('check_transcription_runtime');
+      [transcriptModelConfig] = await Promise.all([
+        configService.getTranscriptConfig(),
+        invoke('check_transcription_runtime'),
+      ]);
     } catch (error) {
-      const message = transcriptionRuntimeMessage(error) || 'Could not check the speech runtime. Restart Meetily and try again.';
+      const message = transcriptionRuntimeMessage(error) || 'Could not check transcription settings or runtime. Try starting again.';
       runtimeErrorRef.current = message;
       toast.error('Speech recognition unavailable', { description: message });
       return false;
@@ -92,6 +97,13 @@ export function useRecordingStart(
       }
 
       // Whisper path (only if user explicitly chose localWhisper)
+      try {
+        await ensureLanguageReady();
+      } catch {
+        runtimeErrorRef.current = 'Could not apply the transcription language. Check Settings → Transcription and try again.';
+        toast.error('Whisper language unavailable', { description: runtimeErrorRef.current });
+        return false;
+      }
       await invoke('whisper_init');
       const hasModels = await invoke<boolean>('whisper_has_available_models');
       if (!hasModels) return false;
@@ -105,7 +117,7 @@ export function useRecordingStart(
       console.error('Failed to prefetch STT model:', error);
       return false;
     }
-  }, [transcriptModelConfig]);
+  }, [ensureLanguageReady]);
 
   // Check if any model is currently downloading
   const checkIfModelDownloading = useCallback(async (): Promise<boolean> => {

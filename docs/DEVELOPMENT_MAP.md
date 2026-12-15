@@ -227,6 +227,8 @@ state for dialogs, including native activation events and stale-response guards.
 
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
+See [Whisper transcription language](WHISPER_LANGUAGE.md) for the shared Whisper
+preference, recording lock and startup synchronization.
 
 ## 4. Optional download ownership and UI synchronization
 

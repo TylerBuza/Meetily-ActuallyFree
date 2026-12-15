@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { AlertTriangle, Globe, Info, Languages } from 'lucide-react';
+import React from 'react';
+import { AlertTriangle, Globe, Languages } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
@@ -15,7 +15,7 @@ const LANGUAGES: Language[] = [
   { code: 'auto', name: 'Auto Detect (Original Language)' },
   { code: 'auto-translate', name: 'Auto Detect (Translate to English)' },
   { code: 'en', name: 'English' },
-  { code: 'zh', name: 'Chinese' },
+  { code: 'zh', name: 'Mandarin Chinese' },
   { code: 'de', name: 'German' },
   { code: 'es', name: 'Spanish' },
   { code: 'ru', name: 'Russian' },
@@ -115,83 +115,56 @@ const LANGUAGES: Language[] = [
   { code: 'su', name: 'Sundanese' },
 ];
 
-import type { TranscriptModelProps } from './TranscriptSettings';
-
-interface LanguageSelectionProps {
-  selectedLanguage: string;
-  onLanguageChange: (language: string) => void;
-  disabled?: boolean;
-  provider?: TranscriptModelProps['provider'];
-}
-
-export function LanguageSelection({
-  selectedLanguage,
-  onLanguageChange,
-  disabled = false,
-  provider = 'localWhisper'
-}: LanguageSelectionProps) {
-  const [saving, setSaving] = useState(false);
-  const { setSelectedLanguage } = useConfig();
-
-  // Parakeet only supports auto-detection (doesn't support manual language selection)
-  const isParakeet = provider === 'parakeet';
-  const availableLanguages = isParakeet
-    ? LANGUAGES.filter(lang => lang.code === 'auto' || lang.code === 'auto-translate')
-    : LANGUAGES;
+export function LanguageSelection() {
+  const { selectedLanguage, setSelectedLanguage, languageLocked, languageSyncing, transcriptModelConfig } = useConfig();
 
   const handleLanguageChange = async (languageCode: string) => {
-    setSaving(true);
+    if (languageLocked || languageSyncing || languageCode === selectedLanguage) return;
     try {
-      // Save language preference to localStorage and sync to backend
-      setSelectedLanguage(languageCode);
-      onLanguageChange(languageCode);
-      console.log('Language preference saved:', languageCode);
+      await setSelectedLanguage(languageCode);
 
       // Track language selection analytics
       const selectedLang = LANGUAGES.find(lang => lang.code === languageCode);
-      await Analytics.track('language_selected', {
+      void Analytics.track('language_selected', {
         language_code: languageCode,
         language_name: selectedLang?.name || 'Unknown',
         is_auto_detect: (languageCode === 'auto').toString(),
         is_auto_translate: (languageCode === 'auto-translate').toString()
-      });
+      }).catch(console.error);
 
       // Show success toast
       const languageName = selectedLang?.name || languageCode;
-      toast.success("Language preference saved", {
-        description: `Transcription language set to ${languageName}`
+      toast.success("Whisper language saved", {
+        description: languageName
       });
     } catch (error) {
       console.error('Failed to save language preference:', error);
       toast.error("Failed to save language preference", {
         description: error instanceof Error ? error.message : String(error)
       });
-    } finally {
-      setSaving(false);
     }
   };
-
-  // Find the selected language name for display
-  const selectedLanguageName = LANGUAGES.find(
-    lang => lang.code === selectedLanguage
-  )?.name || 'Auto Detect (Original Language)';
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Globe className="h-4 w-4 text-af-text-2" />
-          <h4 className="text-sm font-medium text-af-text">Transcription Language</h4>
+          <h4 className="text-sm font-medium text-af-text">Whisper transcription language</h4>
         </div>
       </div>
 
       <div className="space-y-2">
-        <Select value={selectedLanguage} onValueChange={handleLanguageChange} disabled={disabled || saving}>
+        <p className="text-xs text-af-text-2">
+          Applies to live and post-call transcription when using Whisper. Summary language is separate.
+          {transcriptModelConfig.provider === 'parakeet' && ' Live Parakeet does not use this setting.'}
+        </p>
+        <Select value={selectedLanguage} onValueChange={handleLanguageChange} disabled={languageLocked || languageSyncing}>
           <SelectTrigger aria-label="Transcription language">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {availableLanguages.map((language) => (
+            {LANGUAGES.map((language) => (
               <SelectItem key={language.code} value={language.code}>
                 {language.name}
                 {language.code !== 'auto' && language.code !== 'auto-translate' && (
@@ -202,22 +175,12 @@ export function LanguageSelection({
           </SelectContent>
         </Select>
 
-        {/* Parakeet language limitation warning */}
-        {isParakeet && (
-          <div className="flex gap-2.5 rounded-lg border border-af-border bg-af-panel-2 px-3 py-2.5 text-xs text-af-text-2">
-            <Info className="mt-px h-4 w-4 shrink-0 text-af-text-3" />
-            <div>
-              <p className="font-medium text-af-text">Parakeet detects the language itself</p>
-              <p className="mt-0.5">It can't be set to a particular language. Use Whisper if you need to choose one.</p>
-            </div>
-          </div>
+        {languageLocked && (
+          <p className="text-xs text-af-text-2">You can change this after recording and transcription finish.</p>
         )}
 
         {/* Info text */}
         <div className="text-xs space-y-2 pt-2">
-          <p className="text-af-text-2">
-            <strong>Current:</strong> {selectedLanguageName}
-          </p>
           {selectedLanguage === 'auto' && (
             <div className="flex gap-2.5 rounded-lg border border-af-warning/35 bg-af-warning/10 px-3 py-2.5 text-af-text-2">
               <AlertTriangle className="mt-px h-4 w-4 shrink-0 text-af-warning" />
@@ -231,15 +194,9 @@ export function LanguageSelection({
             <div className="flex gap-2.5 rounded-lg border border-af-accent/35 bg-af-accent/10 px-3 py-2.5 text-af-text-2">
               <Languages className="mt-px h-4 w-4 shrink-0 text-af-accent" />
               <div>
-                <p className="font-medium text-af-text">Transcripts are translated to English</p>
-                <p className="mt-0.5">Useful for meetings in several languages when you want English notes.</p>
+                <p className="font-medium text-af-text">Asks Whisper to translate speech into English.</p>
               </div>
             </div>
-          )}
-          {selectedLanguage !== 'auto' && selectedLanguage !== 'auto-translate' && (
-            <p className="text-af-text-2">
-              Transcription will be optimized for <strong>{selectedLanguageName}</strong>
-            </p>
           )}
         </div>
       </div>

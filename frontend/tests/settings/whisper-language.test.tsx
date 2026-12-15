@@ -1,0 +1,201 @@
+import React from 'react';
+import { act, create, ReactTestRenderer } from 'react-test-renderer';
+import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+
+const prefs = new Map<string, string>();
+const save = mock((key: string, value: string) => { prefs.set(key, value); });
+const sync = mock(async (_language: string) => {});
+const success = mock(() => {});
+const error = mock(() => {});
+let recording = { isRecording: false, isPaused: false, status: 'idle' };
+let provider = 'localWhisper';
+const readConfig = mock(async () => ({ provider, model: 'fixture' }));
+const capture = mock(async () => {});
+const setStatus = mock((_status: string, _message?: string) => {});
+const commands: string[] = [];
+const session = new Map<string, string>();
+const params = new URLSearchParams('section=transcription');
+mock.module('next/navigation', () => ({
+  useRouter: () => ({}), usePathname: () => '/settings', useSearchParams: () => params,
+}));
+mock.module('sonner', () => ({ toast: { success, error } }));
+mock.module('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+mock.module('@tauri-apps/api/core', () => ({ invoke: async (command: string, args: any) => {
+  commands.push(command);
+  if (command === 'set_language_preference') return sync(args.language);
+  if (command === 'get_ollama_models') return [];
+  if (command.endsWith('_has_available_models') || command.endsWith('_is_model_loaded')) return true;
+  return null;
+} }));
+mock.module('@/services/configService', () => ({ configService: {
+  getTranscriptConfig: readConfig,
+  getModelConfig: async () => null, getRecordingPreferences: async () => null,
+} }));
+mock.module('@/contexts/RecordingStateContext', () => ({
+  useRecordingState: () => ({ ...recording, setStatus }),
+  RecordingStatus: { IDLE: 'idle', STARTING: 'starting', COMPLETED: 'completed', ERROR: 'error' },
+}));
+const noop = () => {};
+mock.module('@/services/recordingService', () => ({ recordingService: { startRecordingWithDevices: capture } }));
+mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({ clearTranscripts: noop, setMeetingTitle: noop }) }));
+mock.module('@/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({ meetings: [], setIsMeetingActive: noop }) }));
+mock.module('@/lib/live-session', () => ({ automaticTitle: () => 'fixture', beginLiveSession: noop }));
+mock.module('@/lib/meeting-automation', () => ({ takeAutomatedStart: noop, beginAutomatedRecording: noop, endAutomatedRecording: noop }));
+mock.module('@/lib/recordingNotification', () => ({ showRecordingNotification: noop }));
+mock.module('@/lib/groups', () => ({ readPendingGroup: noop, writePendingGroup: noop }));
+mock.module('@/contexts/ImportDialogContext', () => ({ useImportDialog: () => ({}) }));
+for (const name of ['PreferenceSettings', 'RecordingSettings', 'TranscriptSettings', 'DiarizationSettings',
+  'SummaryModelSettings', 'MeetingDetectionSettings', 'OptionalModelDownloads', 'LocalStackStatus',
+  'AboutSettings', 'LabsSettings']) {
+  mock.module(`@/components/${name}`, () => ({ [name]: () => null }));
+}
+mock.module('@/components/recording/AppAudioSource', () => ({ AppAudioCard: () => null }));
+const Select = ({ children }: any) => <>{children}</>;
+const Item = ({ children }: any) => <>{children}</>;
+mock.module('@/components/ui/select', () => ({
+  Select, SelectTrigger: Item, SelectContent: Item, SelectItem: Item, SelectValue: () => null,
+}));
+const { ConfigProvider, useConfig } = await import('../../src/contexts/ConfigContext');
+const { default: Settings } = await import('../../src/app/settings/page');
+const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
+let config: ReturnType<typeof useConfig>;
+let start: () => Promise<void>;
+function Page() {
+  config = useConfig();
+  start = useRecordingStart(false, noop).handleRecordingStart;
+  return <Settings />;
+}
+const app = () => <ConfigProvider><Page /></ConfigProvider>;
+let root: ReactTestRenderer;
+const select = () => root.root.findByType(Select).props;
+async function mount() {
+  await act(async () => { root = create(app()); });
+}
+beforeEach(() => {
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: (key: string) => session.get(key), removeItem: (key: string) => session.delete(key),
+    setItem: (key: string, value: string) => session.set(key, value),
+  } });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => prefs.get(key) ?? null, setItem: save,
+  } });
+  recording = { isRecording: false, isPaused: false, status: 'idle' };
+  provider = 'localWhisper';
+  prefs.clear();
+  session.clear();
+  commands.length = 0;
+  for (const fn of [save, sync, success, error, capture, setStatus, readConfig]) fn.mockClear();
+});
+afterEach(() => { act(() => root.unmount()); });
+
+test('idle Settings saves once, rehydrates Mandarin, and keeps Auto distinct from translation', async () => {
+  await mount();
+  expect(select().disabled).toBe(false);
+  expect(sync.mock.calls).toEqual([['auto']]);
+  const options = root.root.findAllByType(Item).filter(item => item.props.value);
+  expect(options.slice(0, 4).map(item => [item.props.value, item.props.children[0]])).toEqual([
+    ['auto', 'Auto Detect (Original Language)'], ['auto-translate', 'Auto Detect (Translate to English)'],
+    ['en', 'English'], ['zh', 'Mandarin Chinese'],
+  ]);
+  await act(async () => select().onValueChange('zh'));
+  expect(save.mock.calls).toEqual([['primaryLanguage', 'zh']]);
+  expect(sync.mock.calls).toEqual([['auto'], ['zh']]);
+  expect(success).toHaveBeenCalledTimes(1);
+  act(() => root.unmount());
+  provider = 'parakeet';
+  await mount();
+  expect(select().value).toBe('zh');
+  expect(JSON.stringify(root.toJSON())).toContain('Live Parakeet does not use this setting');
+  await config.ensureLanguageReady();
+  expect(sync.mock.calls).toEqual([['auto'], ['zh'], ['zh']]);
+});
+
+test('IPC rejection preserves the saved choice and Start retries the last good language', async () => {
+  prefs.set('primaryLanguage', 'en');
+  await mount();
+  sync.mockRejectedValueOnce(new Error('fixture'));
+  await act(async () => select().onValueChange('zh'));
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(success).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+  expect(select().value).toBe('en');
+  await act(async () => config.ensureLanguageReady());
+  expect(sync.mock.calls).toEqual([['en'], ['zh'], ['en']]);
+});
+
+test('failed storage rolls native Whisper back before the next start', async () => {
+  prefs.set('primaryLanguage', 'en');
+  await mount();
+  save.mockImplementationOnce(() => { throw new Error('fixture quota'); });
+  await act(async () => select().onValueChange('zh'));
+  expect(sync.mock.calls).toEqual([['en'], ['zh'], ['en']]);
+  expect(select().value).toBe('en');
+  expect(prefs.get('primaryLanguage')).toBe('en');
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(success).not.toHaveBeenCalled();
+});
+
+test('cold auto-start waits for saved Whisper and language IPC; manual retry recovers', async () => {
+  session.set('autoStartRecording', 'true');
+  prefs.set('primaryLanguage', 'zh');
+  let hydrate!: () => void;
+  const delayed = new Promise<{ provider: string; model: string }>(resolve => {
+    hydrate = () => resolve({ provider: 'localWhisper', model: 'fixture' });
+  });
+  readConfig.mockImplementationOnce(() => delayed).mockImplementationOnce(() => delayed);
+  let reject!: (err: Error) => void;
+  sync.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+  await mount();
+  expect(select().disabled).toBe(true);
+  expect(commands).toContain('check_transcription_runtime');
+  expect(commands).not.toContain('parakeet_init');
+  await act(async () => hydrate());
+  expect(capture).not.toHaveBeenCalled();
+  await act(async () => reject(new Error('fixture')));
+  expect(capture).not.toHaveBeenCalled();
+  expect(setStatus.mock.calls.at(-1)?.[0]).toBe('error');
+  await act(async () => start());
+  expect(sync.mock.calls).toEqual([['zh'], ['zh']]);
+  expect(commands).toContain('whisper_init');
+  expect(commands).not.toContain('parakeet_init');
+  expect(capture).toHaveBeenCalledTimes(1);
+});
+
+test('tray start with saved Parakeet does not wait for Whisper IPC', async () => {
+  provider = 'parakeet';
+  let finish!: () => void;
+  sync.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  await mount();
+  await act(async () => { window.dispatchEvent(new Event('start-recording-from-sidebar')); });
+  expect(commands).toContain('parakeet_init');
+  expect(commands).not.toContain('whisper_init');
+  expect(capture).toHaveBeenCalledTimes(1);
+  await act(async () => finish());
+});
+
+test('provider load error ends Start without guessing a model', async () => {
+  await mount();
+  readConfig.mockRejectedValueOnce(new Error('fixture config'));
+  await act(async () => start());
+  expect(setStatus.mock.calls.at(-1)?.[0]).toBe('error');
+  expect(capture).not.toHaveBeenCalled();
+  expect(commands).not.toContain('parakeet_init');
+  expect(commands).not.toContain('whisper_init');
+});
+
+test('startup through final drain locks the control and setter, including paused and stale flags', async () => {
+  await mount();
+  for (const status of ['starting', 'recording', 'paused', 'stopping', 'processing', 'saving']) {
+    recording = { status: status === 'paused' ? 'idle' : status, isRecording: false, isPaused: status === 'paused' };
+    await act(async () => root.update(app()));
+    expect(select().disabled).toBe(true);
+    await select().onValueChange('zh');
+    await expect(config.setSelectedLanguage('zh')).rejects.toThrow('Wait');
+  }
+  expect(save).not.toHaveBeenCalled();
+  expect(sync).toHaveBeenCalledTimes(1);
+  recording.status = 'completed';
+  await act(async () => root.update(app()));
+  expect(select().disabled).toBe(false);
+});
