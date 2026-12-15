@@ -286,6 +286,9 @@ preference, recording lock and startup synchronization.
 - Markdown export uses `exportMarkdownFrontmatter.ts` and the current
   `useCopyOperations` hook. Named overlap components get separate optional links;
   generic labels do not become contacts. Other formats retain their old rendering.
+  See [meeting export integrity](MEETING_EXPORT.md) for the combined-document
+  read checks in `meeting-export.ts` and shared transcript and summary handling
+  in `meeting-export-content.ts`.
 - Vocabulary IPC names are now model-neutral (`api_get_vocabulary`,
   `api_save_global_vocabulary`, `api_save_meeting_vocabulary`). Existing vocabulary
   database tables remain. `parakeet_engine/model.rs` owns glossary token boosts and

@@ -6,7 +6,8 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import { exportSummaryAs, type ExportFormat } from '@/lib/exportSummary';
-import { completeSummaryMarkdown, parseSummaryData } from '@/lib/summary-markdown';
+import { blocksForExport, readExportTranscripts, summaryForExport } from '@/lib/meeting-export-content';
+import type { SummarySnapshot } from '@/lib/summary-watch';
 import { getMeetingNotes, listActionItems } from '@/lib/workspace-api';
 import { displayTitle } from '@/lib/meeting-titles';
 import { formatDuration, formatWhen, parseDate } from '@/lib/dates';
@@ -28,23 +29,6 @@ export interface ExportableMeeting {
   groupName?: string | null;
 }
 
-interface TranscriptRow {
-  text: string;
-  speaker?: string | null;
-  audio_start_time?: number | null;
-}
-
-async function allTranscripts(meetingId: string): Promise<TranscriptRow[]> {
-  const first = await invoke<{ total_count: number }>('api_get_meeting_transcripts', { meetingId, limit: 1, offset: 0 });
-  if (!first?.total_count) return [];
-  const all = await invoke<{ transcripts: TranscriptRow[] }>('api_get_meeting_transcripts', {
-    meetingId,
-    limit: first.total_count,
-    offset: 0,
-  });
-  return all?.transcripts ?? [];
-}
-
 function clock(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));
   const h = Math.floor(total / 3600);
@@ -60,43 +44,72 @@ function demoteHeadings(markdown: string, levels: number): string {
   return markdown.replace(/^(#{1,6})(\s)/gm, (_, hashes: string, space: string) => `${'#'.repeat(Math.min(6, hashes.length + levels))}${space}`);
 }
 
+async function readSection(meetingId: string, part: ExportPart): Promise<string> {
+  switch (part) {
+    case 'notes': {
+      const notes = await getMeetingNotes(meetingId);
+      if (notes === null) return '';
+      // Native omits both optional fields for a cleared notes row.
+      if (!notes || typeof notes !== 'object' || (!notes.updatedAt && !('markdown' in notes) && !('json' in notes))) {
+        throw new Error('Invalid notes response.');
+      }
+      const body = notes.markdown?.trim() || (notes.json == null ? '' : blocksForExport(notes.json));
+      return demoteHeadings(body, 2);
+    }
+    case 'actions': {
+      const items = await listActionItems({ meetingId });
+      return items.map((item) => {
+        if (item.meetingId !== meetingId || typeof item.text !== 'string' || typeof item.done !== 'boolean') {
+          throw new Error('Invalid action item.');
+        }
+        const owner = item.personName ?? item.ownerLabel;
+        const details = [owner, item.dueText].filter(Boolean).join(', ');
+        return `- [${item.done ? 'x' : ' '}] ${item.text}${details ? ` (${details})` : ''}`;
+      }).join('\n');
+    }
+    case 'summary': {
+      const snapshot = await invoke<SummarySnapshot>('api_get_summary', { meetingId });
+      // A failed/cancelled regeneration may still have the previous result.
+      // A completed job with no readable result is not an absent summary.
+      if (snapshot?.meeting_id !== meetingId || typeof snapshot.status !== 'string') {
+        throw new Error('Invalid summary response.');
+      }
+      if (snapshot.data == null) {
+        const unavailable = ['idle', 'pending', 'processing', 'summarizing', 'cancelled', 'failed', 'error'];
+        if (!snapshot.userEdited && unavailable.includes(snapshot.status.toLowerCase())) return '';
+        throw new Error('Missing saved summary.');
+      }
+      return demoteHeadings(summaryForExport(snapshot.data), 2);
+    }
+    case 'transcript': {
+      const rows = await readExportTranscripts(meetingId);
+      return rows.map((row) => {
+        const time = row.audio_start_time != null ? `[${clock(row.audio_start_time)}] ` : '';
+        const speaker = row.speaker?.trim() ? `**${row.speaker.trim()}:** ` : '';
+        return `${time}${speaker}${row.text.trim()}`;
+      }).join('\n\n');
+    }
+  }
+}
+
 export async function meetingMarkdown(meeting: ExportableMeeting, parts: Set<ExportPart>): Promise<string> {
   const start = parseDate(meeting.created_at);
   const meta = [start ? formatWhen(start) : null, formatDuration(meeting.duration_seconds) || null, meeting.groupName || null]
     .filter(Boolean)
     .join(' · ');
-  const sections: string[] = [`# ${displayTitle(meeting.title, meeting.created_at)}`];
+  const title = displayTitle(meeting.title, meeting.created_at);
+  const sections: string[] = [`# ${title}`];
   if (meta) sections.push(`_${meta}_`);
 
-  if (parts.has('notes')) {
-    const notes = await getMeetingNotes(meeting.id).catch(() => null);
-    if (notes?.markdown?.trim()) sections.push(`## Your notes\n\n${demoteHeadings(notes.markdown.trim(), 2)}`);
-  }
-  if (parts.has('actions')) {
-    const items = await listActionItems({ meetingId: meeting.id }).catch(() => []);
-    if (items.length > 0) {
-      const lines = items.map((item) => {
-        const owner = item.personName ?? item.ownerLabel;
-        const details = [owner, item.dueText].filter(Boolean).join(', ');
-        return `- [${item.done ? 'x' : ' '}] ${item.text}${details ? ` (${details})` : ''}`;
-      });
-      sections.push(`## Action items\n\n${lines.join('\n')}`);
-    }
-  }
-  if (parts.has('summary')) {
-    const response = await invoke<{ data?: unknown }>('api_get_summary', { meetingId: meeting.id }).catch(() => null);
-    const summary = completeSummaryMarkdown(parseSummaryData(response?.data)).trim();
-    if (summary) sections.push(`## AI summary\n\n${demoteHeadings(summary, 2)}`);
-  }
-  if (parts.has('transcript')) {
-    const rows = await allTranscripts(meeting.id).catch(() => []);
-    if (rows.length > 0) {
-      const lines = rows.map((row) => {
-        const time = row.audio_start_time != null ? `[${clock(row.audio_start_time)}] ` : '';
-        const speaker = row.speaker?.trim() ? `**${row.speaker.trim()}:** ` : '';
-        return `${time}${speaker}${row.text.trim()}`;
-      });
-      sections.push(`## Transcript\n\n${lines.join('\n\n')}`);
+  // The batch has one destination. A failed read must stop it before the
+  // picker opens, even if earlier meetings were prepared successfully.
+  for (const { id, label } of EXPORT_PARTS) {
+    if (!parts.has(id)) continue;
+    try {
+      const body = await readSection(meeting.id, id);
+      if (body) sections.push(`## ${label}\n\n${body}`);
+    } catch (cause) {
+      throw new Error(`Could not read “${label}” for “${title}”. No file was saved. Please try again.`, { cause });
     }
   }
   return sections.join('\n\n');

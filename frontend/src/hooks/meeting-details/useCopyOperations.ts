@@ -4,11 +4,10 @@
  * names; the summary is read from whatever format it is stored in.
  */
 import { useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 import { exportSummaryAs, type ExportFormat } from '@/lib/exportSummary';
-import { completeSummaryMarkdown, parseSummaryData } from '@/lib/summary-markdown';
+import { readExportTranscripts, summaryForExport } from '@/lib/meeting-export-content';
 import { displayTitle } from '@/lib/meeting-titles';
 import { useUserName } from '@/hooks/useUserName';
 import { displaySpeaker, splitSpeakerLabel } from '@/utils/speakerUtils';
@@ -34,13 +33,6 @@ function stamp(seconds?: number | null): string {
   return h > 0 ? `[${h}:${m}:${s}] ` : `[${m}:${s}] `;
 }
 
-async function allTranscripts(meetingId: string): Promise<Transcript[]> {
-  const first = await invoke<{ total_count: number }>('api_get_meeting_transcripts', { meetingId, limit: 1, offset: 0 });
-  if (!first?.total_count) return [];
-  const all = await invoke<{ transcripts: Transcript[] }>('api_get_meeting_transcripts', { meetingId, limit: first.total_count, offset: 0 });
-  return all?.transcripts ?? [];
-}
-
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyOperationsProps) {
@@ -54,7 +46,7 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
   });
 
   const transcriptBody = useCallback(async (linkStyle?: LinkStyle, sourceRows?: Transcript[]): Promise<string | null> => {
-    const rows = sourceRows ?? await allTranscripts(meeting.id);
+    const rows = sourceRows ?? await readExportTranscripts(meeting.id);
     if (rows.length === 0) return null;
     return rows
       .map((row) => {
@@ -67,7 +59,7 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
   }, [meeting.id, userName]);
 
   const summaryBody = useCallback((): string | null => {
-    const body = completeSummaryMarkdown(parseSummaryData(aiSummary)).trim();
+    const body = summaryForExport(aiSummary);
     return body || null;
   }, [aiSummary]);
 
@@ -112,7 +104,7 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
       try {
         // Fetch once for both Markdown frontmatter and transcript content. Other
         // formats keep their existing rendering and do not receive wikilinks.
-        const rows = format === 'markdown' ? await allTranscripts(meeting.id) : undefined;
+        const rows = format === 'markdown' ? await readExportTranscripts(meeting.id) : undefined;
         const sections: Array<[string, string]> = [];
         if (content !== 'transcript') {
           const body = summaryBody();
