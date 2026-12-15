@@ -341,3 +341,25 @@ These synthetic tests ran in an isolated Windows Rust harness. A focused
 with the pinned cidre Rust bindings. This does not qualify Apple linking or
 physical capture. Mute is sampled per callback, not retroactively from timestamps
 for audio still buffered in the OS. Pause and queue-overflow policy are separate.
+
+## Live device switches and reconnects
+
+`RecordingManager::attempt_device_reconnect` matches both endpoint name and
+input/output role. `AudioStreamManager::replace_endpoint` replaces only that
+lane. A microphone switch keeps the original chosen-app tap and resolved PIDs;
+an output switch cannot turn that tap into all-computer audio.
+
+In `stream.rs` a live error and retirement compete for the same stream. Stop
+retires callbacks before native teardown. A disconnect during CPAL open fails
+that attempt; a listener retained after failure or replacement cannot stop a
+later stream. If the old endpoint cannot shut down, or neither the new nor the
+previous endpoint opens, the manager drains the other lane through normal Stop
+before `report_error` closes pipeline input and schedules final save. Existing
+worker and Windows native timeouts still apply; a timeout can cost queued audio.
+
+The `live_reconnect` regressions ran with synthetic endpoints in an isolated
+Windows Rust harness. Before the lifecycle fix, a retired microphone disconnect
+stopped its replacement and a failed switch lost the final 20 ms on the other
+lane. The replay now delivers all 960 resampled frames before the fatal callback.
+It also checks active errors, rollback, retry rejection and cleanup failures.
+Physical switching, device-driver timing and saved-file playback remain untested.
