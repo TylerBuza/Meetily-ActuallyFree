@@ -375,9 +375,25 @@ fn parse_export_summary(raw: String) -> Result<serde_json::Value, String> {
             serde_json::from_str(&text).map_err(|_| unreadable.to_string())
         }
         Ok(value) => Ok(value),
-        Err(_) if !structured(&raw) => Ok(serde_json::Value::String(raw)),
-        Err(_) => Err(unreadable.into()),
+        Err(_) if structured(&raw) || has_wrapped_summary_prefix(&raw) => Err(unreadable.into()),
+        Err(_) => Ok(serde_json::Value::String(raw)),
     }
+}
+
+fn has_wrapped_summary_prefix(raw: &str) -> bool {
+    // A truncated outer string never reaches the inner JSON parser. Require
+    // an escaped key and colon in the object (or first BlockNote block):
+    // a leading quote alone, even before a Markdown link, is ordinary prose.
+    let Some(inner) = raw.trim_start().strip_prefix('"') else {
+        return false;
+    };
+    let inner = inner.trim_start();
+    let first = inner.strip_prefix('[').unwrap_or(inner).trim_start();
+    first
+        .strip_prefix('{')
+        .and_then(|fields| fields.trim_start().strip_prefix(r#"\""#))
+        .and_then(|key| key.split_once(r#"\""#))
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with(':'))
 }
 
 /// Processes transcript and generates summary (Native SQLx implementation)

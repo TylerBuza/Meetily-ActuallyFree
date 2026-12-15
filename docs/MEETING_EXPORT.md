@@ -44,8 +44,10 @@ the existing destination intact.
   original behavior. Export decode errors omit the stored content.
 - As with `visible_summary_text`, summary text starting with `{` or `[` after
   whitespace must parse as structured data, including inside a JSON string.
-  Other non-JSON text remains readable as legacy Markdown. This convention
-  cannot distinguish arbitrary damaged text from legacy prose.
+  If the outer string itself fails to parse, export also checks for an escaped
+  first key and colon in an object or first BlockNote block. A quote alone
+  still permits legacy Markdown, including quoted links. Truncation before
+  that key and colon cannot reliably be distinguished from quoted prose.
 - `lib/meeting-export-content.ts` also serves meeting details
   (`hooks/meeting-details/useCopyOperations.ts`), which uses the current summary
   and saved transcript. `api_get_meeting_transcripts` supplies a count and rows
@@ -74,12 +76,19 @@ successful dialog retry. They inspect Markdown, text and JSON content and smoke
 check the PDF and Word bytes. Single-meeting tests intercept save and clipboard
 calls.
 
+On `b32023b`, saving a stringified `{markdown, summary_json}` through
+`update_meeting_summary` and cutting the stored value at `"{\"markdown\":\"fixture`
+made the exporter write the literal fragment. The same synthetic SQLite → IPC
+mock → Markdown check now reports the meeting and section with zero picker
+or write calls. The intact value, quoted Markdown, a quoted link and a
+JSON-encoded string all exported their expected text.
+
 Native filter from the repository root: `cargo test -p meetily --lib meeting_export_`.
-The three regressions in `database/repositories/meeting_notes.rs` and
+The four regressions in `database/repositories/meeting_notes.rs` and
 `summary/run/tests.rs` use migrated synthetic SQLite fixtures, including
 query-only reads. They cover malformed blocks, Markdown fallback, absent and
 empty values, malformed and double-encoded results across job states, legacy
-text and pending backups. All three passed in an isolated Rust harness compiling
+text and pending backups. All four passed in an isolated Rust harness compiling
 the relevant source functions and tests with the app's migrations. This check
 did not build the Tauri library or exercise an installed WebView or real files.
 Separate section reads do not provide a transaction across a meeting. Native

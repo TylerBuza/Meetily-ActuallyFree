@@ -556,6 +556,37 @@ async fn meeting_export_rejects_damaged_results_regardless_of_job_status() {
 }
 
 #[tokio::test]
+async fn meeting_export_distinguishes_truncated_double_encoding_from_quoted_text() {
+    let (pool, id) = fixture().await;
+    let saved = json!({"markdown": "fixture continues", "summary_json": []});
+    let wrapped = json!(saved.to_string()).to_string();
+    let (cut, _) = wrapped.split_once(" continues").unwrap();
+    let quoted = r#""Ready" for **review**"#;
+    let encoded_text = json!(quoted).to_string();
+    let link = r#""[Review](#next)" is a link."#;
+    let literal = r#""{\"name\"}" is a placeholder."#;
+    let unreadable = Err("Unreadable saved summary.".to_string());
+    for (raw, expected) in [
+        (wrapped.as_str(), Ok(Some(saved))),
+        (cut, unreadable.clone()),
+        (r#""[{\"content\":\"fixture"#, unreadable),
+        (quoted, Ok(Some(json!(quoted)))),
+        (encoded_text.as_str(), Ok(Some(json!(quoted)))),
+        (link, Ok(Some(json!(link)))),
+        (literal, Ok(Some(json!(literal)))),
+    ] {
+        sqlx::query("UPDATE summary_processes SET result = ? WHERE meeting_id = ?")
+            .bind(raw)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let exported = read_snapshot(&pool, id.clone(), true).await;
+        assert_eq!(exported.map(|row| row.data), expected);
+    }
+}
+
+#[tokio::test]
 async fn meeting_export_preserves_legacy_text_and_never_recovers_pending_jobs() {
     let (pool, id) = fixture().await;
     let saved = json!({"markdown": "Saved"});
