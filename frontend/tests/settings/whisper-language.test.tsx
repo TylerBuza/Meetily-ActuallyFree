@@ -32,7 +32,10 @@ mock.module('@/services/configService', () => ({ configService: {
   getModelConfig: async () => null, getRecordingPreferences: async () => null,
 } }));
 mock.module('@/contexts/RecordingStateContext', () => ({
-  useRecordingState: () => ({ ...recording, setStatus }),
+  useRecordingState: () => ({
+    ...recording, setStatus, cancelPreflight: noop,
+    claimStart: () => ({ isCurrent: () => true, release: noop, confirmStarted: noop }),
+  }),
   RecordingStatus: { IDLE: 'idle', STARTING: 'starting', COMPLETED: 'completed', ERROR: 'error' },
 }));
 const noop = () => {};
@@ -40,7 +43,7 @@ mock.module('@/services/recordingService', () => ({ recordingService: { startRec
 mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({ clearTranscripts: noop, setMeetingTitle: noop }) }));
 mock.module('@/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({ meetings: [], setIsMeetingActive: noop }) }));
 mock.module('@/lib/live-session', () => ({ automaticTitle: () => 'fixture', beginLiveSession: noop }));
-mock.module('@/lib/meeting-automation', () => ({ takeAutomatedStart: noop, beginAutomatedRecording: noop, endAutomatedRecording: noop }));
+mock.module('@/lib/meeting-automation', () => ({ beginAutomatedRecording: noop, endAutomatedRecording: noop }));
 mock.module('@/lib/recordingNotification', () => ({ showRecordingNotification: noop }));
 mock.module('@/lib/groups', () => ({ readPendingGroup: noop, writePendingGroup: noop }));
 mock.module('@/contexts/ImportDialogContext', () => ({ useImportDialog: () => ({}) }));
@@ -58,11 +61,12 @@ mock.module('@/components/ui/select', () => ({
 const { ConfigProvider, useConfig } = await import('../../src/contexts/ConfigContext');
 const { default: Settings } = await import('../../src/app/settings/page');
 const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
+const { launchRecording } = await import('../../src/lib/recording-launch');
 let config: ReturnType<typeof useConfig>;
 let start: () => Promise<void>;
 function Page() {
   config = useConfig();
-  start = useRecordingStart(false, noop).handleRecordingStart;
+  start = useRecordingStart().handleRecordingStart;
   return <Settings />;
 }
 const app = () => <ConfigProvider><Page /></ConfigProvider>;
@@ -72,7 +76,8 @@ async function mount() {
   await act(async () => { root = create(app()); });
 }
 beforeEach(() => {
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  Object.defineProperty(globalThis, 'window', { configurable: true,
+    value: Object.assign(new EventTarget(), { location: new URL('http://fixture.test/') }) });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
     getItem: (key: string) => session.get(key), removeItem: (key: string) => session.delete(key),
     setItem: (key: string, value: string) => session.set(key, value),
@@ -137,7 +142,8 @@ test('failed storage rolls native Whisper back before the next start', async () 
 });
 
 test('cold auto-start waits for saved Whisper and language IPC; manual retry recovers', async () => {
-  session.set('autoStartRecording', 'true');
+  window.location.pathname = '/settings';
+  launchRecording(href => { window.location.href = new URL(href, window.location.href).href; });
   prefs.set('primaryLanguage', 'zh');
   let hydrate!: () => void;
   const delayed = new Promise<{ provider: string; model: string }>(resolve => {
@@ -167,7 +173,7 @@ test('tray start with saved Parakeet does not wait for Whisper IPC', async () =>
   let finish!: () => void;
   sync.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
   await mount();
-  await act(async () => { window.dispatchEvent(new Event('start-recording-from-sidebar')); });
+  await act(async () => launchRecording(noop, { tray: true }));
   expect(commands).toContain('parakeet_init');
   expect(commands).not.toContain('whisper_init');
   expect(capture).toHaveBeenCalledTimes(1);

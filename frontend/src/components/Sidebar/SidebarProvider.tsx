@@ -3,7 +3,7 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import Analytics from '@/lib/analytics';
-import { AUTO_START_KEY } from '@/lib/recording-launch';
+import { cancelRecordingLaunch } from '@/lib/recording-launch';
 import { invoke } from '@tauri-apps/api/core';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { displayedSidebarWidth, previewSidebarWidth, SIDEBAR_DEFAULT, SIDEBAR_MIN, snapSidebarWidth, windowWidthForRail } from '@/hooks/useCompactChrome';
@@ -89,7 +89,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const [transcriptServerAddress, setTranscriptServerAddress] = useState('');
 
   // Use recording state from RecordingStateContext (single source of truth)
-  const { isRecording } = useRecordingState();
+  const { isRecording, cancelPreflight } = useRecordingState();
 
   const pathname = usePathname();
   const router = useRouter();
@@ -235,16 +235,10 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 
   // "New Recording" only opens the home/ready screen. The user must still tap
   // the red mic button to actually start capture — auto-start was surprising.
-  // (Meeting-detection toasts still fire start-recording-from-sidebar separately.)
   const handleRecordingToggle = () => {
     if (isRecording) return;
-
-    // Clear any leftover auto-start flag from older builds / detection paths.
-    try {
-      sessionStorage.removeItem(AUTO_START_KEY);
-    } catch {
-      /* ignore */
-    }
+    cancelRecordingLaunch();
+    cancelPreflight();
 
     if (pathname !== '/') {
       router.push('/');

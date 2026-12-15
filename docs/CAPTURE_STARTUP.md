@@ -29,17 +29,31 @@ IPC to exercise the launch routes, delayed reads, startup lock, failure,
 retry and next recording. These checks do not qualify a physical endpoint,
 OS loopback, installed WebView, model inference or real speech.
 
-### Tray handoff and readiness
+### Launch ownership and readiness
 
 At `f9006f6`, the native **Start Recording** menu item reloaded `/`, discarding
 idle mutes even on the recorder. The item is now start-only. `tray.rs` focuses
 the main window and emits `request-recording-start`. `TrayRecordingStart`
 listens after setup and notice acknowledgement, then checks for a pending
 click. Both paths use the single-use `take_tray_recording_start` command.
-The recorder receives the request in place, or after client navigation to
-`/`. Navigating elsewhere or entering a busy state cancels the handoff.
-Native requests and in-memory page handoffs each expire after 60 seconds.
-No tray auto-start flag survives a reload. Stop has its own menu action.
+Native requests expire after 60 seconds. Stop has its own menu action.
+
+`lib/recording-launch.ts` keeps one request in the current main WebView for
+tray, notification, command, group and detected-call starts. On `/` it wakes
+the recorder or waits for it to mount. From another page, the destination
+`/?startRecording=<token>` must match the in-memory request. Neither a URL,
+an event alone nor old session flags (`autoStartRecording` and
+`labsAutoStartPending`) authorize capture. The 60-second frontend window
+includes the tray/detection check, navigation and preflight. An unrelated
+route, a busy transition or **New recording** invalidates pending launches.
+The sidebar's **New recording** and **Record for a group** open the ready
+screen; explicit group Start commands elsewhere still start recording.
+
+The detected call travels with its launch and can be withdrawn by a matching
+`meeting-ended` before native dispatch. Only successful automation records
+the call owner for automatic Stop. A fresh user start clears any previous
+owner. The launch lifetime limits dispatch, not an already running native
+command. Leaving the recorder cancels preparation, not active capture.
 
 The recorder guards concurrent preflights synchronously. Only a native Start
 holding the engine lifecycle lock owns the disabled tray state. The guard
@@ -49,6 +63,39 @@ native cleanup. `tray_start_tests` exercises request expiry, deduplication and
 guard cleanup. `recording-start.test.tsx` exercises the shell listener, route
 handoff, model preparation, failure/retry, both mutes and busy-state clicks
 with mocked IPC. These tests do not exercise an installed OS tray.
+
+### Short discard, retries and model errors
+
+At `593d7df` a three-second take returned the global status to idle but left
+the page's own recording flag set. The live view remained up and the next
+manual or tray Start was ignored. `RecordingStateContext` now supplies
+`canStart` to the card and tray and holds the synchronous `claimStart` for
+the page. The page no longer maintains a second flag or its own polling loop.
+The first native acknowledgement (`recording-started`, or command success
+if the event is missing) starts the timer and commits live-session effects
+once. Stop retires that attempt, so a delayed command reply cannot affect a
+retry. An initial read recovering an existing recording also retires any
+preflight. `RecordingPostProcessingProvider` receives the folder together
+with `recording-stop-complete`; `useRecordingStop` consumes that metadata
+before returning to idle on a short discard. Deleting the old folder does
+not hold the next take's Stop guard.
+
+Both native model-validation paths reject Start and emit a toast-only
+`transcription-error` (`actionable: false`). `useModalState` presents it;
+`RecordingControls` skips post-processing for this payload even if it arrives
+after a retry. The transcription worker's terminal error (`actionable: true`)
+is distinct. Fatal capture Stop still uses native completion and the main
+provider for saving.
+
+`tests/hooks/recording-start.test.tsx` mounts the recorder page, controls,
+sidebar, tray listener, state and post-processing providers with simulated
+IPC, router arrivals and time. It covers same-page manual/tray retries,
+overlapping discard cleanup, delayed native checks and replies, expired or
+interrupted launches, model errors across retries and a single save after
+fatal Stop. `tests/lib/meeting-automation.test.ts` and
+`tests/settings/whisper-language.test.tsx` cover launch ownership and cold
+language preparation. These fixtures do not run Next navigation, native
+meeting detection, OS notifications, hardware capture or model inference.
 
 ## Saved capture choices
 

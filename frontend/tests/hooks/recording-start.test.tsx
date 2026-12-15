@@ -1,34 +1,58 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, expect, mock, setSystemTime, test } from 'bun:test';
 
 const noop = () => {};
 const childrenOnly = ({ children }: any) => <>{children}</>;
-const events = new Map<string, (event: { payload: any }) => void>();
+type Listener = (event: { payload: any }) => void;
+const events = new Map<string, Set<Listener>>();
 const session = new Map<string, string>();
 const starts: any[] = [];
 const capturedScopes: string[][] = [];
 const changes: string[] = [];
 const error = mock(noop);
+const message = mock(noop);
+const discard = mock(async (_folderPath: string) => {});
+const flush = mock(noop);
+const saves: string[] = [];
+const transcriptsRef = { current: [] };
+const recover = async () => {};
 const devices = { micDevice: null as string | null, systemDevice: null as string | null };
 let failStart = false;
+let rejectModel = false;
+let dropStartEvent = false;
+let startResponse: Promise<void> | undefined;
+let transcriptionReady: Promise<void> | undefined;
+let runtimeReady: Promise<void> | undefined;
 let modelReady: Promise<boolean>;
 let initialState: Promise<{ is_recording: boolean }>;
 let saveReady: Promise<void>;
 let prefs: any;
 const fixtureApp = { id: 'fixture', executable: 'fixture.exe', name: 'Fixture' };
+const validationError = {
+  error: 'Model validation failed',
+  actionable: false,
+  userMessage: 'Recording cannot start: Transcription model is still downloading. Please wait for the download to complete.',
+};
 const router = { push: mock((_href: string) => {}) };
 let trayRequest = false;
 let trayResponse: Promise<void> | undefined;
 let stopCalls = 0;
 mock.module('next/navigation', () => ({ useRouter: () => router, usePathname: () => window.location.pathname }));
 function emit(name: string, payload: any = {}) {
-  events.get(name)?.({ payload });
+  // The page, modal hook and post-processing provider can share an event.
+  for (const listener of [...events.get(name) ?? []]) listener({ payload });
+}
+function nativeStop(folder = 'fixture-folder') {
+  const metadata = { folder_path: folder, meeting_name: 'fixture' };
+  emit('recording-stopped', metadata);
+  emit('recording-stop-complete', { ...metadata, call_api: true });
 }
 mock.module('@tauri-apps/api/event', () => ({
-  listen: async (name: string, fn: any) => {
-    events.set(name, fn);
-    return () => events.delete(name);
+  listen: async (name: string, fn: Listener) => {
+    if (!events.has(name)) events.set(name, new Set());
+    events.get(name)!.add(fn);
+    return () => events.get(name)?.delete(fn);
   },
 }));
 mock.module('@tauri-apps/api/core', () => ({
@@ -40,7 +64,19 @@ mock.module('@tauri-apps/api/core', () => ({
         await trayResponse;
         return requested;
       }
-      case 'stop_recording': stopCalls++; break;
+      case 'get_database_directory': return 'fixture';
+      case 'stop_recording':
+        stopCalls++;
+        nativeStop();
+        return true;
+      case 'discard_recording_folder': return discard(args.folderPath);
+      case 'api_get_meetings': return [];
+      case 'get_transcription_status':
+        await transcriptionReady;
+        return { is_processing: false, chunks_in_queue: 0 };
+      case 'api_save_transcript':
+        saves.push(args.folderPath);
+        return { meeting_id: 'saved' };
       case 'get_recording_state': {
         // Hold subsequent polls: the first live render must come from Start.
         const snapshot = initialState;
@@ -54,20 +90,25 @@ mock.module('@tauri-apps/api/core', () => ({
         await saveReady;
         prefs = args.preferences;
         return;
+      case 'check_transcription_runtime': return runtimeReady;
       case 'parakeet_has_available_models': return modelReady;
       case 'parakeet_get_available_models': return [];
       case 'parakeet_is_model_loaded': return true;
       case 'start_recording_with_devices_and_meeting':
         starts.push(args);
+        if (rejectModel) {
+          emit('transcription-error', validationError);
+          return Promise.reject(validationError.error);
+        }
         if (failStart) throw new Error('Could not read recording preferences');
         capturedScopes.push(prefs.per_app_recording_enabled
           ? prefs.per_app_targets.map((t: typeof fixtureApp) => t.executable)
           : ['all']);
-        emit('recording-started', {
+        if (!dropStartEvent) emit('recording-started', {
           is_microphone_muted: args.initialMutes?.microphone ?? false,
           is_system_audio_muted: args.initialMutes?.system ?? false,
         });
-        break;
+        return startResponse;
       case 'set_microphone_muted':
       case 'set_system_audio_muted':
         changes.push(`${command}:${args.muted}`);
@@ -76,19 +117,57 @@ mock.module('@tauri-apps/api/core', () => ({
     }
   },
 }));
-mock.module('sonner', () => ({ toast: Object.assign(() => {}, { error }) }));
+mock.module('sonner', () => ({ toast: Object.assign(() => {}, { error, message }) }));
+mock.module('framer-motion', () => ({ AnimatePresence: childrenOnly, motion: { div: childrenOnly } }));
+mock.module('@tauri-apps/plugin-store', () => ({ Store: { load: async () => ({ get: noop }) } }));
+mock.module('@/contexts/PostCallJobsContext', () => ({ PostCallJobsProvider: childrenOnly }));
+mock.module('@/contexts/ImportDialogContext', () => ({ useImportDialog: () => ({}) }));
+mock.module('@/contexts/WorkspaceContext', () => ({ useWorkspace: () => ({ groups: [], groupById: noop }) }));
+mock.module('@/lib/workspace-api', () => ({ announceChange: noop, onWorkspaceChange: () => noop, saveMeetingNotes: noop }));
+mock.module('@/lib/summary-language-preferences', () => ({
+  applyPinnedSummaryLanguageToMeeting: async () => true, detectAndCacheSummaryLanguage: noop,
+}));
+mock.module('@/hooks/usePermissionCheck', () => ({ usePermissionCheck: () => ({ hasMicrophone: true }) }));
+mock.module('@/hooks/useTranscriptRecovery', () => ({
+  useTranscriptRecovery: () => ({ recoverableMeetings: [], checkForRecoverableTranscripts: recover }),
+}));
+mock.module('@/services/indexedDBService', () => ({ indexedDBService: { deleteOldMeetings: recover, deleteSavedMeetings: recover } }));
+mock.module('@/app/_components/SettingsModal', () => ({ SettingsModals: noop }));
+mock.module('@/components/TranscriptRecovery', () => ({ TranscriptRecovery: noop }));
+mock.module('@/components/PostCallHandoffCard', () => ({ PostCallHandoffCard: noop }));
+mock.module('@/components/home/HomeDashboard', () => ({ HomeDashboard: () => <div>Ready dashboard</div> }));
+mock.module('@/components/recording/LiveSession', () => ({ LiveSession: () => <div>Live session</div> }));
+mock.module('@/components/About', () => ({ About: noop }));
+mock.module('@/components/meetings/ExportMeetingsDialog', () => ({ ExportMeetingsDialog: noop }));
+mock.module('@/components/ui/confirm-dialog', () => ({ ConfirmDialog: noop }));
+mock.module('@/components/ui/dialog', () => ({
+  Dialog: noop, DialogTitle: noop, DialogTrigger: noop, DialogContent: noop,
+}));
+mock.module('@/components/ui/dropdown-menu', () => ({
+  DropdownMenu: noop, DropdownMenuContent: noop, DropdownMenuItem: noop, DropdownMenuLabel: noop,
+  DropdownMenuRadioGroup: noop, DropdownMenuRadioItem: noop, DropdownMenuSeparator: noop,
+  DropdownMenuSub: noop, DropdownMenuSubContent: noop, DropdownMenuSubTrigger: noop, DropdownMenuTrigger: noop,
+}));
+mock.module('@/components/ui/combobox', () => ({ Combobox: noop }));
+mock.module('@/components/groups/GroupEditor', () => ({ openGroupEditor: noop }));
+mock.module('@/lib/meeting-actions', () => ({ deleteMeetings: noop, moveMeetingsToGroup: noop, renameMeeting: noop }));
 mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedDevices: devices }) }));
 mock.module('@/services/configService', () => ({ configService: { getTranscriptConfig: async () => null } }));
-mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({ clearTranscripts: noop, setMeetingTitle: noop }) }));
-mock.module('@/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({ meetings: [], setIsMeetingActive: noop }) }));
-mock.module('@/lib/live-session', () => ({ automaticTitle: () => 'fixture', beginLiveSession: noop }));
-mock.module('@/lib/analytics', () => ({ default: { trackButtonClick: noop } }));
-mock.module('@/lib/recordingNotification', () => ({ showRecordingNotification: noop }));
-mock.module('@/lib/groups', () => ({ readPendingGroup: noop, writePendingGroup: noop }));
+mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({
+  clearTranscripts: noop, setMeetingTitle: noop, transcriptsRef, flushBuffer: flush, markMeetingAsSaved: noop,
+}) }));
+mock.module('@/lib/live-session', () => ({
+  automaticTitle: (_at: Date, group: string | undefined) => group || 'fixture', beginLiveSession: noop, endLiveSession: noop,
+  finalLiveTitle: () => 'fixture', readLiveNotes: noop, writeLiveTitle: noop,
+}));
+mock.module('@/lib/analytics', () => ({ default: {
+  trackButtonClick: noop, trackPageView: noop, trackBackendConnection: noop, trackTranscriptionError: noop,
+  trackTranscriptionSuccess: noop, getMeetingsCountToday: noop, trackMeetingCompleted: noop, updateMeetingCount: noop,
+} }));
 mock.module('@/hooks/usePendingGroup', () => ({ usePendingGroup: () => [null, noop] }));
 mock.module('@/hooks/usePlatform', () => ({ usePlatform: () => 'windows' }));
 mock.module('@/components/recording/AppAudioSource', () => ({ AppAudioSource: noop, useAppAudioSupported: () => false }));
-mock.module('@/components/groups/GroupBits', () => ({ GroupPicker: () => null }));
+mock.module('@/components/groups/GroupBits', () => ({ GroupPicker: noop, GroupDot: noop, createGroupFromPicker: noop, groupOptions: noop }));
 mock.module('@/components/DeviceSelection', () => ({ AudioDeviceCard: () => null }));
 mock.module('@/components/LiveAudioVisualizer', () => ({ LiveAudioVisualizer: () => null }));
 mock.module('@/components/ui/tooltip', () => ({
@@ -98,59 +177,101 @@ mock.module('@/components/ui/popover', () => ({
   Popover: childrenOnly, PopoverTrigger: childrenOnly, PopoverContent: () => null,
 }));
 
-const { RecordingControls } = await import('../../src/components/RecordingControls');
+const { default: Recorder } = await import('../../src/app/page');
+const { default: Sidebar } = await import('../../src/components/Sidebar');
+const { SidebarProvider } = await import('../../src/components/Sidebar/SidebarProvider');
+const { RecordingPostProcessingProvider } = await import('../../src/contexts/RecordingPostProcessingProvider');
 const { TrayRecordingStart } = await import('../../src/components/recording/TrayRecordingStart');
 const { RecordingStateProvider, RecordingStatus, useRecordingState } = await import('../../src/contexts/RecordingStateContext');
-const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
 const { useAppAudio } = await import('../../src/hooks/useAppAudio');
 const { patchRecordingPreferences } = await import('../../src/lib/recording-preferences');
-const { markAutomatedStart, automatedRecording } = await import('../../src/lib/meeting-automation');
-const { AUTO_START_KEY, START_RECORDING_EVENT, launchRecording } = await import('../../src/lib/recording-launch');
+const { automatedRecording } = await import('../../src/lib/meeting-automation');
+const { START_RECORDING_EVENT, launchRecording, prepareRecordingLaunch } = await import('../../src/lib/recording-launch');
 let choice: ReturnType<typeof useAppAudio>;
 let state: ReturnType<typeof useRecordingState>;
-let finishStop: () => void;
 function Picker() {
   choice = useAppAudio();
   return null;
 }
-function Recorder() {
-  const [active, setActive] = useState(false);
+function ObserveState() {
   state = useRecordingState();
-  finishStop = () => { setActive(false); state.setStatus(RecordingStatus.IDLE); };
-  const { isRecording } = state;
-  const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart(active, setActive);
-  return <RecordingControls isRecording={isRecording} onRecordingStart={handleRecordingStart}
-    idleMutes={idleMutes} onToggleIdleMute={toggleIdleMute}
-    onRecordingStop={() => setActive(false)} isRecordingDisabled={false} />;
+  return null;
 }
 let root: ReactTestRenderer;
-const shell = (recorder: boolean) => (
-  <RecordingStateProvider>{recorder && <Recorder />}<TrayRecordingStart /></RecordingStateProvider>
+const shell = (recorder: boolean, picker = false) => (
+  <RecordingStateProvider>
+    <SidebarProvider>
+      <RecordingPostProcessingProvider>
+        <ObserveState />
+        <Sidebar />
+        {picker && <Picker />}
+        {recorder && <Recorder />}
+        <TrayRecordingStart />
+      </RecordingPostProcessingProvider>
+    </SidebarProvider>
+  </RecordingStateProvider>
 );
 async function mount() {
   await act(async () => { root = create(shell(true)); });
 }
 const button = (label: string) => root.root.findByProps({ 'aria-label': label }).props;
 const click = (label: string) => act(async () => { button(label).onClick(); });
-const directStart = () => act(async () => { window.dispatchEvent(new Event(START_RECORDING_EVENT)); });
+const directStart = () => act(async () => launchRecording(router.push));
+const autoStart = (signal = new AbortController().signal) => act(async () => {
+  launchRecording(router.push, { call, signal });
+});
+const arrive = (href: string) => act(async () => {
+  window.location.href = new URL(href, window.location.href).href;
+  root.update(shell(window.location.pathname === '/'));
+});
+const nextRoute = () => router.push.mock.calls.at(-1)![0];
+// Drain the real stop hook's late-transcript, buffer and navigation waits
+// without sleeping or inventing any status transitions in the fixture.
+async function drainStop(run: () => void) {
+  const timeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms: number) => {
+    if ([4000, 500, 350].includes(ms)) {
+      queueMicrotask(fn);
+      return 0;
+    }
+    return timeout(fn, ms);
+  }) as unknown as typeof setTimeout;
+  try {
+    await act(async () => run());
+  } finally {
+    globalThis.setTimeout = timeout;
+  }
+}
 const trayStart = () => act(async () => {
   trayRequest = true;
   emit('request-recording-start');
 });
 const call = { app: 'Fixture', process: 'fixture.exe' };
 beforeEach(() => {
+  setSystemTime(new Date('2026-12-15T15:00:00Z'));
   Object.defineProperty(globalThis, 'window', { configurable: true,
-    value: Object.assign(new EventTarget(), { location: { pathname: '/' } }) });
+    value: Object.assign(new EventTarget(), { innerWidth: 1280, location: new URL('http://fixture.test/') }) });
+  Object.assign(globalThis, {
+    document: { documentElement: { style: { setProperty: noop, removeProperty: noop } } },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
     getItem: (key: string) => session.get(key) ?? null, removeItem: (key: string) => session.delete(key),
     setItem: (key: string, value: string) => session.set(key, value),
   } });
   session.clear();
-  starts.length = changes.length = capturedScopes.length = 0;
+  events.clear();
+  starts.length = changes.length = capturedScopes.length = saves.length = 0;
   prefs = { per_app_recording_enabled: false, per_app_targets: [] };
   saveReady = Promise.resolve();
   error.mockClear();
+  message.mockClear();
+  flush.mockClear();
+  discard.mockClear();
   failStart = false;
+  rejectModel = false;
+  dropStartEvent = false;
+  startResponse = transcriptionReady = runtimeReady = undefined;
   trayRequest = false;
   trayResponse = undefined;
   stopCalls = 0;
@@ -159,7 +280,10 @@ beforeEach(() => {
   modelReady = Promise.resolve(true);
   initialState = Promise.resolve({ is_recording: false });
 });
-afterEach(() => { act(() => root.unmount()); });
+afterEach(() => {
+  act(() => root?.unmount());
+  setSystemTime();
+});
 
 test('record button sends idle microphone mute with selected devices; live changes are independent', async () => {
   devices.micDevice = 'Fixture (input)';
@@ -177,10 +301,168 @@ test('record button sends idle microphone mute with selected devices; live chang
   await click('Unmute microphone');
   expect(changes).toEqual(['set_system_audio_muted:true', 'set_microphone_muted:false']);
   expect(button('Unmute output')['aria-pressed']).toBe(true);
-  await act(async () => emit('recording-stopped'));
-  await act(async () => finishStop());
+  setSystemTime(Date.now() + 3000);
+  await click('Stop recording');
+  expect(discard).toHaveBeenCalledWith('fixture-folder');
+  expect(state.status).toBe(RecordingStatus.IDLE);
   await click('Start recording');
-  expect(starts[1].initialMutes).toEqual({ microphone: false, system: false });
+  expect(starts.map(s => s.initialMutes)).toEqual([
+    { microphone: true, system: false }, { microphone: false, system: false },
+  ]);
+});
+
+test('a short discard returns to the dashboard and allows same-page tray retry', async () => {
+  await mount();
+  await click('Start recording');
+  setSystemTime(Date.now() + 3000);
+  await act(async () => nativeStop());
+  expect(discard).toHaveBeenCalledTimes(1);
+  expect(message).toHaveBeenCalledTimes(1);
+  expect(router.push).not.toHaveBeenCalled();
+  expect(state.status).toBe(RecordingStatus.IDLE);
+  const dashboard = JSON.stringify(root.toJSON()).includes('Ready dashboard');
+  await trayStart();
+  expect({ dashboard, attempts: starts.length }).toEqual({ dashboard: true, attempts: 2 });
+  expect(state.isRecording).toBe(true);
+});
+
+test('cleanup of a discarded take cannot swallow a fast retry and its Stop', async () => {
+  await mount();
+  let release!: () => void;
+  discard.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  await click('Start recording');
+  setSystemTime(Date.now() + 3000);
+  await act(async () => nativeStop('first'));
+  await trayStart();
+  setSystemTime(Date.now() + 2000);
+  await act(async () => nativeStop('second'));
+  await act(async () => release());
+  expect(discard.mock.calls).toEqual([['first'], ['second']]);
+  expect(state.status).toBe(RecordingStatus.IDLE);
+});
+
+test('leaving during a delayed preflight cancels it, even on returning to the recorder', async () => {
+  await mount();
+  let release!: () => void;
+  modelReady = new Promise(resolve => { release = () => resolve(true); });
+  await trayStart();
+  expect(state.status).toBe(RecordingStatus.STARTING);
+  await arrive('/settings');
+  await arrive('/');
+  await act(async () => release());
+  expect(starts).toHaveLength(0);
+  expect(button('Start recording').disabled).toBe(false);
+  await click('Start recording');
+  expect(starts).toHaveLength(1);
+});
+
+test('an abandoned runtime check cannot report failure over a successful retry', async () => {
+  await mount();
+  let reject!: (error: Error) => void;
+  runtimeReady = new Promise((_, fail) => { reject = fail; });
+  await autoStart();
+  await click('New recording');
+  runtimeReady = undefined;
+  await click('Start recording');
+  await act(async () => reject(new Error('previous runtime check')));
+  expect(error).not.toHaveBeenCalled();
+  expect(state.status).toBe(RecordingStatus.RECORDING);
+  expect(automatedRecording()).toBeNull();
+});
+
+test('a native Start reply delayed past Stop cannot recreate the session or its automated owner', async () => {
+  await mount();
+  let release!: () => void;
+  startResponse = new Promise(resolve => { release = resolve; });
+  await autoStart();
+  expect(state.isRecording).toBe(true);
+  expect(automatedRecording()).toEqual(call);
+  setSystemTime(Date.now() + 2000);
+  await drainStop(() => nativeStop());
+  expect(discard).toHaveBeenCalledTimes(1);
+  expect(automatedRecording()).toBeNull();
+  expect(session.has('recording_started_at')).toBe(false);
+  expect(state.status).toBe(RecordingStatus.IDLE);
+  startResponse = undefined;
+  await trayStart();
+  const secondStart = session.get('recording_started_at');
+  setSystemTime(Date.now() + 1000);
+  await act(async () => release());
+  expect(starts).toHaveLength(2);
+  expect(automatedRecording()).toBeNull();
+  expect(session.get('recording_started_at')).toBe(secondStart);
+  expect(state.status).toBe(RecordingStatus.RECORDING);
+});
+
+test('native success still presents a live, stoppable recorder if the started event failed', async () => {
+  await mount();
+  dropStartEvent = true;
+  await click('Mute output');
+  await click('Start recording');
+  expect(state.status).toBe(RecordingStatus.RECORDING);
+  expect(button('Stop recording').disabled).toBe(false);
+  expect(button('Unmute output')['aria-pressed']).toBe(true);
+  setSystemTime(Date.now() + 2000);
+  await click('Stop recording');
+  expect(discard).toHaveBeenCalledTimes(1);
+});
+
+test('a started event trailing command success cannot undo a subsequent live mute', async () => {
+  await mount();
+  dropStartEvent = true;
+  await trayStart();
+  await click('Mute output');
+  await act(async () => emit('recording-started', { is_microphone_muted: false, is_system_audio_muted: false }));
+  expect(state.isSystemAudioMuted).toBe(true);
+});
+
+test('a mount read recovering a live native session invalidates a concurrent Start preflight', async () => {
+  let recoverLive!: () => void;
+  initialState = new Promise(resolve => { recoverLive = () => resolve({ is_recording: true }); });
+  let ready!: () => void;
+  modelReady = new Promise(resolve => { ready = () => resolve(true); });
+  await mount();
+  await directStart();
+  await act(async () => recoverLive());
+  await act(async () => ready());
+  expect(starts).toHaveLength(0);
+  expect(button('Stop recording').disabled).toBe(false);
+});
+
+test('a rejected native model preflight cannot run a delayed Stop over the retry', async () => {
+  await mount();
+  let finish!: () => void;
+  transcriptionReady = new Promise(resolve => { finish = resolve; });
+  rejectModel = true;
+  await click('Start recording');
+  expect(error).toHaveBeenCalledWith('', { description: validationError.userMessage, duration: 5000 });
+  expect(state.status).toBe(RecordingStatus.ERROR);
+  rejectModel = false;
+  await trayStart();
+  expect(state.status).toBe(RecordingStatus.RECORDING);
+  await drainStop(() => {
+    // Tauri may deliver a validation toast even later than its IPC rejection.
+    emit('transcription-error', validationError);
+    finish();
+  });
+  expect({ status: state.status, flushed: flush.mock.calls.length }).toEqual({
+    status: RecordingStatus.RECORDING, flushed: 0,
+  });
+  expect(starts).toHaveLength(2);
+});
+
+test('native fatal Stop still reports the error and finalizes exactly once', async () => {
+  await mount();
+  await trayStart();
+  setSystemTime(Date.now() + 15_000);
+  await drainStop(() => {
+    emit('recording-error', 'fixture capture failed');
+    nativeStop();
+  });
+  expect(error).toHaveBeenCalledWith('fixture capture failed', { duration: 10000 });
+  expect(flush).toHaveBeenCalledTimes(1);
+  expect(saves).toEqual(['fixture-folder']);
+  expect(nextRoute()).toBe('/meeting-details?id=saved&source=recording');
 });
 
 test('tray start locks both idle lanes during model load and preserves output mute from the start event', async () => {
@@ -201,22 +483,21 @@ test('tray start locks both idle lanes during model load and preserves output mu
   expect(starts).toHaveLength(1);
   expect(stopCalls).toBe(0);
   expect(router.push).not.toHaveBeenCalled();
-  expect(session.has(AUTO_START_KEY)).toBe(false);
+  expect(session.has('autoStartRecording')).toBe(false);
 });
 
-test('the main shell drains a startup tray click on /home, routes once and consumes it once', async () => {
-  window.location.pathname = '/home';
+test('the main shell drains a startup tray click on /groups, routes once and consumes it once', async () => {
+  window.location.pathname = '/groups';
   trayRequest = true;
   await act(async () => { root = create(shell(false)); });
   await act(async () => emit('request-recording-start'));
-  expect(router.push.mock.calls).toEqual([['/']]);
+  expect(router.push).toHaveBeenCalledTimes(1);
   expect(starts).toHaveLength(0);
-  expect(session.has(AUTO_START_KEY)).toBe(false);
-  window.location.pathname = '/';
-  await act(async () => root.update(shell(true)));
+  expect(session.has('autoStartRecording')).toBe(false);
+  await arrive(nextRoute());
   expect(starts.map(start => start.initialMutes)).toEqual([{ microphone: false, system: false }]);
-  await act(async () => emit('recording-stopped'));
-  await act(async () => finishStop());
+  setSystemTime(Date.now() + 2000);
+  await act(async () => nativeStop());
   await act(async () => root.update(shell(false)));
   await act(async () => root.update(shell(true)));
   expect(starts).toHaveLength(1);
@@ -232,15 +513,125 @@ test('tray Start while the recorder page is loading waits for its listener witho
 });
 
 test('navigating elsewhere cancels an unconsumed tray handoff before a later visit to /', async () => {
-  window.location.pathname = '/home';
+  window.location.pathname = '/meetings';
   await act(async () => { root = create(shell(false)); });
   await trayStart();
-  expect(router.push).toHaveBeenCalledWith('/');
+  expect(router.push).toHaveBeenCalledTimes(1);
+  const abandoned = nextRoute();
   window.location.pathname = '/settings';
   await act(async () => root.update(shell(false)));
-  window.location.pathname = '/';
-  await act(async () => root.update(shell(true)));
+  await arrive(abandoned);
   expect(starts).toHaveLength(0);
+});
+
+test('a detected call that expires before arrival cannot launch as an unowned user recording', async () => {
+  window.location.pathname = '/settings';
+  await act(async () => { root = create(shell(false)); });
+  await autoStart();
+  setSystemTime(Date.now() + 65_000);
+  await arrive(nextRoute());
+  expect(automatedRecording()).toBeNull();
+  expect(starts).toHaveLength(0);
+});
+
+test('the real sidebar New recording button cancels an abandoned automatic launch', async () => {
+  window.location.pathname = '/settings';
+  await act(async () => { root = create(shell(false)); });
+  await autoStart();
+  const abandoned = nextRoute();
+  const delayedCheck = prepareRecordingLaunch(router.push, { call, signal: new AbortController().signal });
+  await click('New recording');
+  delayedCheck();
+  expect(nextRoute()).toBe('/');
+  await arrive(abandoned); // A late completion of the original navigation.
+  expect(starts).toHaveLength(0);
+  await click('Start recording');
+  expect(automatedRecording()).toBeNull();
+  expect(starts).toHaveLength(1);
+});
+
+test('New recording on the recorder cancels a delayed tray claim and an automatic preflight', async () => {
+  await mount();
+  let releaseTray!: () => void;
+  trayResponse = new Promise(resolve => { releaseTray = resolve; });
+  await trayStart();
+  await click('New recording');
+  await act(async () => releaseTray());
+  expect(starts).toHaveLength(0);
+
+  let releaseModel!: () => void;
+  modelReady = new Promise(resolve => { releaseModel = () => resolve(true); });
+  await autoStart();
+  expect(state.status).toBe(RecordingStatus.STARTING);
+  await click('New recording');
+  await act(async () => releaseModel());
+  expect(starts).toHaveLength(0);
+  expect(button('Start recording').disabled).toBe(false);
+});
+
+test('a tray claim that took over a minute cannot start recording on return', async () => {
+  await mount();
+  let release!: () => void;
+  trayResponse = new Promise(resolve => { release = resolve; });
+  await trayStart();
+  setSystemTime(Date.now() + 61_000);
+  await act(async () => release());
+  expect(starts).toHaveLength(0);
+});
+
+test('an interrupted command start cannot replay on an unrelated visit', async () => {
+  window.location.pathname = '/contacts';
+  await act(async () => { root = create(shell(false)); });
+  launchRecording(router.push);
+  await arrive('/settings');
+  await arrive('/');
+  expect(starts).toHaveLength(0);
+});
+
+test('a plain recorder visit cannot claim another navigation, old session flags or an unowned event', async () => {
+  window.location.pathname = '/settings';
+  await act(async () => { root = create(shell(false)); });
+  launchRecording(router.push);
+  session.set('autoStartRecording', 'true');
+  session.set('labsAutoStartPending', JSON.stringify({ ...call, at: Date.now() }));
+  session.set('labsAutoRecordingProcess', JSON.stringify(call));
+  await arrive('/');
+  await act(async () => { window.dispatchEvent(new Event(START_RECORDING_EVENT)); });
+  expect(starts).toHaveLength(0);
+  await directStart();
+  expect(starts).toHaveLength(1);
+  expect(automatedRecording()).toBeNull();
+});
+
+test('an expired or ended call cannot begin capture after slow model preparation', async () => {
+  await mount();
+  for (const expired of [true, false]) {
+    let release!: () => void;
+    modelReady = new Promise(resolve => { release = () => resolve(true); });
+    const callLifetime = new AbortController();
+    await autoStart(callLifetime.signal);
+    expect(state.status).toBe(RecordingStatus.STARTING);
+    if (expired) setSystemTime(Date.now() + 61_000);
+    else callLifetime.abort();
+    await act(async () => release());
+    expect(starts).toHaveLength(0);
+    expect(button('Start recording').disabled).toBe(false);
+    expect(automatedRecording()).toBeNull();
+  }
+});
+
+test('a group launch crosses routes once with the requested title and no automation owner', async () => {
+  window.location.pathname = '/groups';
+  await act(async () => { root = create(shell(false)); });
+  launchRecording(router.push, { group: { id: 'fixture', name: 'Fixture group' } });
+  const href = nextRoute();
+  await arrive(href);
+  expect(automatedRecording()).toBeNull();
+  setSystemTime(Date.now() + 3000);
+  await act(async () => nativeStop());
+  await arrive('/meetings');
+  await arrive(href);
+  expect(starts.map(start => start.meetingName)).toEqual(['Fixture group']);
 });
 
 test('tray retry after missing model and native validation failure retains both mutes', async () => {
@@ -262,15 +653,18 @@ test('tray retry after missing model and native validation failure retains both 
   expect(button('Stop recording').disabled).toBe(false);
 });
 
-test('a tray request during Stop is consumed and never starts on a subsequent ready render', async () => {
+test('tray and detection checks during Stop cannot start on a subsequent ready render', async () => {
   await mount();
   await click('Start recording');
+  setSystemTime(Date.now() + 2000);
   await act(async () => emit('recording-stopped'));
   let finishTake!: () => void;
   trayResponse = new Promise(resolve => { finishTake = resolve; });
   await trayStart();
-  await act(async () => finishStop());
+  const detected = prepareRecordingLaunch(router.push, { call, signal: new AbortController().signal });
+  await act(async () => emit('recording-stop-complete', { folder_path: 'fixture', call_api: true }));
   await act(async () => finishTake());
+  await act(async () => detected());
   expect(starts).toHaveLength(1);
   expect(trayRequest).toBe(false);
   expect(button('Start recording').disabled).toBe(false);
@@ -281,8 +675,7 @@ test('failed automated start keeps both idle choices for retry without claiming 
   await click('Mute output');
   await click('Mute microphone');
   failStart = true;
-  markAutomatedStart(call);
-  await directStart();
+  await autoStart();
   expect(error).toHaveBeenCalledTimes(1);
   expect(automatedRecording()).toBeNull();
   expect(button('Unmute microphone').disabled).toBe(false);
@@ -307,9 +700,10 @@ test('a malformed device choice reaches native validation instead of selecting t
 });
 
 test('cold automatic start has no idle choices and takes ownership on success', async () => {
-  markAutomatedStart(call);
-  session.set(AUTO_START_KEY, 'true');
-  await mount();
+  window.location.pathname = '/meetings';
+  await act(async () => { root = create(shell(false)); });
+  await autoStart();
+  await arrive(nextRoute());
   expect(starts).toEqual([{
     micDeviceName: null, systemDeviceName: null, meetingName: 'fixture',
     initialMutes: { microphone: false, system: false },
@@ -383,11 +777,8 @@ test('a Settings choice survives navigation; Start waits for the last scope and 
   await act(async () => choice.setOnlyApps(true));
   await act(async () => choice.addApp(fixtureApp));
   window.location.pathname = '/settings';
-  const navigate = mock((_href: string) => {});
-  launchRecording(navigate);
-  expect(navigate).toHaveBeenCalledWith('/');
-  window.location.pathname = '/';
-  await act(async () => root.update(<RecordingStateProvider><Recorder /></RecordingStateProvider>));
+  launchRecording(router.push);
+  await arrive(nextRoute());
   expect(capturedScopes).toEqual([]);
   const gain = patchRecordingPreferences({ system_gain: 1.5 });
   await act(async () => release());
@@ -400,7 +791,7 @@ test('a Settings choice survives navigation; Start waits for the last scope and 
 
 test('a failed restricted choice blocks capture until successfully stored', async () => {
   prefs.per_app_targets = [fixtureApp];
-  await act(async () => { root = create(<RecordingStateProvider><Picker /><Recorder /></RecordingStateProvider>); });
+  await act(async () => { root = create(shell(true, true)); });
   let reject!: (error: Error) => void;
   saveReady = new Promise((_, fail) => { reject = fail; });
   await act(async () => choice.setOnlyApps(true));

@@ -1,55 +1,65 @@
 /**
  * Starts and stops a recording from anywhere in the app. The recorder page
- * owns both sequences, so from another page these open the recorder with a
- * flag it picks up on arrival; on the recorder they act right away.
+ * owns both sequences. Navigation alone must never authorize capture.
  */
-import { writePendingGroup, type PendingGroup } from '@/lib/groups';
+import type { PendingGroup } from '@/lib/groups';
+import type { AutomatedCall } from '@/lib/meeting-automation';
 
-export const AUTO_START_KEY = 'autoStartRecording';
 export const START_RECORDING_EVENT = 'start-recording-from-sidebar';
 export const STOP_REQUEST_KEY = 'af-stop-requested';
 export const STOP_RECORDING_EVENT = 'af-stop-recording';
 
-// A tray click can arrive while `/` is already in the address bar but its
-// recorder hasn't mounted. Hand it off once within this shell, never on reload.
-let trayStartAt: number | null = null;
-const TRAY_START_TTL = 60_000;
+type StartOptions = { group?: PendingGroup | null } | { tray: true } | { call: AutomatedCall; signal: AbortSignal };
+export type RecordingLaunch = StartOptions & { token: string | null; requestedAt: number };
 
-export function cancelTrayStart() {
-  trayStartAt = null;
+// One request, including its ownership, lives only in the current WebView.
+// A routed Start must arrive on its own navigation, not a later visit to `/`.
+let pending: RecordingLaunch | null = null;
+let revision = 0;
+
+export function cancelRecordingLaunch() {
+  revision++;
+  pending = null;
 }
 
-export function takeTrayStart() {
-  const at = trayStartAt;
-  cancelTrayStart();
-  return at !== null && performance.now() - at < TRAY_START_TTL;
+export function launchIsCurrent(request: RecordingLaunch) {
+  const age = Date.now() - request.requestedAt;
+  return age >= 0 && age < 60_000 && !('signal' in request && request.signal.aborted);
 }
 
-export function launchRecording(navigate: (href: string) => void, options: { group?: PendingGroup | null; tray?: boolean } = {}) {
-  if (options.group !== undefined) writePendingGroup(options.group);
-  if (options.tray) {
-    if (trayStartAt !== null && performance.now() - trayStartAt < TRAY_START_TTL) return;
-    trayStartAt = performance.now();
-  }
-  if (window.location.pathname === '/') {
-    window.dispatchEvent(new CustomEvent(START_RECORDING_EVENT));
-    return;
-  }
-  if (options.tray) {
+export function takeRecordingLaunch() {
+  const request = pending;
+  pending = null;
+  if (!request || !launchIsCurrent(request) || window.location.pathname !== '/') return null;
+  if (request.token && new URLSearchParams(window.location.search).get('startRecording') !== request.token) return null;
+  return request;
+}
+
+// Tray and detection await native checks. Start the lifetime before that IPC:
+// a later action, route change or expiry must also invalidate a delayed reply.
+export function prepareRecordingLaunch(navigate: (href: string) => void, options: StartOptions) {
+  const atRequest = revision;
+  const origin = window.location.href;
+  const requestedAt = Date.now();
+  const token = window.location.pathname === '/' ? null : `${requestedAt}-${atRequest}`;
+  const request = { ...options, token, requestedAt };
+  return () => {
+    if (atRequest !== revision || origin !== window.location.href || !launchIsCurrent(request)) return;
+    if ('tray' in options && pending && 'tray' in pending && launchIsCurrent(pending)) return;
+    revision++;
+    pending = request;
     try {
-      navigate('/');
+      if (token) navigate(`/?startRecording=${token}`);
+      else window.dispatchEvent(new Event(START_RECORDING_EVENT));
     } catch (error) {
-      cancelTrayStart();
+      cancelRecordingLaunch();
       throw error;
     }
-    return;
-  }
-  try {
-    sessionStorage.setItem(AUTO_START_KEY, 'true');
-  } catch {
-    // Without storage the recorder opens and waits for the button.
-  }
-  navigate('/');
+  };
+}
+
+export function launchRecording(navigate: (href: string) => void, options: StartOptions = {}) {
+  prepareRecordingLaunch(navigate, options)();
 }
 
 /** Stop and save, the same way the record card's Stop button does. */

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { transcriptionRuntimeMessage } from '@/lib/transcription-runtime';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranscripts } from '@/contexts/TranscriptContext';
@@ -7,10 +7,10 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { recordingService, type InitialMutes } from '@/services/recordingService';
 import { configService } from '@/services/configService';
-import { readPendingGroup } from '@/lib/groups';
+import { readPendingGroup, writePendingGroup } from '@/lib/groups';
 import { automaticTitle, beginLiveSession } from '@/lib/live-session';
-import { AUTO_START_KEY, START_RECORDING_EVENT, takeTrayStart } from '@/lib/recording-launch';
-import { beginAutomatedRecording, endAutomatedRecording, takeAutomatedStart } from '@/lib/meeting-automation';
+import { launchIsCurrent, START_RECORDING_EVENT, takeRecordingLaunch, type RecordingLaunch } from '@/lib/recording-launch';
+import { beginAutomatedRecording, endAutomatedRecording } from '@/lib/meeting-automation';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import { toast } from 'sonner';
@@ -19,7 +19,6 @@ import { waitForAppAudioChoice } from '@/hooks/useAppAudio';
 
 interface UseRecordingStartReturn {
   handleRecordingStart: () => Promise<void>;
-  isAutoStarting: boolean;
   idleMutes: InitialMutes;
   toggleIdleMute: (source: keyof InitialMutes) => void;
 }
@@ -37,18 +36,13 @@ type StartSource = 'home_page' | 'sidebar_auto' | 'sidebar_direct' | 'tray';
  * one is chosen, otherwise the day and time slot.
  */
 export function useRecordingStart(
-  isRecording: boolean,
-  setIsRecording: (value: boolean) => void,
   showModal?: (name: 'modelSelector', message?: string) => void
 ): UseRecordingStartReturn {
-  const [isAutoStarting, setIsAutoStarting] = useState(false);
-  const starting = useRef(false);
-  const runtimeErrorRef = useRef<string | null>(null);
-
   const { clearTranscripts, setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive, meetings } = useSidebar();
   const { selectedDevices, ensureLanguageReady } = useConfig();
-  const { setStatus, status, isRecording: live } = useRecordingState();
+  const { setStatus, claimStart, cancelPreflight, isRecording: live } = useRecordingState();
+  useEffect(() => cancelPreflight, [cancelPreflight]);
 
   // All launch routes use this recorder's choices. Keep them for a failed
   // attempt; once native capture starts, live mute state belongs to Rust.
@@ -62,7 +56,6 @@ export function useRecordingStart(
 
   const markRecordingStarted = useCallback((requestedAt: number) => {
     try {
-      sessionStorage.setItem('recording_started_at', String(Date.now()));
       sessionStorage.setItem('recording_start_fallback_at', String(requestedAt));
     } catch {
       /* ignore */
@@ -71,8 +64,7 @@ export function useRecordingStart(
 
   // Cold auto-start can precede ConfigProvider hydration. Read the persisted
   // provider like the native start path, in parallel with the runtime check.
-  const prefetchSttModel = useCallback(async (): Promise<boolean> => {
-    runtimeErrorRef.current = null;
+  const prefetchSttModel = useCallback(async (isCurrent: () => boolean) => {
     let transcriptModelConfig;
     try {
       [transcriptModelConfig] = await Promise.all([
@@ -81,10 +73,9 @@ export function useRecordingStart(
       ]);
     } catch (error) {
       const message = transcriptionRuntimeMessage(error) || 'Could not check transcription settings or runtime. Try starting again.';
-      runtimeErrorRef.current = message;
-      toast.error('Speech recognition unavailable', { description: message });
-      return false;
+      return { title: 'Speech recognition unavailable', message };
     }
+    if (!isCurrent()) return false;
     const provider = (transcriptModelConfig?.provider || 'parakeet').toLowerCase();
     const preferParakeet = provider === 'parakeet' || provider.includes('parakeet');
 
@@ -105,7 +96,7 @@ export function useRecordingStart(
                 (typeof m?.status === 'object' && m.status && 'Available' in m.status),
             ) ||
             models[0];
-          if (ready?.name) {
+          if (ready?.name && isCurrent()) {
             await invoke('parakeet_load_model', { modelName: ready.name });
           }
         }
@@ -116,15 +107,17 @@ export function useRecordingStart(
       try {
         await ensureLanguageReady();
       } catch {
-        runtimeErrorRef.current = 'Could not apply the transcription language. Check Settings → Transcription and try again.';
-        toast.error('Whisper language unavailable', { description: runtimeErrorRef.current });
-        return false;
+        return {
+          title: 'Whisper language unavailable',
+          message: 'Could not apply the transcription language. Check Settings → Transcription and try again.',
+        };
       }
+      if (!isCurrent()) return false;
       await invoke('whisper_init');
       const hasModels = await invoke<boolean>('whisper_has_available_models');
       if (!hasModels) return false;
       const alreadyLoaded = await invoke<boolean>('whisper_is_model_loaded');
-      if (!alreadyLoaded) {
+      if (!alreadyLoaded && isCurrent()) {
         const modelName = transcriptModelConfig?.model || 'large-v3';
         await invoke('whisper_load_model', { modelName });
       }
@@ -153,12 +146,10 @@ export function useRecordingStart(
   }, []);
 
   /** Says why recording can't start yet, and offers the model setup when that's the reason. */
-  const reportModelNotReady = useCallback(async (source: StartSource) => {
-    if (runtimeErrorRef.current) {
-      setStatus(RecordingStatus.ERROR, runtimeErrorRef.current);
-      return;
-    }
-    if (await checkIfModelDownloading()) {
+  const reportModelNotReady = useCallback(async (source: StartSource, isCurrent: () => boolean) => {
+    const downloading = await checkIfModelDownloading();
+    if (!isCurrent()) return;
+    if (downloading) {
       toast.info('Model download in progress', {
         description: 'Recording can start once the transcription model finishes downloading.',
         duration: 5000,
@@ -176,59 +167,74 @@ export function useRecordingStart(
   }, [checkIfModelDownloading, setStatus, showModal]);
 
   /** The one start sequence. Returns false when recording did not start. */
-  const startRecording = useCallback(async (source: StartSource): Promise<boolean> => {
-    // A detected call asked for this start (Labs meeting automation). A start
-    // from the record button is the user's own and is never stopped for them.
-    const automated = takeAutomatedStart();
-    // Claim the attempt synchronously: a tray event and a click can arrive
-    // before React commits STARTING, including while stopping the idle meter.
-    if (starting.current || live || isRecording ||
-        (status !== RecordingStatus.IDLE && status !== RecordingStatus.ERROR)) return false;
-    starting.current = true;
-    if (source !== 'home_page') setIsAutoStarting(true);
-    const call = source === 'home_page' || source === 'tray' ? null : automated;
-
+  const startRecording = useCallback(async (request?: RecordingLaunch): Promise<boolean> => {
+    const attempt = claimStart();
+    if (!attempt) return false;
+    const source: StartSource = !request ? 'home_page' : 'tray' in request ? 'tray'
+      : request.token ? 'sidebar_auto' : 'sidebar_direct';
+    const call = request && 'call' in request ? request.call : null;
+    const preparing = () => {
+      if (!attempt.isCurrent()) return false;
+      if (!request || launchIsCurrent(request)) return true;
+      cancelPreflight();
+      return false;
+    };
     try {
+      if (request && 'group' in request && request.group !== undefined) writePendingGroup(request.group);
       setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
       await invoke('stop_audio_level_monitoring').catch(() => undefined);
-      if (!await prefetchSttModel()) {
-        await reportModelNotReady(source);
+      if (!preparing()) return false;
+      const ready = await prefetchSttModel(preparing);
+      if (!preparing()) return false;
+      if (typeof ready === 'object') {
+        setStatus(RecordingStatus.ERROR, ready.message);
+        toast.error(ready.title, { description: ready.message });
+        return false;
+      }
+      if (!ready) {
+        await reportModelNotReady(source, preparing);
         return false;
       }
       await waitForAppAudioChoice();
+      if (!preparing()) return false;
       const startedAt = Date.now();
       const group = readPendingGroup();
       const title = automaticTitle(new Date(startedAt), group?.name, meetings.map((meeting) => meeting.title));
       setMeetingTitle(title);
       setStatus(RecordingStatus.STARTING, 'Starting audio capture…');
 
+      // The provider owns this callback until native success or Stop, even if
+      // the user navigates away before the command returns.
+      attempt.onStarted = () => {
+        beginLiveSession(title, startedAt);
+        clearTranscripts();
+        setIsMeetingActive(true);
+        markRecordingStarted(startedAt);
+        Analytics.trackButtonClick('start_recording', source);
+        if (call) {
+          beginAutomatedRecording(call);
+          toast(`Recording your ${call.app} call`, {
+            description: 'Meeting automation started it, and stops and saves it when the call ends.',
+            duration: 10000,
+            action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
+          });
+        } else {
+          // An interrupted previous session may still have an active owner.
+          endAutomatedRecording();
+        }
+        void showRecordingNotification();
+      };
       await recordingService.startRecordingWithDevices(
         selectedDevices?.micDevice ?? null,
         selectedDevices?.systemDevice ?? null,
         title,
         idleMutes
       );
-
-      // RECORDING status itself arrives from Rust via RecordingStateContext.
-      beginLiveSession(title, startedAt);
-      setIsRecording(true);
-      clearTranscripts();
-      setIsMeetingActive(true);
-      markRecordingStarted(startedAt);
-      Analytics.trackButtonClick('start_recording', source);
-      if (call) {
-        beginAutomatedRecording(call);
-        toast(`Recording your ${call.app} call`, {
-          description: 'Meeting automation started it, and stops and saves it when the call ends.',
-          duration: 10000,
-          action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
-        });
-      }
-      await showRecordingNotification();
+      attempt.confirmStarted(idleMutes);
       return true;
     } catch (error) {
+      if (!attempt.isCurrent()) return false;
       console.error('Failed to start recording:', error);
-      setIsRecording(false);
       const runtimeMessage = transcriptionRuntimeMessage(error);
       if (runtimeMessage) {
         setStatus(RecordingStatus.ERROR, runtimeMessage);
@@ -241,13 +247,11 @@ export function useRecordingStart(
       Analytics.trackButtonClick('start_recording_error', source);
       return false;
     } finally {
-      starting.current = false;
-      setIsAutoStarting(false);
+      attempt.release();
     }
   }, [
-    isRecording,
-    live,
-    status,
+    claimStart,
+    cancelPreflight,
     prefetchSttModel,
     reportModelNotReady,
     meetings,
@@ -255,7 +259,6 @@ export function useRecordingStart(
     setStatus,
     selectedDevices,
     idleMutes,
-    setIsRecording,
     clearTranscripts,
     setIsMeetingActive,
     markRecordingStarted,
@@ -263,34 +266,29 @@ export function useRecordingStart(
 
   // Record button on this page.
   const handleRecordingStart = useCallback(async () => {
-    await startRecording('home_page');
+    await startRecording();
   }, [startRecording]);
 
-  // Consume each request once, even when the recorder is already busy.
+  // A wakeup and mounting on the destination can coincide. Both must claim
+  // the same single-use request; an event on its own never starts capture.
   useEffect(() => {
-    const tray = takeTrayStart();
-    let shouldAutoStart = false;
-    try {
-      shouldAutoStart = sessionStorage.getItem(AUTO_START_KEY) === 'true';
-      if (shouldAutoStart) sessionStorage.removeItem(AUTO_START_KEY);
-    } catch {
-      shouldAutoStart = false;
-    }
-    if (tray || shouldAutoStart) void startRecording(tray ? 'tray' : 'sidebar_auto');
-  }, [startRecording]);
-
-  // Tray, detected meetings, and start buttons elsewhere on this page.
-  useEffect(() => {
-    const handleDirectStart = () => {
-      void startRecording(takeTrayStart() ? 'tray' : 'sidebar_direct');
+    let disposed = false;
+    const receive = () => {
+      if (disposed) return;
+      const request = takeRecordingLaunch();
+      if (request) void startRecording(request);
     };
-    window.addEventListener(START_RECORDING_EVENT, handleDirectStart);
-    return () => window.removeEventListener(START_RECORDING_EVENT, handleDirectStart);
+    window.addEventListener(START_RECORDING_EVENT, receive);
+    // StrictMode may dispose the first mount before it owns preparation.
+    queueMicrotask(receive);
+    return () => {
+      disposed = true;
+      window.removeEventListener(START_RECORDING_EVENT, receive);
+    };
   }, [startRecording]);
 
   return {
     handleRecordingStart,
-    isAutoStarting,
     idleMutes,
     toggleIdleMute,
   };

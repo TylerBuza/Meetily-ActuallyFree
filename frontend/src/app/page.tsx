@@ -21,7 +21,6 @@ import { LiveSession } from '@/components/recording/LiveSession';
 import Analytics from '@/lib/analytics';
 import { SettingsModals } from './_components/SettingsModal';
 import { useModalState } from '@/hooks/useModalState';
-import { useRecordingStateSync } from '@/hooks/useRecordingStateSync';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
@@ -29,19 +28,17 @@ import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { indexedDBService } from '@/services/indexedDBService';
 
 export default function Home() {
-  const [isRecording, setIsRecordingState] = useState(false);
   const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
 
   const { transcriptModelConfig, selectedDevices } = useConfig();
   const recordingState = useRecordingState();
-  const { status, isStopping, isProcessing } = recordingState;
+  const { isRecording, status, isStopping, isProcessing } = recordingState;
 
   const { hasMicrophone } = usePermissionCheck();
-  const { setIsMeetingActive, refetchMeetings } = useSidebar();
+  const { refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
-  const { isRecordingDisabled, setIsRecordingDisabled } = useRecordingStateSync(isRecording, setIsRecordingState, setIsMeetingActive);
-  const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart(isRecording, setIsRecordingState, showModal);
-  const { handleRecordingStop, setIsStopping } = useRecordingStop(setIsRecordingState, setIsRecordingDisabled);
+  const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart(showModal);
+  const { handleRecordingStop, setIsStopping } = useRecordingStop();
 
   const {
     recoverableMeetings,
@@ -114,7 +111,7 @@ export default function Home() {
     status === RecordingStatus.PROCESSING_TRANSCRIPTS ||
     status === RecordingStatus.SAVING ||
     status === RecordingStatus.COMPLETED;
-  const live = recordingState.isRecording || isRecording || isStopping || handingOff;
+  const live = isRecording || isStopping || handingOff;
 
   return (
     <div className="flex h-full flex-col bg-af-panel">
@@ -156,14 +153,13 @@ export default function Home() {
         {(hasMicrophone || isRecording) && !handingOff && (
           <RecordingCardSlot>
             <RecordingControls
-              isRecording={recordingState.isRecording}
+              isRecording={isRecording}
               onRecordingStop={(callApi = true) => handleRecordingStop(callApi)}
               onRecordingStart={handleRecordingStart}
               idleMutes={idleMutes}
               onToggleIdleMute={toggleIdleMute}
               onStopInitiated={() => setIsStopping(true)}
               onTranscriptionError={(message) => showModal('errorAlert', message)}
-              isRecordingDisabled={isRecordingDisabled}
               selectedDevices={selectedDevices}
             />
           </RecordingCardSlot>

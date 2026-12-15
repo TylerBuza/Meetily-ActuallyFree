@@ -41,10 +41,7 @@ interface UseRecordingStopReturn {
  * - Toast notifications for success/error
  * - Window exposure for Rust callbacks
  */
-export function useRecordingStop(
-  setIsRecording: (value: boolean) => void,
-  setIsRecordingDisabled: (value: boolean) => void
-): UseRecordingStopReturn {
+export function useRecordingStop(): UseRecordingStopReturn {
   // USE global state instead
   const recordingState = useRecordingState();
   const {
@@ -104,23 +101,17 @@ export function useRecordingStop(
 
     if (elapsedSecs > 0 && elapsedSecs < MIN_MEETING_SECS) {
       console.log(`Recording too short (${elapsedSecs.toFixed(1)}s) — discarding`);
-      setStatus(RecordingStatus.IDLE);
-      setIsRecording(false);
-      setIsRecordingDisabled(false);
       setIsMeetingActive(false);
       clearTranscripts();
       endLiveSession();
       try {
-        // stop_recording may still be publishing folder_path — brief wait.
-        let folderPath = sessionStorage.getItem('last_recording_folder_path');
-        if (!folderPath) {
-          await new Promise((r) => setTimeout(r, 400));
-          folderPath = sessionStorage.getItem('last_recording_folder_path');
-        }
+        // Stop-complete supplies the folder atomically. Never read a later
+        // take's metadata or hold its stop guard while deleting this one.
+        const folderPath = sessionStorage.getItem('last_recording_folder_path');
         sessionStorage.removeItem('last_recording_folder_path');
         sessionStorage.removeItem('last_recording_meeting_name');
         if (folderPath) {
-          await invoke('discard_recording_folder', { folderPath }).catch((e) =>
+          void invoke('discard_recording_folder', { folderPath }).catch((e) =>
             console.warn('Failed to discard short recording folder:', e),
           );
         }
@@ -133,13 +124,12 @@ export function useRecordingStop(
       });
       Analytics.trackButtonClick('recording_discarded_too_short', 'home_page');
       stopInProgressRef.current = false;
+      setStatus(RecordingStatus.IDLE);
       return;
     }
 
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);
-    setIsRecording(false);
-    setIsRecordingDisabled(true);
     const stopStartTime = Date.now();
 
     try {
@@ -449,20 +439,14 @@ export function useRecordingStop(
       }
 
       setIsMeetingActive(false);
-      // isRecording already set to false at function start
-      setIsRecordingDisabled(false);
     } catch (error) {
       console.error('Error in handleRecordingStop:', error);
       setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Unknown error');
-      // isRecording already set to false at function start
-      setIsRecordingDisabled(false);
     } finally {
       // Always reset the guard flag when done
       stopInProgressRef.current = false;
     }
   }, [
-    setIsRecording,
-    setIsRecordingDisabled,
     setStatus,
     transcriptsRef,
     flushBuffer,

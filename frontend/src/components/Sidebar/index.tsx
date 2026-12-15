@@ -146,7 +146,7 @@ function useStoredGroupBy(): [GroupBy, (next: GroupBy) => void] {
 const Sidebar: React.FC = () => {
   const router = useRouter();
   const pathname = usePathname();
-  const { currentMeeting, setCurrentMeeting, isCollapsed, sidebarWidth, setSidebarWidth, toggleRail, previewSidebar, meetings } =
+  const { currentMeeting, setCurrentMeeting, isCollapsed, sidebarWidth, setSidebarWidth, toggleRail, previewSidebar, meetings, handleRecordingToggle } =
     useSidebar();
   const { isRecording, isPaused } = useRecordingState();
   const elapsed = useRecordingClock();
@@ -268,7 +268,7 @@ const Sidebar: React.FC = () => {
 
   const recordForGroup = (group: { id: string; name: string }) => {
     writePendingGroup(group);
-    router.push('/');
+    handleRecordingToggle();
   };
 
   // Resizable rail.
@@ -405,7 +405,7 @@ const Sidebar: React.FC = () => {
               <RailTip show={!expanded} label="New recording">
                 <button
                   type="button"
-                  onClick={() => router.push('/')}
+                  onClick={handleRecordingToggle}
                   aria-label="New recording"
                   className="flex min-w-0 flex-1 items-center text-sm font-semibold transition-colors hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/60"
                 >

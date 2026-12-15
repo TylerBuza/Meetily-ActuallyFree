@@ -1,8 +1,8 @@
 // Run with: pnpm dlx bun@1.3.10 test tests/lib/meeting-automation.test.ts
-import { beforeEach, describe, test } from 'node:test';
+import { beforeEach, describe, setSystemTime, test } from 'bun:test';
 import assert from 'node:assert/strict';
 
-// The helpers hand off through sessionStorage and announce on window.
+// The active call survives route changes in sessionStorage.
 const store = new Map<string, string>();
 const announced: string[] = [];
 Object.assign(globalThis, {
@@ -11,16 +11,15 @@ Object.assign(globalThis, {
     setItem: (key: string, value: string) => void store.set(key, String(value)),
     removeItem: (key: string) => void store.delete(key),
   },
-  window: { dispatchEvent: (event: Event) => announced.push(event.type) },
+  window: { location: new URL('http://fixture.test/'), dispatchEvent: (event: Event) => announced.push(event.type) },
 });
 
 const {
   automatedRecording,
   beginAutomatedRecording,
   endAutomatedRecording,
-  markAutomatedStart,
-  takeAutomatedStart,
 } = await import('../../src/lib/meeting-automation.ts');
+const { launchRecording, prepareRecordingLaunch, takeRecordingLaunch } = await import('../../src/lib/recording-launch.ts');
 
 const zoom = { app: 'Zoom', process: 'Zoom.exe' };
 
@@ -30,15 +29,23 @@ describe('meeting automation hand-off', () => {
     announced.length = 0;
   });
 
-  test('a start request is taken once, by the next start', () => {
-    markAutomatedStart(zoom);
-    assert.deepEqual(takeAutomatedStart(), zoom);
-    assert.equal(takeAutomatedStart(), null);
+  test('a launch is taken once together with its owner', () => {
+    launchRecording(() => {}, { call: zoom, signal: new AbortController().signal });
+    const request = takeRecordingLaunch();
+    assert.deepEqual(request && 'call' in request && request.call, zoom);
+    assert.equal(takeRecordingLaunch(), null);
   });
 
   test('a stale start request is ignored', () => {
-    store.set('labsAutoStartPending', JSON.stringify({ ...zoom, at: Date.now() - 120_000 }));
-    assert.equal(takeAutomatedStart(), null);
+    const start = prepareRecordingLaunch(() => {}, { call: zoom, signal: new AbortController().signal });
+    try {
+      setSystemTime(Date.now() + 120_000);
+      start();
+    } finally {
+      setSystemTime();
+    }
+    assert.equal(takeRecordingLaunch(), null);
+    assert.deepEqual(announced, []);
   });
 
   test('only the recording automation started is stopped for its call', () => {

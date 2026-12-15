@@ -51,7 +51,6 @@ interface RecordingControlsProps {
   onTranscriptionError?: (message: string) => void;
   /** Called the moment Stop is pressed. */
   onStopInitiated?: () => void;
-  isRecordingDisabled: boolean;
   selectedDevices?: {
     micDevice: string | null;
     systemDevice: string | null;
@@ -95,7 +94,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   onToggleIdleMute,
   onTranscriptionError,
   onStopInitiated,
-  isRecordingDisabled,
   selectedDevices,
 }) => {
   // Pause and mute live in the shared context so the tray and minibar agree.
@@ -121,8 +119,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const pendingGain = useRef<{ which: 'mic' | 'system'; value: number } | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
-  const [startingHere, setStartingHere] = useState(false);
-  const isStarting = startingHere || recordingState.status === RecordingStatus.STARTING;
+  const isStarting = recordingState.status === RecordingStatus.STARTING;
   const [isStopping, setIsStopping] = useState(false);
   const [isPausing, setIsPausing] = useState(false);
   const [isResuming, setIsResuming] = useState(false);
@@ -235,17 +232,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   useEffect(() => {
     if (isStarting) setOpenLane(null);
   }, [isStarting]);
-
-  const handleStartRecording = useCallback(async () => {
-    if (isStarting) return;
-    // Busy for the whole start sequence; loading the model can take a while.
-    setStartingHere(true);
-    try {
-      await onRecordingStart();
-    } finally {
-      setStartingHere(false);
-    }
-  }, [onRecordingStart, isStarting]);
 
   const stopRecordingAction = useCallback(async () => {
     try {
@@ -360,7 +346,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     );
   }, [recordingState.recordingDuration]);
 
-  // Transcription failures end the recording; useModalState shows the message.
+  // useModalState presents structured errors. Native model validation sends
+  // a toast-only error before rejecting Start; only the worker's terminal
+  // error should enter Stop, even if the toast arrives during a later retry.
   useEffect(() => {
     let disposed = false;
     const unsubscribes: Array<() => void> = [];
@@ -376,10 +364,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       onRecordingStop(false);
       onTranscriptionError?.(message);
     }));
-    track(listen<{ error?: string; userMessage?: string } | string>('transcription-error', (event) => {
+    track(listen<{ error?: string; userMessage?: string; actionable?: boolean } | string>('transcription-error', (event) => {
       const payload = event.payload;
       const message = typeof payload === 'object' && payload ? payload.userMessage || payload.error || '' : String(payload);
       Analytics.trackTranscriptionError(message);
+      if (typeof payload === 'object' && payload?.actionable === false) return;
       setIsProcessing(false);
       onRecordingStop(false);
     }));
@@ -412,11 +401,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                   return;
                 }
                 Analytics.trackButtonClick('start_recording', 'recording_controls');
-                void handleStartRecording();
+                void onRecordingStart();
               }}
               disabled={
                 busy ||
-                (!isRecording && isRecordingDisabled) ||
+                (!isRecording && !recordingState.canStart) ||
                 (isRecording && (isStopping || isPausing || isResuming))
               }
               aria-label={isRecording ? 'Stop recording' : 'Start recording'}
