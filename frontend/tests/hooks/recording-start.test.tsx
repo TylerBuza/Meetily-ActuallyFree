@@ -17,6 +17,11 @@ let initialState: Promise<{ is_recording: boolean }>;
 let saveReady: Promise<void>;
 let prefs: any;
 const fixtureApp = { id: 'fixture', executable: 'fixture.exe', name: 'Fixture' };
+const router = { push: mock((_href: string) => {}) };
+let trayRequest = false;
+let trayResponse: Promise<void> | undefined;
+let stopCalls = 0;
+mock.module('next/navigation', () => ({ useRouter: () => router, usePathname: () => window.location.pathname }));
 function emit(name: string, payload: any = {}) {
   events.get(name)?.({ payload });
 }
@@ -29,6 +34,13 @@ mock.module('@tauri-apps/api/event', () => ({
 mock.module('@tauri-apps/api/core', () => ({
   invoke: async (command: string, args: any) => {
     switch (command) {
+      case 'take_tray_recording_start': {
+        const requested = trayRequest;
+        trayRequest = false;
+        await trayResponse;
+        return requested;
+      }
+      case 'stop_recording': stopCalls++; break;
       case 'get_recording_state': {
         // Hold subsequent polls: the first live render must come from Start.
         const snapshot = initialState;
@@ -43,6 +55,7 @@ mock.module('@tauri-apps/api/core', () => ({
         prefs = args.preferences;
         return;
       case 'parakeet_has_available_models': return modelReady;
+      case 'parakeet_get_available_models': return [];
       case 'parakeet_is_model_loaded': return true;
       case 'start_recording_with_devices_and_meeting':
         starts.push(args);
@@ -86,6 +99,7 @@ mock.module('@/components/ui/popover', () => ({
 }));
 
 const { RecordingControls } = await import('../../src/components/RecordingControls');
+const { TrayRecordingStart } = await import('../../src/components/recording/TrayRecordingStart');
 const { RecordingStateProvider, RecordingStatus, useRecordingState } = await import('../../src/contexts/RecordingStateContext');
 const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
 const { useAppAudio } = await import('../../src/hooks/useAppAudio');
@@ -110,12 +124,19 @@ function Recorder() {
     onRecordingStop={() => setActive(false)} isRecordingDisabled={false} />;
 }
 let root: ReactTestRenderer;
+const shell = (recorder: boolean) => (
+  <RecordingStateProvider>{recorder && <Recorder />}<TrayRecordingStart /></RecordingStateProvider>
+);
 async function mount() {
-  await act(async () => { root = create(<RecordingStateProvider><Recorder /></RecordingStateProvider>); });
+  await act(async () => { root = create(shell(true)); });
 }
 const button = (label: string) => root.root.findByProps({ 'aria-label': label }).props;
 const click = (label: string) => act(async () => { button(label).onClick(); });
 const directStart = () => act(async () => { window.dispatchEvent(new Event(START_RECORDING_EVENT)); });
+const trayStart = () => act(async () => {
+  trayRequest = true;
+  emit('request-recording-start');
+});
 const call = { app: 'Fixture', process: 'fixture.exe' };
 beforeEach(() => {
   Object.defineProperty(globalThis, 'window', { configurable: true,
@@ -130,6 +151,10 @@ beforeEach(() => {
   saveReady = Promise.resolve();
   error.mockClear();
   failStart = false;
+  trayRequest = false;
+  trayResponse = undefined;
+  stopCalls = 0;
+  router.push.mockClear();
   devices.micDevice = devices.systemDevice = null;
   modelReady = Promise.resolve(true);
   initialState = Promise.resolve({ is_recording: false });
@@ -163,14 +188,92 @@ test('tray start locks both idle lanes during model load and preserves output mu
   await click('Mute output');
   let ready!: () => void;
   modelReady = new Promise(resolve => { ready = () => resolve(true); });
-  await directStart();
+  await trayStart();
   expect(button('Mute microphone').disabled).toBe(true);
   expect(button('Unmute output').disabled).toBe(true);
+  await trayStart();
   await act(async () => ready());
   expect(starts[0].initialMutes).toEqual({ microphone: false, system: true });
   expect(changes).toEqual([]);
   expect(button('Unmute output')['aria-pressed']).toBe(true);
   expect(button('Mute microphone')['aria-pressed']).toBe(false);
+  await trayStart();
+  expect(starts).toHaveLength(1);
+  expect(stopCalls).toBe(0);
+  expect(router.push).not.toHaveBeenCalled();
+  expect(session.has(AUTO_START_KEY)).toBe(false);
+});
+
+test('the main shell drains a startup tray click on /home, routes once and consumes it once', async () => {
+  window.location.pathname = '/home';
+  trayRequest = true;
+  await act(async () => { root = create(shell(false)); });
+  await act(async () => emit('request-recording-start'));
+  expect(router.push.mock.calls).toEqual([['/']]);
+  expect(starts).toHaveLength(0);
+  expect(session.has(AUTO_START_KEY)).toBe(false);
+  window.location.pathname = '/';
+  await act(async () => root.update(shell(true)));
+  expect(starts.map(start => start.initialMutes)).toEqual([{ microphone: false, system: false }]);
+  await act(async () => emit('recording-stopped'));
+  await act(async () => finishStop());
+  await act(async () => root.update(shell(false)));
+  await act(async () => root.update(shell(true)));
+  expect(starts).toHaveLength(1);
+});
+
+test('tray Start while the recorder page is loading waits for its listener without reloading /', async () => {
+  await act(async () => { root = create(shell(false)); });
+  await trayStart();
+  expect(router.push).not.toHaveBeenCalled();
+  expect(starts).toHaveLength(0);
+  await act(async () => root.update(shell(true)));
+  expect(starts).toHaveLength(1);
+});
+
+test('navigating elsewhere cancels an unconsumed tray handoff before a later visit to /', async () => {
+  window.location.pathname = '/home';
+  await act(async () => { root = create(shell(false)); });
+  await trayStart();
+  expect(router.push).toHaveBeenCalledWith('/');
+  window.location.pathname = '/settings';
+  await act(async () => root.update(shell(false)));
+  window.location.pathname = '/';
+  await act(async () => root.update(shell(true)));
+  expect(starts).toHaveLength(0);
+});
+
+test('tray retry after missing model and native validation failure retains both mutes', async () => {
+  await mount();
+  await click('Mute output');
+  await click('Mute microphone');
+  modelReady = Promise.resolve(false);
+  await trayStart();
+  expect(starts).toHaveLength(0);
+  expect(button('Start recording').disabled).toBe(false);
+  modelReady = Promise.resolve(true);
+  failStart = true;
+  await trayStart();
+  expect(button('Start recording').disabled).toBe(false);
+  expect(button('Unmute output').disabled).toBe(false);
+  failStart = false;
+  await trayStart();
+  expect(starts.map(s => s.initialMutes)).toEqual(Array(2).fill({ microphone: true, system: true }));
+  expect(button('Stop recording').disabled).toBe(false);
+});
+
+test('a tray request during Stop is consumed and never starts on a subsequent ready render', async () => {
+  await mount();
+  await click('Start recording');
+  await act(async () => emit('recording-stopped'));
+  let finishTake!: () => void;
+  trayResponse = new Promise(resolve => { finishTake = resolve; });
+  await trayStart();
+  await act(async () => finishStop());
+  await act(async () => finishTake());
+  expect(starts).toHaveLength(1);
+  expect(trayRequest).toBe(false);
+  expect(button('Start recording').disabled).toBe(false);
 });
 
 test('failed automated start keeps both idle choices for retry without claiming the manual recording', async () => {
@@ -279,11 +382,11 @@ test('a Settings choice survives navigation; Start waits for the last scope and 
   await act(async () => { root = create(<Picker />); });
   await act(async () => choice.setOnlyApps(true));
   await act(async () => choice.addApp(fixtureApp));
-  (window.location as { pathname: string }).pathname = '/settings';
+  window.location.pathname = '/settings';
   const navigate = mock((_href: string) => {});
   launchRecording(navigate);
   expect(navigate).toHaveBeenCalledWith('/');
-  (window.location as { pathname: string }).pathname = '/';
+  window.location.pathname = '/';
   await act(async () => root.update(<RecordingStateProvider><Recorder /></RecordingStateProvider>));
   expect(capturedScopes).toEqual([]);
   const gain = patchRecordingPreferences({ system_gain: 1.5 });

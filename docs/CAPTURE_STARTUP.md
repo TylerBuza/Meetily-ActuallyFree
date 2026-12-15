@@ -29,6 +29,27 @@ IPC to exercise the launch routes, delayed reads, startup lock, failure,
 retry and next recording. These checks do not qualify a physical endpoint,
 OS loopback, installed WebView, model inference or real speech.
 
+### Tray handoff and readiness
+
+At `f9006f6`, the native **Start Recording** menu item reloaded `/`, discarding
+idle mutes even on the recorder. The item is now start-only. `tray.rs` focuses
+the main window and emits `request-recording-start`. `TrayRecordingStart`
+listens after setup and notice acknowledgement, then checks for a pending
+click. Both paths use the single-use `take_tray_recording_start` command.
+The recorder receives the request in place, or after client navigation to
+`/`. Navigating elsewhere or entering a busy state cancels the handoff.
+Native requests and in-memory page handoffs each expire after 60 seconds.
+No tray auto-start flag survives a reload. Stop has its own menu action.
+
+The recorder guards concurrent preflights synchronously. Only a native Start
+holding the engine lifecycle lock owns the disabled tray state. The guard
+refreshes the menu on success and every error path; a revision check on the UI
+thread discards obsolete updates. A rejected frontend preflight needs no
+native cleanup. `tray_start_tests` exercises request expiry, deduplication and
+guard cleanup. `recording-start.test.tsx` exercises the shell listener, route
+handoff, model preparation, failure/retry, both mutes and busy-state clicks
+with mocked IPC. These tests do not exercise an installed OS tray.
+
 ## Saved capture choices
 
 At `5ff89c4`, a synthetic store with `auto_save: false`, chosen-app capture
@@ -79,3 +100,14 @@ the mic and validate the output for all-computer-audio capture. The
 modes. `recording-start.test.tsx` exercises delayed and rejected saves,
 Settings navigation, competing gain updates, overlapping Start actions
 and late live-state responses using simulated IPC.
+
+## Live endpoint changes
+
+In `705ed1a`, `RecordingManager` matches a live device by name and role.
+`AudioStreamManager` drains and replaces only that endpoint, preserving the
+chosen-app tap and its original PIDs. While that tap is active, switching to
+a regular output is rejected. If a switch fails, the manager attempts to
+restore the previous endpoint and reports the error. Failed shutdown or
+rollback triggers fatal Stop/save. `live_reconnect` covers synthetic role
+collisions, scope preservation, rollback and terminal callbacks. Physical
+hotplug and loopback continuity still need hardware qualification.

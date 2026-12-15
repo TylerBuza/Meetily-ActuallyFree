@@ -398,6 +398,8 @@ function handle(cmd: string, args: Args): unknown {
     case 'set_meeting_detection_settings':
       state.meetingDetection = { ...state.meetingDetection, ...args.settings };
       return null;
+    case 'take_tray_recording_start':
+      return false;
     case 'is_recording':
       return false;
     case 'get_recording_state':

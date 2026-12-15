@@ -36,6 +36,7 @@ import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
 import { CHROME_BOOT_SCRIPT } from '@/lib/window-chrome'
 import { RecordingPill } from '@/components/recording/RecordingPill'
+import { TrayRecordingStart } from '@/components/recording/TrayRecordingStart'
 import { GroupEditorHost } from '@/components/groups/GroupEditor'
 import { RecordingNotice } from '@/components/RecordingNotice'
 
@@ -145,7 +146,7 @@ export default function RootLayout({
 }) {
   const pathname = usePathname()
   const router = useRouter()
-  // Tray, notification and meeting-detection starts work from any page.
+  // Notification and meeting-detection starts work from any page.
   const startRecordingAnywhere = useRef<() => void>(() => undefined)
   const isMinibar = (pathname ?? '').startsWith('/minibar')
   const [showOnboarding, setShowOnboarding] = useState(false)
@@ -256,27 +257,6 @@ export default function RootLayout({
       return () => document.removeEventListener('contextmenu', handleContextMenu);
     }
   }, []);
-  useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport) return
-    // Listen for tray recording toggle request
-    const unlisten = listen('request-recording-toggle', () => {
-      console.log('[Layout] Received request-recording-toggle from tray');
-
-      if (showOnboarding) {
-        toast.error("Please complete setup first", {
-          description: "You need to finish onboarding before you can start recording."
-        });
-      } else {
-        // If in main app, forward to useRecordingStart via window event
-        console.log('[Layout] Forwarding to start-recording-from-sidebar');
-        startRecordingAnywhere.current();
-      }
-    });
-
-    return () => {
-      unlisten.then(fn => fn());
-    };
-  }, [showOnboarding, startupResolved, startupError, pendingCrashReport]);
 
   useEffect(() => {
     if (!startupResolved || startupError || pendingCrashReport) return
@@ -540,6 +520,7 @@ export default function RootLayout({
                                     <RecordingPill />
                                     <GroupEditorHost />
                                     <RecordingNotice onAcknowledged={acknowledgeRecordingNotice} />
+                                    {recordingNoticeAcknowledged && <TrayRecordingStart />}
                                   </div>
                                 )}
                                 {/* Import audio overlay and dialog */}

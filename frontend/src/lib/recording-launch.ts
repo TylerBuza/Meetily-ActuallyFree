@@ -10,10 +10,38 @@ export const START_RECORDING_EVENT = 'start-recording-from-sidebar';
 export const STOP_REQUEST_KEY = 'af-stop-requested';
 export const STOP_RECORDING_EVENT = 'af-stop-recording';
 
-export function launchRecording(navigate: (href: string) => void, options: { group?: PendingGroup | null } = {}) {
+// A tray click can arrive while `/` is already in the address bar but its
+// recorder hasn't mounted. Hand it off once within this shell, never on reload.
+let trayStartAt: number | null = null;
+const TRAY_START_TTL = 60_000;
+
+export function cancelTrayStart() {
+  trayStartAt = null;
+}
+
+export function takeTrayStart() {
+  const at = trayStartAt;
+  cancelTrayStart();
+  return at !== null && performance.now() - at < TRAY_START_TTL;
+}
+
+export function launchRecording(navigate: (href: string) => void, options: { group?: PendingGroup | null; tray?: boolean } = {}) {
   if (options.group !== undefined) writePendingGroup(options.group);
+  if (options.tray) {
+    if (trayStartAt !== null && performance.now() - trayStartAt < TRAY_START_TTL) return;
+    trayStartAt = performance.now();
+  }
   if (window.location.pathname === '/') {
     window.dispatchEvent(new CustomEvent(START_RECORDING_EVENT));
+    return;
+  }
+  if (options.tray) {
+    try {
+      navigate('/');
+    } catch (error) {
+      cancelTrayStart();
+      throw error;
+    }
     return;
   }
   try {

@@ -72,6 +72,10 @@ pub fn is_recording_active() -> bool {
     IS_RECORDING.load(Ordering::SeqCst)
 }
 
+pub(crate) fn recording_busy() -> bool {
+    is_recording_active() || IS_STOPPING.load(Ordering::SeqCst)
+}
+
 /// Rechecked by the minibar lifecycle after acquiring its own serialization
 /// lock. The minimize callback may have observed recording=true before native
 /// shutdown claimed IS_STOPPING.
@@ -162,8 +166,7 @@ fn install_capture_warning_callback<R: Runtime>(
     });
 }
 
-fn map_recording_start_error<R: Runtime>(app: &AppHandle<R>, error: anyhow::Error) -> String {
-    crate::tray::update_tray_menu(app);
+fn map_recording_start_error(error: anyhow::Error) -> String {
     if error.downcast_ref::<crate::onnx_runtime::InitializationError>().is_some() {
         log::error!("Transcription runtime startup failed: {error:#}");
         format!("{}: Speech recognition could not initialize. Restart Meetily; if it continues, repair or reinstall the app.", crate::onnx_runtime::START_ERROR_CODE)
@@ -301,7 +304,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         meeting_name
     );
 
-    let engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
+    let _engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
 
     // Check if already recording
     let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
@@ -310,11 +313,13 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
+    // Drop before releasing the lifecycle lock, including validation failures.
+    let _tray_start = crate::tray::recording_starting(&app);
     let runtime_diagnostic = Span::start(Stage::RuntimeCheck);
     let runtime_result = crate::onnx_runtime::ensure_available();
     runtime_diagnostic.result(&runtime_result);
     runtime_result.map_err(|error| {
-        map_recording_start_error(&app, crate::onnx_runtime::InitializationError(error).into())
+        map_recording_start_error(crate::onnx_runtime::InitializationError(error).into())
     })?;
     // Validate that transcription models are available before starting recording
     info!("ðŸ” Validating transcription model availability before starting recording...");
@@ -434,7 +439,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     let transcription_receiver = track(Stage::CaptureStart, manager
         .start_recording_with_mutes(microphone_device, system_device, auto_save, Some(level_sender), initial_mutes))
         .await
-        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(&app, error) })?;
+        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(error) })?;
 
     #[cfg(target_os = "windows")]
     if !per_app_enabled {
@@ -528,11 +533,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
 
-    // Update tray menu to reflect recording state
-    crate::tray::update_tray_menu(&app);
-
     info!("âœ… Recording started successfully with async-first approach");
-    drop(engine_lifecycle_guard);
 
     Ok(())
 }
@@ -572,7 +573,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         mic_device_name, system_device_name, meeting_name
     );
 
-    let engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
+    let _engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
 
     // Check if already recording
     let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
@@ -581,11 +582,12 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
+    let _tray_start = crate::tray::recording_starting(&app);
     let runtime_diagnostic = Span::start(Stage::RuntimeCheck);
     let runtime_result = crate::onnx_runtime::ensure_available();
     runtime_diagnostic.result(&runtime_result);
     runtime_result.map_err(|error| {
-        map_recording_start_error(&app, crate::onnx_runtime::InitializationError(error).into())
+        map_recording_start_error(crate::onnx_runtime::InitializationError(error).into())
     })?;
     // Validate that transcription models are available before starting recording
     info!("ðŸ” Validating transcription model availability before starting recording...");
@@ -688,7 +690,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     let transcription_receiver = track(Stage::CaptureStart, manager
         .start_recording_with_mutes(mic_device, system_device, auto_save, Some(level_sender), initial_mutes))
         .await
-        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(&app, error) })?;
+        .map_err(|error| { crate::diarization::online::stop(); map_recording_start_error(error) })?;
 
     #[cfg(target_os = "windows")]
     if !preferences.per_app_recording_enabled {
@@ -783,11 +785,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
 
-    // Update tray menu to reflect recording state
-    crate::tray::update_tray_menu(&app);
-
     info!("âœ… Recording started with custom devices using async-first approach");
-    drop(engine_lifecycle_guard);
 
     Ok(())
 }

@@ -9,7 +9,7 @@ import { recordingService, type InitialMutes } from '@/services/recordingService
 import { configService } from '@/services/configService';
 import { readPendingGroup } from '@/lib/groups';
 import { automaticTitle, beginLiveSession } from '@/lib/live-session';
-import { AUTO_START_KEY, START_RECORDING_EVENT } from '@/lib/recording-launch';
+import { AUTO_START_KEY, START_RECORDING_EVENT, takeTrayStart } from '@/lib/recording-launch';
 import { beginAutomatedRecording, endAutomatedRecording, takeAutomatedStart } from '@/lib/meeting-automation';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
@@ -26,7 +26,7 @@ interface UseRecordingStartReturn {
 
 const UNMUTED: InitialMutes = { microphone: false, system: false };
 
-type StartSource = 'home_page' | 'sidebar_auto' | 'sidebar_direct';
+type StartSource = 'home_page' | 'sidebar_auto' | 'sidebar_direct' | 'tray';
 
 /**
  * Starts recordings, from the record button, from the sidebar or a group
@@ -186,7 +186,7 @@ export function useRecordingStart(
         (status !== RecordingStatus.IDLE && status !== RecordingStatus.ERROR)) return false;
     starting.current = true;
     if (source !== 'home_page') setIsAutoStarting(true);
-    const call = source === 'home_page' ? null : automated;
+    const call = source === 'home_page' || source === 'tray' ? null : automated;
 
     try {
       setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
@@ -266,23 +266,23 @@ export function useRecordingStart(
     await startRecording('home_page');
   }, [startRecording]);
 
-  // Sent here with the autoStartRecording flag (e.g. "Start" on a group).
+  // Consume each request once, even when the recorder is already busy.
   useEffect(() => {
+    const tray = takeTrayStart();
     let shouldAutoStart = false;
     try {
       shouldAutoStart = sessionStorage.getItem(AUTO_START_KEY) === 'true';
+      if (shouldAutoStart) sessionStorage.removeItem(AUTO_START_KEY);
     } catch {
       shouldAutoStart = false;
     }
-    if (!shouldAutoStart) return;
-    sessionStorage.removeItem(AUTO_START_KEY);
-    void startRecording('sidebar_auto');
+    if (tray || shouldAutoStart) void startRecording(tray ? 'tray' : 'sidebar_auto');
   }, [startRecording]);
 
   // Tray, detected meetings, and start buttons elsewhere on this page.
   useEffect(() => {
     const handleDirectStart = () => {
-      void startRecording('sidebar_direct');
+      void startRecording(takeTrayStart() ? 'tray' : 'sidebar_direct');
     };
     window.addEventListener(START_RECORDING_EVENT, handleDirectStart);
     return () => window.removeEventListener(START_RECORDING_EVENT, handleDirectStart);

@@ -1,7 +1,12 @@
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+use std::time::{Duration, Instant};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Manager, Runtime,
+    AppHandle, Emitter, Manager, Runtime,
 };
 
 #[derive(Debug, Clone)]
@@ -53,7 +58,7 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
     match item_id {
-        "toggle_recording" => toggle_recording_handler(app),
+        "start_recording" => start_recording_handler(app),
         "pause_recording" => pause_recording_handler(app),
         "resume_recording" => resume_recording_handler(app),
         "stop_recording" => stop_recording_handler(app),
@@ -69,60 +74,120 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
         _ => {}
     }
 }
-fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
-    focus_main_window(app);
-    let app_clone = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if crate::is_recording().await {
-            // Immediately show stopping state
-            set_tray_state(&app_clone, RecordingState::Stopping);
 
-            log::info!("Tray toggle: Stopping recording...");
+// The event is a wakeup, not authorization to toggle recording. The main
+// WebView can still be loading; it claims one recent request after listening.
+enum TrayStart {
+    Idle,
+    Requested(Instant),
+    Starting,
+}
 
-            // Generate save path (same as RecordingControls.tsx)
-            let data_dir = crate::paths::install_data_root();
+static TRAY_START: Mutex<TrayStart> = Mutex::new(TrayStart::Idle);
 
-            let timestamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
-            let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
-
-            // Call Rust stop_recording command (like pause/resume pattern)
-            let stop_result = crate::audio::recording_commands::stop_recording(
-                app_clone.clone(),
-                crate::audio::recording_commands::RecordingArgs {
-                    save_path: save_path.to_string_lossy().to_string(),
-                },
-            )
-            .await;
-
-            // Handle result
-            match stop_result {
-                Ok(crate::audio::recording_commands::StopOutcome::Completed) => {
-                    log::info!("Tray toggle: Recording stopped successfully");
-                }
-                Ok(crate::audio::recording_commands::StopOutcome::AlreadyStopping) => {
-                    log::info!("Tray toggle: Recording stop is already in progress");
-                }
-                Ok(crate::audio::recording_commands::StopOutcome::AlreadyStopped) => {
-                    log::info!("Tray toggle: Recording was already stopped");
-                    update_tray_menu_async(&app_clone).await;
-                }
-                Err(e) => {
-                    log::error!("Tray toggle: Failed to stop recording: {}", e);
-                    // Revert tray state on error
-                    update_tray_menu_async(&app_clone).await;
-                }
-            }
-        } else {
-            // Immediately show starting state
-            set_tray_state(&app_clone, RecordingState::Starting);
-
-            log::info!("Emitting start recording event from tray");
-            if let Some(window) = app_clone.get_webview_window("main") {
-                let _ = window.eval("sessionStorage.setItem('autoStartRecording', 'true')"); // Set the flag to start recording automatically
-                let _ = window.eval("window.location.assign('/')");
-            }
+impl TrayStart {
+    fn request(&mut self, now: Instant, busy: bool) -> bool {
+        if busy || matches!(self, Self::Starting) {
+            return false;
         }
-    });
+        *self = Self::Requested(now);
+        true
+    }
+
+    fn take(&mut self, now: Instant, busy: bool) -> bool {
+        let Self::Requested(at) = *self else { return false };
+        *self = Self::Idle;
+        !busy && now.duration_since(at) < Duration::from_secs(60)
+    }
+}
+
+fn start_recording_handler<R: Runtime>(app: &AppHandle<R>) {
+    focus_main_window(app);
+    let now = Instant::now();
+    if !TRAY_START.lock().unwrap().request(now, crate::audio::recording_commands::recording_busy()) {
+        return;
+    }
+    if let Err(error) = app.emit_to("main", "request-recording-start", ()) {
+        let mut state = TRAY_START.lock().unwrap();
+        if matches!(*state, TrayStart::Requested(at) if at == now) {
+            *state = TrayStart::Idle;
+        }
+        log::error!("Cannot notify the recorder: {error}");
+    }
+}
+
+#[tauri::command]
+pub fn take_tray_recording_start<R: Runtime>(window: tauri::WebviewWindow<R>) -> bool {
+    window.label() == "main" && TRAY_START.lock().unwrap().take(
+        Instant::now(),
+        crate::audio::recording_commands::recording_busy(),
+    )
+}
+
+struct Starting<'a, F: Fn()> {
+    state: &'a Mutex<TrayStart>,
+    refresh: F,
+}
+
+impl<F: Fn()> Drop for Starting<'_, F> {
+    fn drop(&mut self) {
+        *self.state.lock().unwrap() = TrayStart::Idle;
+        (self.refresh)();
+    }
+}
+
+// Only the serialized native start owns the disabled menu. A failed JS
+// preflight or a closed WebView therefore cannot leave the tray disabled.
+fn begin_start<'a>(state: &'a Mutex<TrayStart>, refresh: impl Fn() + 'a) -> impl Drop + 'a {
+    *state.lock().unwrap() = TrayStart::Starting;
+    Starting { state, refresh }
+}
+
+pub fn recording_starting<R: Runtime>(app: &AppHandle<R>) -> impl Drop + '_ {
+    let guard = begin_start(&TRAY_START, move || update_tray_menu(app));
+    set_tray_state(app, RecordingState::Starting);
+    guard
+}
+
+#[cfg(test)]
+mod tray_start_tests {
+    use super::*;
+
+    #[test]
+    fn tray_start_is_single_use_and_never_toggles_an_active_recording() {
+        let mut state = TrayStart::Idle;
+        let now = Instant::now();
+        assert!(!state.request(now, true));
+        assert!(!state.take(now, false));
+        assert!(state.request(now, false));
+        assert!(!state.take(now, true)); // Another launch won the race.
+        assert!(!state.take(now, false));
+        assert!(state.request(now, false));
+        assert!(!state.take(now + Duration::from_secs(60), false));
+        assert!(state.request(now, false));
+        assert!(state.take(now + Duration::from_secs(1), false));
+        assert!(!state.take(now, false)); // Startup drain and event delivery.
+    }
+
+    #[test]
+    fn tray_start_clears_pending_and_refreshes_on_every_native_exit() {
+        let now = Instant::now();
+        let state = Mutex::new(TrayStart::Requested(now));
+        let refreshes = std::cell::Cell::new(0);
+        let attempt = |validation: Result<(), &'static str>| {
+            let _guard = begin_start(&state, || refreshes.set(refreshes.get() + 1));
+            assert!(!state.lock().unwrap().request(now, false));
+            validation?;
+            Ok::<_, &str>(())
+        };
+        assert!(attempt(Err("invalid device")).is_err());
+        assert_eq!(refreshes.get(), 1);
+        assert!(!state.lock().unwrap().take(now, false));
+        assert!(state.lock().unwrap().request(now, false));
+        assert!(attempt(Ok(())).is_ok());
+        assert_eq!(refreshes.get(), 2);
+        assert!(!state.lock().unwrap().take(now, false));
+    }
 }
 
 fn pause_recording_handler<R: Runtime>(app: &AppHandle<R>) {
@@ -214,32 +279,30 @@ fn check_updates_handler<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+// A model/onboarding check can finish after a newer transition. Recheck the
+// revision on the UI thread before replacing the actual menu.
+static MENU_REVISION: AtomicU64 = AtomicU64::new(0);
+
 pub fn update_tray_menu<R: Runtime>(app: &AppHandle<R>) {
+    let revision = MENU_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
     // For sync update, spawn async task to get current state
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         // Small delay to ensure recording state has been updated
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        update_tray_menu_async(&app_clone).await;
+        refresh_tray_menu(&app_clone, revision).await;
     });
 }
 
 pub fn set_tray_state<R: Runtime>(app: &AppHandle<R>, state: RecordingState) {
-    log::info!("Tray: Setting intermediate state: {:?}", state);
-    // During recording state transitions, we assume recording is allowed (we're already recording)
-    if let Ok(menu) = build_menu(app, state, true) {
-        if let Some(tray) = app.tray_by_id("main-tray") {
-            let result = tray.set_menu(Some(menu));
-            log::info!("Tray: Intermediate state menu update result: {:?}", result);
-        } else {
-            log::warn!("Tray: Could not find tray with id 'main-tray'");
-        }
-    } else {
-        log::error!("Tray: Failed to build menu for intermediate state");
-    }
+    let revision = MENU_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
+    install_menu(app, state, true, revision);
 }
 
 async fn get_current_recording_state() -> RecordingState {
+    if matches!(*TRAY_START.lock().unwrap(), TrayStart::Starting) {
+        return RecordingState::Starting;
+    }
     // Check if currently recording
     let is_recording = crate::audio::recording_commands::is_recording().await;
     log::info!(
@@ -296,25 +359,27 @@ async fn check_can_record<R: Runtime>(app: &AppHandle<R>) -> bool {
 }
 
 pub async fn update_tray_menu_async<R: Runtime>(app: &AppHandle<R>) {
-    log::info!("Tray: update_tray_menu_async called");
-    // Get the current recording state
-    let recording_state = get_current_recording_state().await;
-    log::info!("Tray: Current recording state: {:?}", recording_state);
+    let revision = MENU_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
+    refresh_tray_menu(app, revision).await;
+}
 
-    // Determine if recording should be allowed
-    // Only block recording during incomplete onboarding when no transcription model is ready
+async fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>, revision: u64) {
     let can_record = check_can_record(app).await;
-    log::info!("Tray: can_record: {}", can_record);
+    install_menu(app, get_current_recording_state().await, can_record, revision);
+}
 
-    if let Ok(menu) = build_menu(app, recording_state, can_record) {
-        if let Some(tray) = app.tray_by_id("main-tray") {
-            let result = tray.set_menu(Some(menu));
-            log::info!("Tray: Menu update result: {:?}", result);
-        } else {
-            log::warn!("Tray: Could not find tray with id 'main-tray'");
+fn install_menu<R: Runtime>(app: &AppHandle<R>, state: RecordingState, can_record: bool, revision: u64) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if MENU_REVISION.load(Ordering::SeqCst) != revision {
+            return;
         }
-    } else {
-        log::error!("Tray: Failed to build menu");
+        let Some(tray) = handle.tray_by_id("main-tray") else { return };
+        if let Err(error) = build_menu(&handle, state, can_record).and_then(|menu| tray.set_menu(Some(menu))) {
+            log::error!("Tray: Failed to update menu: {error}");
+        }
+    }) {
+        log::error!("Tray: Failed to schedule menu update: {error}");
     }
 }
 
@@ -336,7 +401,7 @@ fn build_menu<R: Runtime>(
         match state {
             RecordingState::Stopped => {
                 builder = builder
-                    .item(&MenuItemBuilder::with_id("toggle_recording", "Start Recording").build(app)?);
+                    .item(&MenuItemBuilder::with_id("start_recording", "Start Recording").build(app)?);
             }
             RecordingState::Starting => {
                 builder = builder.item(

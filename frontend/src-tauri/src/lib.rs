@@ -145,7 +145,6 @@ async fn start_recording<R: Runtime>(
     {
         Ok(_) => {
             RECORDING_FLAG.store(true, Ordering::SeqCst);
-            tray::update_tray_menu(&app);
 
             log_info!("Recording started successfully");
 
@@ -642,6 +641,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            tray::take_tray_recording_start,
             start_recording,
             stop_recording,
             is_recording,
