@@ -47,7 +47,7 @@ import {
   saveMeetingNotes,
   type ActionItem,
 } from '@/lib/workspace-api';
-import { syncMeetingActionItems, type TranscriptLine } from '@/lib/action-item-sync';
+import { readCommittedExtraction, syncMeetingActionItems, type TranscriptLine } from '@/lib/action-item-sync';
 import { completeSummaryMarkdown } from '@/lib/summary-markdown';
 import type { SummarySnapshot, SummaryStatus } from '@/lib/summary-watch';
 import { labelForCode } from '@/lib/summary-languages';
@@ -230,23 +230,41 @@ function NotesTab({
   // Move a fresh summary's action section into the action list.
   const transcriptRef = useRef(transcript);
   transcriptRef.current = transcript;
-  const onSummaryChangeRef = useRef(onSummaryChange);
-  onSummaryChangeRef.current = onSummaryChange;
+  const source = summaryStatus === 'completed' && !userEdited && actionSource?.actionVersion &&
+    actionSource.meeting_id === meetingId && actionSource.data === aiSummary ? actionSource : null;
+  const view = useRef({ source, onSummaryChange });
+  view.current = { source, onSummaryChange };
   useEffect(() => {
-    // Startup backfill can win the same extraction. Both paths publish only
-    // committed changes; a new snapshot or a local keystroke retires this view.
-    if (!actionSource || actionSource.data !== aiSummary || actionSource.meeting_id !== meetingId) return;
+    if (!source) return;
     lastEditorMarkdown.current = null;
+    let done = false;
+    const current = () => !done && view.current.source === source && lastEditorMarkdown.current === null;
+    const settle = (summary: unknown) => {
+      if (!current()) return;
+      // A mismatched read retires this source too: a delayed announcement
+      // from the superseded extraction must not revive it.
+      done = true;
+      if (summary) view.current.onSummaryChange(summary, 'system');
+    };
     const unsubscribe = onWorkspaceChange(['actions'], (detail) => {
-      if (detail.meetingId === meetingId && detail.actionVersion === actionSource.actionVersion &&
-          detail.summary && lastEditorMarkdown.current === null) {
-        onSummaryChangeRef.current(detail.summary, 'system');
+      if (detail.meetingId === meetingId && detail.actionVersion === source.actionVersion && detail.summary) {
+        settle(detail.summary);
       }
     });
-    void syncMeetingActionItems(meetingId, actionSource, transcriptRef.current)
+    void syncMeetingActionItems(meetingId, source, transcriptRef.current)
+      .then(async (result) => {
+        // Backfill may have committed between the snapshot and subscription.
+        // Reconcile once in this view, without another write or workspace event.
+        if (result?.committed === false && result.summary && current()) {
+          settle(await readCommittedExtraction(source, result.summary));
+        }
+      })
       .catch((error) => console.error('Action item sync failed', error));
-    return unsubscribe;
-  }, [actionSource, aiSummary, meetingId]);
+    return () => {
+      done = true;
+      unsubscribe();
+    };
+  }, [source, meetingId]);
 
   const summarySaver = useAutosave<NotesContent>(async (content) => {
     await invoke('api_save_meeting_summary', {

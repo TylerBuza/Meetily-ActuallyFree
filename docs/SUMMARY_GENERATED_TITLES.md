@@ -135,6 +135,15 @@ AI items. User-created, edited and checked items survive extraction. The
 meeting view applies a committed rewrite only to its source version, ignoring
 late replies after a keystroke or a newer completion.
 
+Startup backfill can finish after a view reads the source but before it
+subscribes to changes. If the view's extraction loses and no matching event
+has settled it, `MeetingDocument` makes one `api_get_summary` read. It accepts
+only the same meeting and job (including matching legacy NULL IDs), completed
+and unedited, with `actionVersion: null` and exactly the expected `markdown`
+and `original_markdown`. A matching event and the read can update the clean
+view at most once. A mismatch retires that source. There is no retry, write,
+or rebroadcast from this check; a failed read leaves the display as-is.
+
 `api_save_meeting_summary` is for manual edits, including edits after Stop.
 It rejects the former unversioned `userEdit: false` path and pending rows.
 Stop, failure and interruption prefer the pre-run backup before clearing it,
@@ -169,6 +178,10 @@ They use mocked IPC and React interactions to cover validation, persistence
 errors, delayed starts, navigation, Stop races, retry and more than 200 polls.
 `tests/lib/action-item-sync.test.ts` and `tests/meeting/summary-actions.test.tsx`
 exercise backfill, late replies, manual autosave and out-of-order list reads.
+The missed-event fixture captures an old snapshot, announces extraction before
+mount, then rejects the view's write. It checks that only the list still shows
+the task, with one confirmation read and no repeated extraction. Other fixtures
+delay that read across typing, regeneration, a new completion and navigation.
 These tests exercise synthetic data, not live inference, a packaged WebView,
 or provider-specific proxy limits.
 

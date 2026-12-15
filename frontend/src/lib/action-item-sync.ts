@@ -19,11 +19,13 @@ export interface TranscriptLine {
   text: string;
 }
 
+type ExtractedSummary = { markdown: string; original_markdown: string };
+
 export async function syncMeetingActionItems(
   meetingId: string,
   snapshot: SummarySnapshot,
   transcript: TranscriptLine[] | 'backfill',
-): Promise<void> {
+): Promise<{ committed: boolean; summary: ExtractedSummary | null } | undefined> {
   // An ID from the startup list is only a hint. Keep the version and data
   // from the same read, including across the async transcript lookup.
   if (snapshot?.meeting_id !== meetingId || snapshot.status !== 'completed' ||
@@ -50,6 +52,22 @@ export async function syncMeetingActionItems(
   // fall through to an empty extraction or overwrite the open editor.
   const committed = await syncAiActionItems(meetingId, drafts, fingerprint(result.remainingMarkdown), actionVersion, summary);
   if (committed && summary) announceChange('actions', { meetingId, actionVersion, summary });
+  return { committed, summary };
+}
+
+/**
+ * A lost write can also mean an edit or retry. Only accept the exact
+ * two-field result stored by extraction for this job (including legacy null IDs).
+ */
+export async function readCommittedExtraction(source: SummarySnapshot, expected: ExtractedSummary) {
+  const { meeting_id: meetingId, process_id: processId } = source;
+  if (processId !== null && (typeof processId !== 'string' || !processId.trim())) return;
+  const current = await invoke<SummarySnapshot>('api_get_summary', { meetingId });
+  if (current?.meeting_id !== meetingId || current.process_id !== processId ||
+      current.status !== 'completed' || current.error || current.userEdited !== false || current.actionVersion !== null) return;
+  const saved = parseSummaryData(current.data);
+  if (saved?.markdown === expected.markdown && saved.original_markdown === expected.original_markdown &&
+      Object.keys(saved).length === 2) return saved;
 }
 
 const BACKFILL_KEY = 'af-action-backfill-done';
