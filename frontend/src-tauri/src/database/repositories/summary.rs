@@ -3,70 +3,57 @@ use crate::database::repositories::meeting::MeetingsRepository;
 use chrono::Utc;
 use serde_json::Value;
 use sqlx::SqlitePool;
-use tracing::{error, info as log_info};
+use tracing::info as log_info;
 
 pub struct SummaryProcessesRepository;
 
 impl SummaryProcessesRepository {
     /// Retrieves the current summary process state for a given meeting ID.
-    pub async fn get_summary_data(
-        pool: &SqlitePool,
+    pub async fn get_summary_data<'a>(
+        executor: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
         meeting_id: &str,
     ) -> Result<Option<SummaryProcess>, sqlx::Error> {
         // A long-running request can be polled many times. Read one snapshot
         // including title and edit provenance, never the meeting's transcripts.
         sqlx::query_as::<_, SummaryProcess>(
-            "SELECT p.*, m.title AS meeting_name FROM summary_processes p
+            "SELECT p.*, m.title AS meeting_name, m.action_items_source FROM summary_processes p
              JOIN meetings m ON m.id = p.meeting_id WHERE p.meeting_id = ?",
         )
         .bind(meeting_id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
     }
 
-    /// Saves summary content. `user_edit` marks the text as the user's so
-    /// regeneration asks before replacing it; app-side rewrites pass false.
+    /// Only manual saves belong here. Reject old two-command extraction
+    /// clients rather than letting them bypass the versioned transaction.
     pub async fn update_meeting_summary(
         pool: &SqlitePool,
         meeting_id: &str,
         summary: &Value,
         user_edit: bool,
     ) -> Result<bool, sqlx::Error> {
+        if !user_edit {
+            return Err(sqlx::Error::Protocol(
+                "Automatic summary changes require a versioned action-item sync".into(),
+            ));
+        }
         let mut transaction = pool.begin().await?;
-
-        let meeting_exists: bool = sqlx::query("SELECT 1 FROM meetings WHERE id = ?")
-            .bind(meeting_id)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .is_some();
-
-        if !meeting_exists {
-            log_info!(
-                "Attempted to save summary for a non-existent meeting_id: {}",
-                meeting_id
-            );
-            transaction.rollback().await?;
-            return Ok(false);
-        }
-
-        let result_json = serde_json::to_string(summary);
-        if result_json.is_err() {
-            error!("Can't convert the json to string for saving to Database");
-            transaction.rollback().await?;
-            return Ok(false);
-        }
         let now = Utc::now();
 
-        sqlx::query(
-            "UPDATE summary_processes SET result = ?, updated_at = ?, \
-             user_edited = CASE WHEN ? THEN 1 ELSE user_edited END WHERE meeting_id = ?",
+        let saved = sqlx::query(
+            "UPDATE summary_processes SET result = ?, updated_at = ?, user_edited = 1
+             WHERE meeting_id = ? AND lower(status) NOT IN ('pending', 'processing', 'summarizing')
+               AND EXISTS (SELECT 1 FROM meetings WHERE id = summary_processes.meeting_id)",
         )
-        .bind(&result_json.unwrap())
+        .bind(summary.to_string())
         .bind(now)
-        .bind(user_edit)
         .bind(meeting_id)
         .execute(&mut *transaction)
         .await?;
+        if saved.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
 
         sqlx::query("UPDATE meetings SET updated_at = ? WHERE id = ?")
             .bind(now)
@@ -93,10 +80,12 @@ impl SummaryProcessesRepository {
             meeting_id
         );
         let now = Utc::now();
-        sqlx::query(
+        // A delete between transcript storage and this upsert must prevent
+        // spawning a worker, including on connections with foreign keys off.
+        let saved = sqlx::query(
             r#"
             INSERT INTO summary_processes (meeting_id, process_id, status, created_at, updated_at, start_time)
-            VALUES (?, ?, 'PENDING', ?, ?, ?)
+            SELECT id, ?, 'PENDING', ?, ?, ? FROM meetings WHERE id = ?
             ON CONFLICT(meeting_id) DO UPDATE SET
                 process_id = excluded.process_id,
                 status = 'PENDING',
@@ -109,13 +98,16 @@ impl SummaryProcessesRepository {
                 error = NULL
             "#
         )
-        .bind(meeting_id)
         .bind(process_id)
         .bind(now)
         .bind(now)
         .bind(now)
+        .bind(meeting_id)
         .execute(pool)
         .await?;
+        if saved.rows_affected() == 0 {
+            return Err(sqlx::Error::RowNotFound);
+        }
         log_info!(
             "Backed up existing summary before regeneration for meeting_id: {}",
             meeting_id
@@ -176,8 +168,9 @@ impl SummaryProcessesRepository {
         Ok(true)
     }
 
-    /// Only a matching pending run may restore a result. A NULL id is used
-    /// solely to recover a pre-migration row after an interrupted run.
+    /// Prefer the pre-run backup: an older extractor could have rewritten
+    /// the visible result while pending. A NULL id is used solely to recover
+    /// a pre-migration row after an interrupted run.
     pub async fn finish_unsuccessful(
         pool: &SqlitePool,
         meeting_id: &str,
@@ -193,7 +186,7 @@ impl SummaryProcessesRepository {
                 error = ?,
                 updated_at = ?,
                 end_time = ?,
-                result = COALESCE(result, result_backup),
+                result = COALESCE(result_backup, result),
                 result_backup = NULL,
                 result_backup_timestamp = NULL
             WHERE meeting_id = ? AND process_id IS ?

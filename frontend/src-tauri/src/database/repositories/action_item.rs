@@ -8,6 +8,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use super::person::{is_person_name, normalize_person_name};
+use super::summary::SummaryProcessesRepository;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +55,13 @@ pub struct ActionItemDraft {
     pub audio_time: Option<f64>,
     #[serde(default)]
     pub transcript_id: Option<String>,
+}
+
+/// Only present when a recognized section was moved into the action list.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ExtractedSummary {
+    pub markdown: String,
+    pub original_markdown: String,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -203,7 +211,12 @@ impl ActionItemsRepository {
         if let Some(limit) = filter.limit {
             query = query.bind(limit.clamp(1, 500));
         }
-        Ok(query.fetch_all(pool).await?.into_iter().map(view_from_row).collect())
+        Ok(query
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(view_from_row)
+            .collect())
     }
 
     pub async fn get(pool: &SqlitePool, id: &str) -> Result<ActionItemView, sqlx::Error> {
@@ -333,33 +346,84 @@ impl ActionItemsRepository {
         meeting_id: &str,
         drafts: Vec<ActionItemDraft>,
         source_fingerprint: &str,
-    ) -> Result<Vec<ActionItemView>, sqlx::Error> {
-        let mut tx = pool.begin().await?;
-        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM meetings WHERE id = ?")
+        expected_version: &str,
+        summary: Option<ExtractedSummary>,
+    ) -> Result<bool, sqlx::Error> {
+        // The UI may have spent seconds finding transcript links. Acquire the
+        // SQLite writer before rechecking the source, including for empty
+        // extractions. No edit, regeneration or second extractor can interleave.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = SummaryProcessesRepository::get_summary_data(&mut *tx, meeting_id)
+            .await?
+            .and_then(|row| row.action_version());
+        if current.as_deref() != Some(expected_version) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        // An unrecognized heading is a marker-only backfill. An explicit
+        // action section with no tasks, by contrast, replaces untouched items.
+        let mut updated_at = None;
+        if let Some(stripped) = summary {
+            Self::replace_untouched(&mut tx, meeting_id, drafts).await?;
+            updated_at = Some(chrono::Utc::now());
+            let updated = sqlx::query(
+                "UPDATE summary_processes SET result = ?, updated_at = ? WHERE meeting_id = ?",
+            )
+            .bind(
+                serde_json::to_string(&stripped)
+                    .map_err(|e| sqlx::Error::Protocol(e.to_string()))?,
+            )
+            .bind(updated_at)
             .bind(meeting_id)
-            .fetch_optional(&mut *tx)
+            .execute(&mut *tx)
             .await?;
-        if exists.is_none() {
+            if updated.rows_affected() != 1 {
+                return Err(sqlx::Error::RowNotFound);
+            }
+        }
+        let marked = sqlx::query(
+            "UPDATE meetings SET action_items_source = ?, updated_at = COALESCE(?, updated_at)
+             WHERE id = ?",
+        )
+        .bind(source_fingerprint)
+        .bind(updated_at)
+        .bind(meeting_id)
+        .execute(&mut *tx)
+        .await?;
+        if marked.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound);
         }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn replace_untouched(
+        tx: &mut Transaction<'_, Sqlite>,
+        meeting_id: &str,
+        drafts: Vec<ActionItemDraft>,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "DELETE FROM action_items WHERE meeting_id = ? AND source = 'ai' AND edited = 0 AND done = 0",
         )
         .bind(meeting_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         let kept: Vec<String> =
             sqlx::query_scalar("SELECT text FROM action_items WHERE meeting_id = ?")
                 .bind(meeting_id)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await?;
-        let mut seen: Vec<String> = kept.iter().map(|text| normalize_person_name(text)).collect();
+        let mut seen: Vec<String> = kept
+            .iter()
+            .map(|text| normalize_person_name(text))
+            .collect();
         let mut position: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM action_items WHERE meeting_id = ?",
         )
         .bind(meeting_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
         for draft in drafts {
@@ -370,7 +434,7 @@ impl ActionItemsRepository {
             }
             seen.push(key);
             let owner = clean(draft.owner_label);
-            let person_id = resolve_owner(&mut tx, meeting_id, owner.as_deref()).await?;
+            let person_id = resolve_owner(tx, meeting_id, owner.as_deref()).await?;
             sqlx::query(
                 "INSERT INTO action_items (id, meeting_id, text, owner_label, person_id, due_text, done, \
                  source, edited, audio_time, transcript_id, position, created_at, updated_at) \
@@ -385,26 +449,11 @@ impl ActionItemsRepository {
             .bind(draft.audio_time)
             .bind(clean(draft.transcript_id))
             .bind(position)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             position += 1;
         }
-
-        sqlx::query("UPDATE meetings SET action_items_source = ? WHERE id = ?")
-            .bind(source_fingerprint)
-            .bind(meeting_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-
-        Self::list(
-            pool,
-            &ActionItemFilter {
-                meeting_id: Some(meeting_id.to_string()),
-                ..Default::default()
-            },
-        )
-        .await
+        Ok(())
     }
 
     /// Meetings that have a finished summary but were never read for action
@@ -414,7 +463,7 @@ impl ActionItemsRepository {
             "SELECT m.id FROM meetings m \
              JOIN summary_processes s ON s.meeting_id = m.id \
              WHERE m.action_items_source IS NULL AND s.result IS NOT NULL \
-               AND lower(s.status) = 'completed' \
+               AND lower(s.status) = 'completed' AND s.user_edited = 0 \
              ORDER BY m.created_at DESC",
         )
         .fetch_all(pool)
@@ -521,10 +570,19 @@ pub async fn api_sync_ai_action_items(
     meeting_id: String,
     items: Vec<ActionItemDraft>,
     source_fingerprint: String,
-) -> Result<Vec<ActionItemView>, String> {
-    ActionItemsRepository::sync_ai(state.db_manager.pool(), &meeting_id, items, &source_fingerprint)
-        .await
-        .map_err(|error| action_error("save action items", error))
+    expected_version: String,
+    summary: Option<ExtractedSummary>,
+) -> Result<bool, String> {
+    ActionItemsRepository::sync_ai(
+        state.db_manager.pool(),
+        &meeting_id,
+        items,
+        &source_fingerprint,
+        &expected_version,
+        summary,
+    )
+    .await
+    .map_err(|error| action_error("save action items", error))
 }
 
 #[tauri::command]
@@ -541,20 +599,21 @@ mod tests {
     use super::*;
 
     async fn test_pool() -> SqlitePool {
-        let pool = SqlitePool::connect(":memory:").await.unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         sqlx::raw_sql(
-            "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, \
-                 group_id TEXT, action_items_source TEXT); \
-             CREATE TABLE people (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, normalized_name TEXT NOT NULL); \
-             CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_label TEXT NOT NULL); \
-             CREATE TABLE action_items (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL, \
-                 owner_label TEXT, person_id TEXT, due_text TEXT, done INTEGER NOT NULL DEFAULT 0, done_at TEXT, \
-                 source TEXT NOT NULL DEFAULT 'user', edited INTEGER NOT NULL DEFAULT 0, audio_time REAL, \
-                 transcript_id TEXT, position INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL); \
-             INSERT INTO meetings (id, title, created_at) VALUES ('m1', 'Kickoff', '2026-09-01'); \
-             INSERT INTO people VALUES ('person-priya', 'Priya Shah', 'priya shah'); \
-             INSERT INTO person_speakers VALUES ('person-priya', 'm1', 'Priya Shah');",
+            r#"INSERT INTO meetings (id, title, created_at, updated_at)
+                 VALUES ('m1', 'Kickoff', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+               INSERT INTO people (id, display_name, normalized_name, created_at, updated_at)
+                 VALUES ('person-priya', 'Priya Shah', 'priya shah', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+               INSERT INTO person_speakers VALUES ('person-priya', 'm1', 'Priya Shah');
+               INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, result)
+                 VALUES ('m1', 'COMPLETED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                         '{"markdown":"Notes\n## Action items\n- Priya Shah: Send terms\n- Book room"}');"#,
         )
         .execute(&pool)
         .await
@@ -572,36 +631,216 @@ mod tests {
         }
     }
 
+    async fn source(pool: &SqlitePool) -> crate::database::models::SummaryProcess {
+        SummaryProcessesRepository::get_summary_data(pool, "m1")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn items(pool: &SqlitePool) -> Vec<ActionItemView> {
+        ActionItemsRepository::list(
+            pool,
+            &ActionItemFilter {
+                meeting_id: Some("m1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn extract(pool: &SqlitePool, version: &str) -> Result<bool, sqlx::Error> {
+        ActionItemsRepository::sync_ai(
+            pool,
+            "m1",
+            vec![
+                draft("Send terms", Some("Priya Shah")),
+                draft("Book room", Some("You")),
+            ],
+            "v1",
+            version,
+            Some(ExtractedSummary {
+                markdown: "Notes".into(),
+                original_markdown: "Notes\n## Action items\n- Priya Shah: Send terms\n- Book room"
+                    .into(),
+            }),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn sync_links_owners_and_keeps_touched_items() {
         let pool = test_pool().await;
-        let first = ActionItemsRepository::sync_ai(
-            &pool,
-            "m1",
-            vec![draft("Send terms", Some("Priya Shah")), draft("Book room", Some("You"))],
-            "v1",
-        )
-        .await
-        .unwrap();
+        let legacy = source(&pool).await;
+        assert!(legacy.process_id.is_none());
+        let version = legacy.action_version().unwrap();
+        assert!(extract(&pool, &version).await.unwrap());
+        assert!(!extract(&pool, &version).await.unwrap());
+        let saved = source(&pool).await;
+        assert!(!saved.user_edited);
+        assert_eq!(saved.action_items_source.as_deref(), Some("v1"));
+        let result: serde_json::Value = serde_json::from_str(&saved.result.unwrap()).unwrap();
+        assert_eq!(result["markdown"], "Notes");
+        assert_eq!(
+            result["original_markdown"],
+            "Notes\n## Action items\n- Priya Shah: Send terms\n- Book room"
+        );
+        let first = items(&pool).await;
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].person_id.as_deref(), Some("person-priya"));
         assert_eq!(first[1].person_id, None);
 
         // Checking an item off protects it; the other is replaced.
-        ActionItemsRepository::update(&pool, &first[0].id, "Send terms", Some("Priya Shah".into()), None, None, true)
-            .await
-            .unwrap();
-        let second = ActionItemsRepository::sync_ai(
+        ActionItemsRepository::update(
             &pool,
-            "m1",
-            vec![draft("Send terms", Some("Priya Shah")), draft("Draft rollout doc", None)],
-            "v2",
+            &first[0].id,
+            "Send terms",
+            Some("Priya Shah".into()),
+            None,
+            None,
+            true,
         )
         .await
         .unwrap();
+        let markdown = "Revised\n## Action items\n- Send terms\n- Draft rollout doc";
+        SummaryProcessesRepository::create_or_reset_process(&pool, "m1", "next")
+            .await
+            .unwrap();
+        assert!(SummaryProcessesRepository::update_process_completed(
+            &pool,
+            "m1",
+            "next",
+            &serde_json::json!({"markdown": markdown}),
+            None,
+            1,
+            1.0,
+        )
+        .await
+        .unwrap());
+        assert!(ActionItemsRepository::sync_ai(
+            &pool,
+            "m1",
+            vec![
+                draft("Send terms", Some("Priya Shah")),
+                draft("Draft rollout doc", None)
+            ],
+            "v2",
+            &source(&pool).await.action_version().unwrap(),
+            Some(ExtractedSummary {
+                markdown: "Revised".into(),
+                original_markdown: markdown.into()
+            }),
+        )
+        .await
+        .unwrap());
+        let second = items(&pool).await;
         let texts: Vec<&str> = second.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(texts, vec!["Send terms", "Draft rollout doc"]);
         assert!(second[0].done);
+    }
 
+    #[tokio::test]
+    async fn stale_extractions_including_empty_backfill_cannot_replace_a_newer_version() {
+        let pool = test_pool().await;
+        let initial = source(&pool).await;
+        let old = initial.action_version().unwrap();
+        // Change eligibility alone: neither the bytes nor the job ID nor the
+        // timestamp can substitute for checking status and provenance.
+        for (status, edited) in [
+            ("completed", true),
+            ("PENDING", false),
+            ("cancelled", false),
+            ("failed", false),
+        ] {
+            sqlx::query("UPDATE summary_processes SET status = ?, user_edited = ?")
+                .bind(status)
+                .bind(edited)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(!extract(&pool, &old).await.unwrap());
+            assert!(source(&pool).await.action_version().is_none());
+        }
+        // Legacy row: content changes even though NULL ID and timestamp match.
+        sqlx::query(r#"UPDATE summary_processes SET status = 'completed', result = '{"markdown":"New text"}'"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!extract(&pool, &old).await.unwrap());
+        let changed = source(&pool).await;
+        let version = changed.action_version().unwrap();
+        // A fresh run produced identical content with the same timestamp.
+        sqlx::query("UPDATE summary_processes SET process_id = 'newer'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!extract(&pool, &version).await.unwrap());
+        assert!(
+            !ActionItemsRepository::sync_ai(&pool, "m1", vec![], "empty", &version, None)
+                .await
+                .unwrap()
+        );
+        let current = source(&pool).await;
+        assert_eq!(current.result, changed.result);
+        assert!(current.action_items_source.is_none());
+        assert!(items(&pool).await.is_empty());
+        let current_version = current.action_version().unwrap();
+        sqlx::query("INSERT INTO action_items(id, meeting_id, text, source, created_at, updated_at)
+                     VALUES ('kept', 'm1', 'Existing item', 'ai', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+            .execute(&pool).await.unwrap();
+        assert!(ActionItemsRepository::sync_ai(
+            &pool,
+            "m1",
+            vec![],
+            "empty",
+            &current_version,
+            None
+        )
+        .await
+        .unwrap());
+        assert_eq!(source(&pool).await.result, changed.result);
+        assert_eq!(items(&pool).await[0].id, "kept");
+        assert!(!ActionItemsRepository::sync_ai(
+            &pool,
+            "m1",
+            vec![],
+            "duplicate",
+            &current_version,
+            None
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            source(&pool).await.action_items_source.as_deref(),
+            Some("empty")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_marker_rolls_back_summary_and_action_rows_together() {
+        let pool = test_pool().await;
+        let before = source(&pool).await;
+        let version = before.action_version().unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO action_items(id, meeting_id, text, source, created_at, updated_at)
+             VALUES ('old', 'm1', 'Existing item', 'ai', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+             CREATE TRIGGER reject_marker BEFORE UPDATE OF action_items_source ON meetings
+             BEGIN SELECT RAISE(ABORT, 'synthetic marker failure'); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(extract(&pool, &version)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("synthetic marker failure"));
+        let restored = source(&pool).await;
+        assert_eq!(restored.action_version(), Some(version));
+        assert_eq!(restored.result, before.result);
+        let remaining = items(&pool).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "old");
     }
 }

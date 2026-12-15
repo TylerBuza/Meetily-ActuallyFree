@@ -85,8 +85,16 @@ retain their independent limits. For example, the custom server test uses
   waits for that exact ID. The native registry arbitrates Stop against the
   worker claiming the terminal write **before** SQLite I/O. A `true` reply
   signals the token; `false` means the ID is stale or the worker is already
-  finishing. Neither reply is a terminal notification. Deletion also signals
-  the worker after commit so an unlimited wait cannot outlive its meeting.
+  finishing. Neither reply is a terminal notification.
+- `MeetingsRepository::delete_meeting` returns the process ID removed in the
+  deletion transaction. After commit `api_delete_meeting` cancels only that
+  meeting's matching **HTTP** job, using the provider classification captured
+  at start. An unlimited HTTP request and a local run both have no app HTTP
+  deadline, so the deadline alone cannot identify them. Built-in AI shares
+  an untagged helper reply stream with other jobs and Ask AI; deletion lets
+  its reader drain. Claude Code CLI also finishes under its own limit. Late
+  results have no pending row to update. During setup, the transcript-chunk
+  and pending-row inserts require an existing meeting, even with FKs off.
 - The worker writes only a matching pending row. Completion commits result,
   edit reset, action-item marker reset and eligible automatic title together.
   Cancellation and failure preserve previous content, including edited text
@@ -108,12 +116,36 @@ retain their independent limits. For example, the custom server test uses
   content, including legacy rows with a NULL ID. Age alone never expires a
   live run. This uses the desktop app's single-instance ownership of its DB.
 
+### Action extraction and edited results
+
+`api_list_unsynced_action_meetings` lists only completed, unedited candidates.
+The startup backfill in `lib/action-item-sync.ts` and the open `MeetingDocument`
+use the data and `actionVersion` from one `api_get_summary` response. Native
+code issues this version only for an unsynced, completed, unedited result.
+It hashes the meeting ID, process ID (nullable on legacy rows), update time
+and stored JSON bytes. This also distinguishes retries with identical text.
+
+`api_sync_ai_action_items` takes `expectedVersion`, `items`, `sourceFingerprint`
+and the optional stripped `summary`. `ActionItemsRepository::sync_ai` starts
+`BEGIN IMMEDIATE` before rechecking eligibility and version. A mismatch returns
+`false` without writing. A match commits the action rows, summary with
+`original_markdown`, and sync marker together. A missing or unrecognized
+section only records the marker; an explicit “None” section can clear untouched
+AI items. User-created, edited and checked items survive extraction. The
+meeting view applies a committed rewrite only to its source version, ignoring
+late replies after a keystroke or a newer completion.
+
+`api_save_meeting_summary` is for manual edits, including edits after Stop.
+It rejects the former unversioned `userEdit: false` path and pending rows.
+Stop, failure and interruption prefer the pre-run backup before clearing it,
+including when an older app already stripped the visible result mid-run.
+
 ### Synthetic verification
 
 From the repo root with the native CPU build prerequisites configured:
 
 ```text
-cargo test --locked --no-default-features -p meetily --lib -- summary:: generated_title database::manager::tests database::repositories::meeting::tests live_assistant::meeting_context_tests --test-threads=2
+cargo test --locked --no-default-features -p meetily --lib -- summary:: generated_title database::manager::tests database::repositories::meeting::tests database::repositories::action_item::tests live_assistant::meeting_context_tests --test-threads=2
 cargo test --locked --no-default-features -p meetily --lib -- custom_server_waits_past_five_minutes_only_when_requested --ignored
 ```
 
@@ -125,19 +157,30 @@ budget. The opt-in wall-clock test serves identical synthetic replies after
 and unlimited should finish. SQLite fixtures exercise migration, reopen,
 unrelated settings saves, rollback, interrupted jobs and both sides of Stop
 versus completion, including a deliberately blocked database connection.
+`summary/run/tests.rs` combines a stalled unlimited loopback request with
+deletion or stale backfill and Stop. Local-provider deletion tests check the
+actual registry tokens, job IDs and late writes with synthetic results; they
+do not start the helper or CLI. `database/repositories/action_item.rs` tests
+legacy extraction, stale and duplicate reads, and rollback on marker failure.
 
 From `frontend/`, `pnpm dlx bun@1.3.10 scripts/test-isolated.mjs` includes
 `tests/settings/summary-timeout.test.tsx` and `tests/hooks/summary-recovery.test.tsx`.
 They use mocked IPC and React interactions to cover validation, persistence
 errors, delayed starts, navigation, Stop races, retry and more than 200 polls.
+`tests/lib/action-item-sync.test.ts` and `tests/meeting/summary-actions.test.tsx`
+exercise backfill, late replies, manual autosave and out-of-order list reads.
 These tests exercise synthetic data, not live inference, a packaged WebView,
 or provider-specific proxy limits.
 
-Local Windows qualification: 122 selected CPU tests passed. The separately
-run 305-second loopback test also passed: the default request reported 300
+Initial Windows qualification (`ec19c05`): 122 selected CPU tests passed. The
+separately run 305-second loopback test also passed: the default request reported 300
 seconds and the unlimited request returned the full reply, with identical
 request bodies. All 37 isolated frontend files, standalone TypeScript and
 the production static export passed. In the development browser preview,
 zero disabled saving, 45 minutes saved, and No timeout survived leaving
 and reopening the settings section. That preview uses in-memory IPC;
 SQLite reopen is covered separately by the native fixtures.
+
+Deletion/backfill follow-up on Windows: 128 selected CPU tests passed, plus
+all 39 isolated frontend files, standalone TypeScript and the production
+static export (12 pages). The 305-second probe was not repeated.

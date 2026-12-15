@@ -32,6 +32,8 @@ pub struct SummaryResponse {
     /// The user edited this summary after it was generated.
     #[serde(rename = "userEdited", default)]
     pub user_edited: bool,
+    #[serde(rename = "actionVersion", default)]
+    pub action_version: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -104,8 +106,8 @@ pub async fn api_save_meeting_summary<R: Runtime>(
     meeting_id: String,
     summary: serde_json::Value,
     _auth_token: Option<String>,
-    // False when the app rewrites the summary itself (e.g. moving action
-    // items into their own list); anything else is treated as a user edit.
+    // Older manual clients omit this. Automatic writes now have their own
+    // versioned command; an explicit false must never become a user edit.
     user_edit: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
@@ -129,11 +131,8 @@ pub async fn api_save_meeting_summary<R: Runtime>(
             }))
         }
         Ok(false) => {
-            log_warn!(
-                "Meeting not found or invalid JSON for meeting_id: {}",
-                meeting_id
-            );
-            Err("Meeting not found or can't convert the json".into())
+            log_warn!("No editable summary for meeting_id: {}", meeting_id);
+            Err("The summary is missing or being regenerated.".into())
         }
         Err(e) => {
             log_error!("Failed to save meeting summary for {}: {}", meeting_id, e);
@@ -277,6 +276,7 @@ pub(super) async fn summary_snapshot(
 ) -> Result<SummaryResponse, String> {
     match SummaryRun::status(pool, &meeting_id).await {
         Ok(Some(process)) => {
+            let action_version = process.action_version();
             let status = process.status.to_lowercase();
             let error = process.error;
 
@@ -304,6 +304,7 @@ pub(super) async fn summary_snapshot(
                 data,
                 error,
                 user_edited: process.user_edited,
+                action_version,
             })
         }
         Ok(None) => {
@@ -326,6 +327,7 @@ pub(super) async fn summary_snapshot(
                 data: None,
                 error: None,
                 user_edited: false,
+                action_version: None,
             })
         }
         Err(e) => {

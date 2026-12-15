@@ -152,6 +152,24 @@ test('Generate waits for hydration and retry cannot replay a settled result over
   expect(current.userEdited).toBe(true);
 });
 
+test('only the current completed unedited snapshot is offered to action extraction', async () => {
+  response = { ...completed, actionVersion: 'eligible', data: JSON.stringify(completed.data) };
+  const root = await mount();
+  expect(current.actionSource?.actionVersion).toBe('eligible');
+  expect(current.actionSource?.data).toBe(updates.at(-1).value);
+  await act(async () => { current.setUserEdited(true); });
+  expect(current.actionSource).toBeNull();
+  await act(async () => root.unmount());
+
+  response = { ...pending, userEdited: false, actionVersion: 'stale' };
+  await mount();
+  expect(current.actionSource).toBeNull();
+  response = { ...response, status: 'cancelled' };
+  await act(async () => { await tick(); });
+  expect(current.actionSource).toBeNull();
+  expect(updates.at(-1).value).toEqual(previous);
+});
+
 test('missing process identity and stale meeting replies cannot authorize Stop or a new run', async () => {
   response = { ...pending, process_id: null };
   const root = await mount();

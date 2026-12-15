@@ -49,6 +49,7 @@ pub struct Transcript {
 pub struct SummaryProcess {
     pub meeting_id: String,
     pub meeting_name: Option<String>,
+    pub action_items_source: Option<String>,
     pub process_id: Option<String>,
     pub user_edited: bool,
     pub status: String,
@@ -63,6 +64,30 @@ pub struct SummaryProcess {
     pub metadata: Option<String>, // JSON
     pub result_backup: Option<String>, // Backup of result before regeneration
     pub result_backup_timestamp: Option<chrono::DateTime<chrono::Utc>>, // When backup was created
+}
+
+impl SummaryProcess {
+    /// Bind extraction to the exact stored result, even for legacy rows with
+    /// no job ID. Hash here so JS never has to reproduce SQLite's JSON bytes.
+    pub fn action_version(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        if !self.status.eq_ignore_ascii_case("completed")
+            || self.user_edited
+            || self.action_items_source.is_some()
+        {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        digest.update(self.meeting_id.as_bytes());
+        digest.update([0]);
+        digest.update(self.process_id.as_deref().unwrap_or_default().as_bytes());
+        digest.update([0]);
+        digest.update(self.updated_at.to_rfc3339());
+        digest.update([0]);
+        digest.update(self.result.as_ref()?.as_bytes());
+        Some(format!("{:x}", digest.finalize()))
+    }
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

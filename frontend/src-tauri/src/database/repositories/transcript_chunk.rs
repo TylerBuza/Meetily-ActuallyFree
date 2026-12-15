@@ -21,10 +21,12 @@ impl TranscriptChunksRepository {
             meeting_id
         );
         let now = Utc::now();
-        sqlx::query(
+        // Deletion can win during submission, even on a legacy connection
+        // without FK enforcement. Never recreate data for a missing meeting.
+        let saved = sqlx::query(
             r#"
             INSERT INTO transcript_chunks (meeting_id, transcript_text, model, model_name, chunk_size, overlap, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            SELECT id, ?, ?, ?, ?, ?, ? FROM meetings WHERE id = ?
             ON CONFLICT(meeting_id) DO UPDATE SET
                 transcript_text = excluded.transcript_text,
                 model = excluded.model,
@@ -34,15 +36,18 @@ impl TranscriptChunksRepository {
                 created_at = excluded.created_at
             "#
         )
-        .bind(meeting_id)
         .bind(text)
         .bind(model)
         .bind(model_name)
         .bind(chunk_size)
         .bind(overlap)
         .bind(now)
+        .bind(meeting_id)
         .execute(pool)
         .await?;
+        if saved.rows_affected() == 0 {
+            return Err(sqlx::Error::RowNotFound);
+        }
 
         Ok(())
     }

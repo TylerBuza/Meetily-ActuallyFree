@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 struct ActiveRun {
     id: String,
+    uses_http: bool,
     // Taken when the worker claims the terminal write. Keep the reservation
     // until after commit and event dispatch, even when Stop is too late.
     cancellable: Option<CancellationToken>,
@@ -18,12 +19,13 @@ struct ActiveRun {
 
 static RUNS: Lazy<Mutex<HashMap<String, ActiveRun>>> = Lazy::new(Default::default);
 
-/// Deleting the meeting also removes its Stop button. Once deletion commits,
-/// release any outstanding request, including one waiting without a deadline.
-pub(crate) fn cancel_deleted_meeting(meeting_id: &str) {
+/// Release the deleted row's HTTP request, even if it has no deadline. Local
+/// providers must drain normally: Built-in AI shares an untagged reply stream.
+pub(crate) fn cancel_deleted_meeting(meeting_id: &str, process_id: &str) {
     let runs = RUNS.lock().unwrap();
     if let Some(token) = runs
         .get(meeting_id)
+        .filter(|run| run.id == process_id && run.uses_http)
         .and_then(|run| run.cancellable.as_ref())
     {
         token.cancel();
@@ -59,12 +61,22 @@ impl SummaryRun {
     ) -> Result<Self, String> {
         // A later settings save applies only to the next run, never to
         // subsequent chunks or language passes of an accepted job.
-        let timeout = match provider {
-            LLMProvider::BuiltInAI | LLMProvider::ClaudeCli => None,
-            _ => SettingsRepository::get_summary_timeout(pool)
+        let uses_http = match provider {
+            LLMProvider::BuiltInAI | LLMProvider::ClaudeCli => false,
+            LLMProvider::OpenAI
+            | LLMProvider::Claude
+            | LLMProvider::Groq
+            | LLMProvider::Ollama
+            | LLMProvider::OpenRouter
+            | LLMProvider::CustomOpenAI => true,
+        };
+        let timeout = if uses_http {
+            SettingsRepository::get_summary_timeout(pool)
                 .await
                 .map_err(|e| format!("Could not read summary request timeout: {e}"))?
-                .duration(),
+                .duration()
+        } else {
+            None
         };
         let mut runs = RUNS.lock().unwrap();
         if runs.contains_key(meeting_id) {
@@ -80,6 +92,7 @@ impl SummaryRun {
             meeting_id.to_owned(),
             ActiveRun {
                 id: run.id.clone(),
+                uses_http,
                 cancellable: Some(run.token.clone()),
             },
         );

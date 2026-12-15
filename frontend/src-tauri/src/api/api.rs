@@ -1001,15 +1001,17 @@ pub async fn api_delete_meeting<R: Runtime>(
     let pool = state.db_manager.pool();
 
     match MeetingsRepository::delete_meeting(pool, &meeting_id).await {
-        Ok(true) => {
-            crate::summary::cancel_deleted_meeting(&meeting_id);
+        Ok(Some(deleted)) => {
+            if let Some(process_id) = deleted.summary_process_id {
+                crate::summary::cancel_deleted_meeting(&meeting_id, &process_id);
+            }
             log_info!("Successfully deleted meeting {}", meeting_id);
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Meeting deleted successfully"
             }))
         }
-        Ok(false) => {
+        Ok(None) => {
             log_warn!("Meeting not found or already deleted: {}", meeting_id);
             Err(format!(
                 "Meeting not found or could not be deleted: {}",

@@ -41,6 +41,7 @@ const state = {
   links: fx.speakerLinks.map((link) => ({ ...link })),
   notes: new Map<string, { markdown: string | null; json: unknown[] | null; updatedAt: string }>(),
   summaries: new Map<string, string | null>(),
+  summaryChanges: new Map<string, 'edited' | 'extracted'>(),
   summaryTimeout: { minutes: 5 } as { minutes: number } | 'unlimited',
   actionItems: [] as ActionItemRow[],
   actionSynced: new Set<string>(),
@@ -155,6 +156,11 @@ function previewPeaks(meetingId: string): number[] {
 function summary(meetingId: string) {
   if (!state.summaries.has(meetingId)) state.summaries.set(meetingId, fx.summaryFor(meetingId));
   return state.summaries.get(meetingId) ?? null;
+}
+
+// Fixtures have one initial version; a save or extraction retires it.
+function actionVersion(meetingId: string) {
+  return summary(meetingId) && !state.summaryChanges.has(meetingId) ? `preview:${meetingId}` : null;
 }
 
 function meeting(meetingId: string) {
@@ -566,11 +572,20 @@ function handle(cmd: string, args: Args): unknown {
     }
     case 'api_get_summary': {
       const text = summary(args.meetingId);
-      return { meeting_id: args.meetingId, process_id: null, status: text ? 'completed' : 'idle', data: text ? { markdown: text } : null };
+      return {
+        meeting_id: args.meetingId, process_id: null, status: text ? 'completed' : 'idle',
+        data: text ? { markdown: text } : null,
+        userEdited: state.summaryChanges.get(args.meetingId) === 'edited',
+        actionVersion: actionVersion(args.meetingId),
+      };
     }
     case 'api_save_meeting_summary': {
+      if (args.userEdit === false) throw new Error('Automatic changes require a versioned action-item sync');
       const data = args.summary ?? {};
-      if (typeof data.markdown === 'string') state.summaries.set(args.meetingId, data.markdown);
+      if (typeof data.markdown === 'string') {
+        state.summaries.set(args.meetingId, data.markdown);
+        state.summaryChanges.set(args.meetingId, 'edited');
+      }
       return null;
     }
     case 'api_save_transcript': {
@@ -837,6 +852,10 @@ function handle(cmd: string, args: Args): unknown {
       state.actionItems = state.actionItems.filter((entry) => entry.id !== args.id);
       return null;
     case 'api_sync_ai_action_items': {
+      if (!args.expectedVersion || args.expectedVersion !== actionVersion(args.meetingId)) return false;
+      state.summaryChanges.set(args.meetingId, 'extracted');
+      if (!args.summary) return true;
+      state.summaries.set(args.meetingId, args.summary.markdown);
       state.actionSynced.add(args.meetingId);
       state.actionItems = state.actionItems.filter((item) => item.meetingId !== args.meetingId || item.source !== 'ai' || item.edited);
       (args.items as any[]).forEach((draft, index) => {
@@ -859,7 +878,7 @@ function handle(cmd: string, args: Args): unknown {
           updatedAt: now(),
         });
       });
-      return state.actionItems.filter((item) => item.meetingId === args.meetingId).map(actionView);
+      return true;
     }
     case 'api_list_unsynced_action_meetings':
       return [];

@@ -528,6 +528,7 @@ export default function PageContent({
           <MeetingDocument
             meetingId={meeting.id}
             aiSummary={meetingData.aiSummary}
+            actionSource={summaryGeneration.actionSource}
             summaryUserEdited={summaryGeneration.userEdited}
             onSummaryEdited={() => summaryGeneration.setUserEdited(true)}
             statusUnavailable={summaryGeneration.statusUnavailable}

@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { Transcript, Summary } from '@/types';
 import { ModelConfig } from '@/components/ModelSettingsModal';
-import { watchSummary, type SummaryStatus } from '@/lib/summary-watch';
+import { watchSummary, type SummarySnapshot, type SummaryStatus } from '@/lib/summary-watch';
 import { parseSummaryData } from '@/lib/summary-markdown';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
@@ -112,6 +112,7 @@ export function useSummaryGeneration({
   const [summaryError, setSummaryError] = useState<string | null>(null);
 
   const [userEdited, setUserEdited] = useState(false);
+  const [actionSource, setActionSource] = useState<SummarySnapshot | null>(null);
   const [statusUnavailable, setStatusUnavailable] = useState(false);
   const watchRef = useRef<ReturnType<typeof watchSummary> | null>(null);
   const activeMeetingIdRef = useRef(meeting.id);
@@ -156,6 +157,8 @@ export function useSummaryGeneration({
       activeProcessIdRef.current = null;
       const data = parseSummaryData(snapshot.data);
       setUserEdited(!!snapshot.userEdited);
+      setActionSource(status === 'completed' && snapshot.actionVersion && !snapshot.userEdited
+        ? { ...snapshot, data } : null);
       setAiSummaryRef.current(data, status === 'idle' && !data && !startedId && !startFailure);
       if (first && startFailure) {
         setSummaryStatus('error');
@@ -834,6 +837,7 @@ export function useSummaryGeneration({
     summaryStatus,
     summaryError,
     userEdited,
+    actionSource: summaryStatus === 'completed' && !userEdited ? actionSource : null,
     setUserEdited,
     statusUnavailable,
     retryStatus: () => void watchRef.current?.refresh(),

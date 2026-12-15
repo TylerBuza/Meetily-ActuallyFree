@@ -9,6 +9,8 @@ export interface SummarySnapshot {
   data?: unknown;
   error?: string | null;
   userEdited?: boolean;
+  /** Only issued for a completed, unedited result awaiting extraction. */
+  actionVersion?: string | null;
 }
 
 /** A view owns only its status reads. Native code owns the run across navigation. */

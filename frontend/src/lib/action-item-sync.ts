@@ -10,7 +10,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { extractActionItems, fingerprint, locateInTranscript } from '@/lib/action-items';
 import { completeSummaryMarkdown, parseSummaryData } from '@/lib/summary-markdown';
-import { announceChange, listUnsyncedActionMeetings, syncAiActionItems, type ActionItem } from '@/lib/workspace-api';
+import type { SummarySnapshot } from '@/lib/summary-watch';
+import { announceChange, listUnsyncedActionMeetings, syncAiActionItems } from '@/lib/workspace-api';
 
 export interface TranscriptLine {
   id: string;
@@ -18,36 +19,37 @@ export interface TranscriptLine {
   text: string;
 }
 
-export interface SyncOutcome {
-  changed: boolean;
-  items?: ActionItem[];
-  /** The summary as saved after its action section was moved out. */
-  summary?: { markdown: string; original_markdown: string };
-}
-
 export async function syncMeetingActionItems(
   meetingId: string,
-  summaryData: unknown,
-  transcript?: TranscriptLine[],
-): Promise<SyncOutcome> {
-  const data = parseSummaryData(summaryData);
+  snapshot: SummarySnapshot,
+  transcript: TranscriptLine[] | 'backfill',
+): Promise<void> {
+  // An ID from the startup list is only a hint. Keep the version and data
+  // from the same read, including across the async transcript lookup.
+  if (snapshot?.meeting_id !== meetingId || snapshot.status !== 'completed' ||
+      snapshot.userEdited !== false || !snapshot.actionVersion) return;
+  const { actionVersion } = snapshot;
+  const data = parseSummaryData(snapshot.data);
   const markdown = completeSummaryMarkdown(data);
-  if (!markdown.trim()) return { changed: false };
+  if (!markdown.trim()) return;
   const result = extractActionItems(markdown);
-  if (!result.hadActionSection) return { changed: false };
+  if (!result.hadActionSection && transcript !== 'backfill') return;
 
+  const lines = transcript === 'backfill'
+    ? (result.hadActionSection ? await transcriptLines(meetingId) : [])
+    : transcript;
   const drafts = result.drafts.map((draft) => {
-    const located = transcript?.length ? locateInTranscript(draft.text, transcript) : null;
+    const located = lines.length ? locateInTranscript(draft.text, lines) : null;
     return { ...draft, audioTime: located?.audioTime ?? null, transcriptId: located?.transcriptId ?? null };
   });
-  const items = await syncAiActionItems(meetingId, drafts, fingerprint(result.remainingMarkdown));
-  const summary = {
+  const summary = result.hadActionSection ? {
     markdown: result.remainingMarkdown,
     original_markdown: typeof data?.original_markdown === 'string' ? data.original_markdown : markdown,
-  };
-  await invoke('api_save_meeting_summary', { meetingId, summary, userEdit: false });
-  announceChange('actions', { meetingId });
-  return { changed: true, items, summary };
+  } : null;
+  // The marker-only case uses the same guard. A rejected write must not
+  // fall through to an empty extraction or overwrite the open editor.
+  const committed = await syncAiActionItems(meetingId, drafts, fingerprint(result.remainingMarkdown), actionVersion, summary);
+  if (committed && summary) announceChange('actions', { meetingId, actionVersion, summary });
 }
 
 const BACKFILL_KEY = 'af-action-backfill-done';
@@ -82,23 +84,13 @@ export async function backfillActionItems(): Promise<void> {
     console.warn('[actions] Could not list meetings to backfill', error);
     return;
   }
-  let changed = 0;
   for (const meetingId of ids.slice(0, BACKFILL_LIMIT)) {
     try {
-      const response = await invoke<{ data?: unknown }>('api_get_summary', { meetingId });
-      const hasSection = extractActionItems(completeSummaryMarkdown(parseSummaryData(response?.data))).hadActionSection;
-      const outcome = await syncMeetingActionItems(meetingId, response?.data, hasSection ? await transcriptLines(meetingId) : undefined);
-      if (outcome.changed) {
-        changed += 1;
-      } else {
-        // Nothing to extract: record that this summary was read.
-        const markdown = completeSummaryMarkdown(parseSummaryData(response?.data));
-        await syncAiActionItems(meetingId, [], fingerprint(markdown));
-      }
+      const snapshot = await invoke<SummarySnapshot>('api_get_summary', { meetingId });
+      await syncMeetingActionItems(meetingId, snapshot, 'backfill');
     } catch (error) {
       console.warn('[actions] Backfill skipped a meeting', meetingId, error);
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
-  if (changed > 0) announceChange('actions');
 }

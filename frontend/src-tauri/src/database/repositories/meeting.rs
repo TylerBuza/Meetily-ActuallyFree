@@ -7,6 +7,11 @@ use tracing::{error, info};
 
 pub struct MeetingsRepository;
 
+#[derive(sqlx::FromRow)]
+pub struct DeletedMeeting {
+    pub summary_process_id: Option<String>,
+}
+
 impl MeetingsRepository {
     pub async fn get_meetings(pool: &SqlitePool) -> Result<Vec<MeetingModel>, sqlx::Error> {
         let meetings = sqlx::query_as::<_, MeetingModel>(
@@ -19,36 +24,25 @@ impl MeetingsRepository {
         Ok(meetings)
     }
 
-    pub async fn delete_meeting(pool: &SqlitePool, meeting_id: &str) -> Result<bool, SqlxError> {
+    pub async fn delete_meeting(
+        pool: &SqlitePool,
+        meeting_id: &str,
+    ) -> Result<Option<DeletedMeeting>, SqlxError> {
         if meeting_id.trim().is_empty() {
             return Err(SqlxError::Protocol(
                 "meeting_id cannot be empty".to_string(),
             ));
         }
 
-        let mut conn = pool.acquire().await?;
-        let mut transaction = conn.begin().await?;
-
-        match delete_meeting_with_transaction(&mut transaction, meeting_id).await {
-            Ok(success) => {
-                if success {
-                    transaction.commit().await?;
-                    info!(
-                        "Successfully deleted meeting {} and all associated data",
-                        meeting_id
-                    );
-                    Ok(true)
-                } else {
-                    transaction.rollback().await?;
-                    Ok(false)
-                }
-            }
-            Err(e) => {
-                let _ = transaction.rollback().await;
-                error!("Failed to delete meeting {}: {}", meeting_id, e);
-                Err(e)
-            }
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted = delete_meeting_with_transaction(&mut transaction, meeting_id).await?;
+        if deleted.is_some() {
+            transaction.commit().await?;
+            info!("Successfully deleted meeting {} and all associated data", meeting_id);
+        } else {
+            transaction.rollback().await?;
         }
+        Ok(deleted)
     }
 
     pub async fn get_meeting(
@@ -658,16 +652,19 @@ mod tests {
 async fn delete_meeting_with_transaction(
     transaction: &mut SqliteConnection,
     meeting_id: &str,
-) -> Result<bool, SqlxError> {
-    // Check if meeting exists
-    let meeting_exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM meetings WHERE id = ?")
-        .bind(meeting_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-
-    if meeting_exists.is_none() {
+) -> Result<Option<DeletedMeeting>, SqlxError> {
+    // Return only the job removed by this transaction. A delayed post-commit
+    // signal must not affect a replacement job for the same meeting ID.
+    let deleted = sqlx::query_as::<_, DeletedMeeting>(
+        "SELECT s.process_id AS summary_process_id FROM meetings m
+         LEFT JOIN summary_processes s ON s.meeting_id = m.id WHERE m.id = ?",
+    )
+    .bind(meeting_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if deleted.is_none() {
         error!("Meeting {} not found for deletion", meeting_id);
-        return Ok(false);
+        return Ok(None);
     }
 
     // Delete from related tables in proper order
@@ -718,5 +715,5 @@ async fn delete_meeting_with_transaction(
         .await?;
 
     // Contacts outlive their meetings; only deleting the contact removes it.
-    Ok(result.rows_affected() > 0)
+    Ok(deleted.filter(|_| result.rows_affected() > 0))
 }

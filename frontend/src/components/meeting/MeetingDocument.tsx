@@ -48,15 +48,15 @@ import {
   type ActionItem,
 } from '@/lib/workspace-api';
 import { syncMeetingActionItems, type TranscriptLine } from '@/lib/action-item-sync';
-import { extractActionItems } from '@/lib/action-items';
 import { completeSummaryMarkdown } from '@/lib/summary-markdown';
-import type { SummaryStatus } from '@/lib/summary-watch';
+import type { SummarySnapshot, SummaryStatus } from '@/lib/summary-watch';
 import { labelForCode } from '@/lib/summary-languages';
 import { readMeetingSummaryLanguage, saveMeetingSummaryLanguage } from '@/lib/summary-language-preferences';
 
 export interface MeetingDocumentProps {
   meetingId: string;
   aiSummary: any;
+  actionSource: SummarySnapshot | null;
   summaryUserEdited: boolean;
   onSummaryEdited: () => void;
   statusUnavailable: boolean;
@@ -141,6 +141,7 @@ export function MeetingDocument(props: MeetingDocumentProps) {
 function NotesTab({
   meetingId,
   aiSummary,
+  actionSource,
   summaryUserEdited: userEdited,
   onSummaryEdited,
   statusUnavailable,
@@ -188,22 +189,29 @@ function NotesTab({
   // ---- Action items --------------------------------------------------------
   const [items, setItems] = useState<ActionItem[]>([]);
   const [itemsLoaded, setItemsLoaded] = useState(false);
+  const itemsRead = useRef(0);
   const loadItems = useCallback(async () => {
+    const request = ++itemsRead.current;
     try {
-      setItems(await listActionItems({ meetingId }));
+      const rows = await listActionItems({ meetingId });
+      if (request === itemsRead.current) setItems(rows);
     } catch (error) {
       console.error('Failed to load action items', error);
     } finally {
-      setItemsLoaded(true);
+      if (request === itemsRead.current) setItemsLoaded(true);
     }
   }, [meetingId]);
   useEffect(() => {
     setItemsLoaded(false);
     void loadItems();
-    return onWorkspaceChange(['actions'], (detail) => {
+    const unsubscribe = onWorkspaceChange(['actions'], (detail) => {
       if (detail.source === 'list') return;
       if (!detail.meetingId || detail.meetingId === meetingId) void loadItems();
     });
+    return () => {
+      ++itemsRead.current;
+      unsubscribe();
+    };
   }, [meetingId, loadItems]);
 
   // ---- Summary -------------------------------------------------------------
@@ -220,28 +228,25 @@ function NotesTab({
   }, [markdown]);
 
   // Move a fresh summary's action section into the action list.
-  const syncing = useRef(false);
   const transcriptRef = useRef(transcript);
   transcriptRef.current = transcript;
+  const onSummaryChangeRef = useRef(onSummaryChange);
+  onSummaryChangeRef.current = onSummaryChange;
   useEffect(() => {
-    // A pending or restored result is the user's previous summary. Do not
-    // rewrite it or its action items as though it were a new completion.
-    if (summaryStatus !== 'completed' || userEdited || !aiSummary || syncing.current || !markdown.trim()) return;
-    // Only summaries that arrive from generation or storage are sorted; a
-    // section the user is typing into stays where they put it.
-    if (lastEditorMarkdown.current !== null && lastEditorMarkdown.current === markdown) return;
-    if (!extractActionItems(markdown).hadActionSection) return;
-    syncing.current = true;
-    void syncMeetingActionItems(meetingId, aiSummary, transcriptRef.current)
-      .then((outcome) => {
-        if (outcome.items) setItems(outcome.items);
-        if (outcome.summary) onSummaryChange(outcome.summary, 'system');
-      })
-      .catch((error) => console.error('Action item sync failed', error))
-      .finally(() => {
-        syncing.current = false;
-      });
-  }, [aiSummary, markdown, meetingId, onSummaryChange, summaryStatus, userEdited]);
+    // Startup backfill can win the same extraction. Both paths publish only
+    // committed changes; a new snapshot or a local keystroke retires this view.
+    if (!actionSource || actionSource.data !== aiSummary || actionSource.meeting_id !== meetingId) return;
+    lastEditorMarkdown.current = null;
+    const unsubscribe = onWorkspaceChange(['actions'], (detail) => {
+      if (detail.meetingId === meetingId && detail.actionVersion === actionSource.actionVersion &&
+          detail.summary && lastEditorMarkdown.current === null) {
+        onSummaryChangeRef.current(detail.summary, 'system');
+      }
+    });
+    void syncMeetingActionItems(meetingId, actionSource, transcriptRef.current)
+      .catch((error) => console.error('Action item sync failed', error));
+    return unsubscribe;
+  }, [actionSource, aiSummary, meetingId]);
 
   const summarySaver = useAutosave<NotesContent>(async (content) => {
     await invoke('api_save_meeting_summary', {
@@ -346,7 +351,10 @@ function NotesTab({
           {itemsLoaded ? (
             <ActionItemsList
               items={items}
-              onItemsChange={setItems}
+              onItemsChange={(next) => {
+                ++itemsRead.current;
+                setItems(next);
+              }}
               meetingId={meetingId}
               onSeek={onSeek}
               emptyText={hasSummary ? 'No action items were found.' : 'Items from the summary appear here. You can add your own any time.'}
