@@ -196,6 +196,12 @@ export function AppAudioSource({
   return (
     <div className={cn('space-y-2.5', compact && 'space-y-2')}>
       <ModeSwitch choice={choice} disabled={live} />
+      {choice.saveFailed && (
+        <p role="alert" className="text-xs text-af-text-2">
+          Recording is blocked until this choice is saved.{' '}
+          <button type="button" className="underline" onClick={choice.retrySave}>Retry save</button>
+        </p>
+      )}
       {choice.onlyApps && (
         <ul className="flex flex-wrap items-center gap-1.5">
           {choice.targets.map((target) => (

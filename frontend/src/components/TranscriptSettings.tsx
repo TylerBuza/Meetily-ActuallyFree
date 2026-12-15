@@ -10,6 +10,7 @@ import { Button } from './ui/button';
 import { Label } from './ui/label';
 import { Switch } from './ui/switch';
 import { RecordingPreferences } from './RecordingSettings';
+import { patchRecordingPreferences } from '@/lib/recording-preferences';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
 import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
@@ -99,8 +100,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const handleToggleRealTime = async (checked: boolean) => {
         setRealTimeTranscription(checked);
         try {
-            const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
-            await invoke('set_recording_preferences', { preferences: { ...prefs, real_time_transcription: checked } });
+            await patchRecordingPreferences({ real_time_transcription: checked });
             toast.success(checked ? 'Faster transcription enabled' : 'Standard transcription enabled', {
                 description: checked
                     ? 'Audio chunks will be streamed ~3.5s with rapid pause detection.'

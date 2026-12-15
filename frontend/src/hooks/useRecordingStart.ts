@@ -15,6 +15,7 @@ import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import { toast } from 'sonner';
 import { describeStartError } from '@/lib/recording-start-errors';
+import { waitForAppAudioChoice } from '@/hooks/useAppAudio';
 
 interface UseRecordingStartReturn {
   handleRecordingStart: () => Promise<void>;
@@ -41,12 +42,13 @@ export function useRecordingStart(
   showModal?: (name: 'modelSelector', message?: string) => void
 ): UseRecordingStartReturn {
   const [isAutoStarting, setIsAutoStarting] = useState(false);
+  const starting = useRef(false);
   const runtimeErrorRef = useRef<string | null>(null);
 
   const { clearTranscripts, setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive, meetings } = useSidebar();
   const { selectedDevices, ensureLanguageReady } = useConfig();
-  const { setStatus, isRecording: live } = useRecordingState();
+  const { setStatus, status, isRecording: live } = useRecordingState();
 
   // All launch routes use this recorder's choices. Keep them for a failed
   // attempt; once native capture starts, live mute state belongs to Rust.
@@ -178,17 +180,22 @@ export function useRecordingStart(
     // A detected call asked for this start (Labs meeting automation). A start
     // from the record button is the user's own and is never stopped for them.
     const automated = takeAutomatedStart();
+    // Claim the attempt synchronously: a tray event and a click can arrive
+    // before React commits STARTING, including while stopping the idle meter.
+    if (starting.current || live || isRecording ||
+        (status !== RecordingStatus.IDLE && status !== RecordingStatus.ERROR)) return false;
+    starting.current = true;
+    if (source !== 'home_page') setIsAutoStarting(true);
     const call = source === 'home_page' ? null : automated;
-    // Readying the model can take several seconds (it loads a large model
-    // into memory), so say so from the first step.
-    setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
-    const sttReady = await prefetchSttModel();
-    if (!sttReady) {
-      await reportModelNotReady(source);
-      return false;
-    }
 
     try {
+      setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
+      await invoke('stop_audio_level_monitoring').catch(() => undefined);
+      if (!await prefetchSttModel()) {
+        await reportModelNotReady(source);
+        return false;
+      }
+      await waitForAppAudioChoice();
       const startedAt = Date.now();
       const group = readPendingGroup();
       const title = automaticTitle(new Date(startedAt), group?.name, meetings.map((meeting) => meeting.title));
@@ -233,8 +240,14 @@ export function useRecordingStart(
       toast.error(title, { description: message, duration: 8000 });
       Analytics.trackButtonClick('start_recording_error', source);
       return false;
+    } finally {
+      starting.current = false;
+      setIsAutoStarting(false);
     }
   }, [
+    isRecording,
+    live,
+    status,
     prefetchSttModel,
     reportModelNotReady,
     meetings,
@@ -261,22 +274,19 @@ export function useRecordingStart(
     } catch {
       shouldAutoStart = false;
     }
-    if (!shouldAutoStart || isRecording || isAutoStarting) return;
+    if (!shouldAutoStart) return;
     sessionStorage.removeItem(AUTO_START_KEY);
-    setIsAutoStarting(true);
-    void startRecording('sidebar_auto').finally(() => setIsAutoStarting(false));
-  }, [isRecording, isAutoStarting, startRecording]);
+    void startRecording('sidebar_auto');
+  }, [startRecording]);
 
   // Tray, detected meetings, and start buttons elsewhere on this page.
   useEffect(() => {
     const handleDirectStart = () => {
-      if (isRecording || isAutoStarting) return;
-      setIsAutoStarting(true);
-      void startRecording('sidebar_direct').finally(() => setIsAutoStarting(false));
+      void startRecording('sidebar_direct');
     };
     window.addEventListener(START_RECORDING_EVENT, handleDirectStart);
     return () => window.removeEventListener(START_RECORDING_EVENT, handleDirectStart);
-  }, [isRecording, isAutoStarting, startRecording]);
+  }, [startRecording]);
 
   return {
     handleRecordingStart,

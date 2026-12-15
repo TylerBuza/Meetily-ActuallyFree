@@ -31,6 +31,7 @@ import { usePlatform } from '@/hooks/usePlatform';
 import { usePendingGroup } from '@/hooks/usePendingGroup';
 import { deviceDisplayName, UNAVAILABLE_DEVICE_VALUE, type AudioDeviceOption } from '@/lib/audio-devices';
 import type { RecordingPreferences } from '@/components/RecordingSettings';
+import { patchRecordingPreferences } from '@/lib/recording-preferences';
 import type { SelectedDevices } from '@/components/DeviceSelection';
 import { RecordingVoiceLane } from '@/components/RecordingVoiceLane';
 import { AppAudioSource, useAppAudioSupported } from '@/components/recording/AppAudioSource';
@@ -116,7 +117,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const [openLane, setOpenLane] = useState<'mic' | 'output' | null>(null);
   const [micGain, setMicGain] = useState(1);
   const [systemGain, setSystemGain] = useState(1);
-  const saveChain = useRef(Promise.resolve());
   const gainTimer = useRef<number | null>(null);
   const pendingGain = useRef<{ which: 'mic' | 'system'; value: number } | null>(null);
 
@@ -160,15 +160,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   const saveDevices = useCallback((next: SelectedDevices) => {
     setSelectedDevices(next);
-    saveChain.current = saveChain.current.then(async () => {
-      const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
-      await invoke('set_recording_preferences', {
-        preferences: {
-          ...prefs,
-          preferred_mic_device: next.micDevice,
-          preferred_system_device: next.systemDevice,
-        },
-      });
+    void patchRecordingPreferences({
+      preferred_mic_device: next.micDevice,
+      preferred_system_device: next.systemDevice,
     }).catch((error) => {
       console.error('Failed to save recording devices:', error);
       toast.error('Could not save the audio device', { description: errorText(error) });
@@ -180,16 +174,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     if (!pending) return;
     pendingGain.current = null;
     const { which, value } = pending;
-    saveChain.current = saveChain.current.then(async () => {
-      const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
-      await invoke('set_recording_preferences', {
-        preferences: {
-          ...prefs,
-          mic_gain: which === 'mic' ? value : prefs.mic_gain,
-          system_gain: which === 'system' ? value : prefs.system_gain,
-        },
-      });
-    }).catch((error) => {
+    void patchRecordingPreferences(which === 'mic' ? { mic_gain: value } : { system_gain: value }).catch((error) => {
       console.error('Failed to save audio sensitivity:', error);
       toast.error('Could not save sensitivity');
     });
@@ -255,7 +240,6 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     if (isStarting) return;
     // Busy for the whole start sequence; loading the model can take a while.
     setStartingHere(true);
-    await invoke('stop_audio_level_monitoring').catch(() => undefined);
     try {
       await onRecordingStart();
     } finally {

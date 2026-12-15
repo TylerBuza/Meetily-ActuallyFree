@@ -72,7 +72,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  // A mount read or poll can belong to the session before a native Start/Stop.
+  // A mount read or poll can resolve after a newer lifecycle or source event.
   const eventRevision = useRef(0);
 
   // NEW: Status setter with logging
@@ -197,6 +197,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
         // Recording paused
         const unlistenPaused = await recordingService.onRecordingPaused(() => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Recording paused event');
           setState(prev => ({
             ...prev,
@@ -208,6 +209,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
         // Recording resumed
         const unlistenResumed = await recordingService.onRecordingResumed(() => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Recording resumed event');
           setState(prev => ({
             ...prev,
@@ -218,6 +220,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         unsubscribers.push(unlistenResumed);
 
         const unlistenMicrophoneMute = await recordingService.onMicrophoneMuteChanged(({ muted }) => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] Microphone mute changed:', muted);
           setState(prev => ({
             ...prev,
@@ -227,6 +230,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         unsubscribers.push(unlistenMicrophoneMute);
 
         const unlistenSystemAudioMute = await recordingService.onSystemAudioMuteChanged(({ muted }) => {
+          eventRevision.current++;
           console.log('[RecordingStateContext] System audio mute changed:', muted);
           setState(prev => ({
             ...prev,

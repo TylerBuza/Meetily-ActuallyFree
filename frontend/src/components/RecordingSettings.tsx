@@ -7,6 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
+import { patchRecordingPreferences } from '@/lib/recording-preferences';
 
 /** A running app that can be recorded on its own (Windows and macOS). */
 export interface RecordableApp {
@@ -138,9 +139,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       const selectedFolder = await invoke<string | null>('select_recording_folder');
       if (!selectedFolder) return;
 
-      const current = await invoke<RecordingPreferences>('get_recording_preferences');
-      const newPreferences = { ...current, save_folder: selectedFolder };
-      await invoke('set_recording_preferences', { preferences: newPreferences });
+      const newPreferences = await patchRecordingPreferences({ save_folder: selectedFolder });
       setPreferences(newPreferences);
       updateRecordingsLocation(selectedFolder);
       onSave?.(newPreferences);
@@ -178,9 +177,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const savePreferences = async (patch: Partial<RecordingPreferences>) => {
     setSaving(true);
     try {
-      const current = await invoke<RecordingPreferences>('get_recording_preferences');
-      const prefs = { ...current, ...patch };
-      await invoke('set_recording_preferences', { preferences: prefs });
+      const prefs = await patchRecordingPreferences(patch);
       setPreferences(prefs);
       onSave?.(prefs);
 

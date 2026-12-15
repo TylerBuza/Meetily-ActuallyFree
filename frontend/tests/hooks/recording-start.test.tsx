@@ -7,12 +7,16 @@ const childrenOnly = ({ children }: any) => <>{children}</>;
 const events = new Map<string, (event: { payload: any }) => void>();
 const session = new Map<string, string>();
 const starts: any[] = [];
+const capturedScopes: string[][] = [];
 const changes: string[] = [];
 const error = mock(noop);
 const devices = { micDevice: null as string | null, systemDevice: null as string | null };
 let failStart = false;
 let modelReady: Promise<boolean>;
 let initialState: Promise<{ is_recording: boolean }>;
+let saveReady: Promise<void>;
+let prefs: any;
+const fixtureApp = { id: 'fixture', executable: 'fixture.exe', name: 'Fixture' };
 function emit(name: string, payload: any = {}) {
   events.get(name)?.({ payload });
 }
@@ -32,12 +36,20 @@ mock.module('@tauri-apps/api/core', () => ({
         return snapshot;
       }
       case 'get_audio_devices': return [];
-      case 'get_recording_preferences': return {};
+      case 'get_recording_preferences': return { ...prefs };
+      case 'get_recordable_apps': return [];
+      case 'set_recording_preferences':
+        await saveReady;
+        prefs = args.preferences;
+        return;
       case 'parakeet_has_available_models': return modelReady;
       case 'parakeet_is_model_loaded': return true;
       case 'start_recording_with_devices_and_meeting':
         starts.push(args);
         if (failStart) throw new Error('Could not read recording preferences');
+        capturedScopes.push(prefs.per_app_recording_enabled
+          ? prefs.per_app_targets.map((t: typeof fixtureApp) => t.executable)
+          : ['all']);
         emit('recording-started', {
           is_microphone_muted: args.initialMutes?.microphone ?? false,
           is_system_audio_muted: args.initialMutes?.system ?? false,
@@ -74,13 +86,24 @@ mock.module('@/components/ui/popover', () => ({
 }));
 
 const { RecordingControls } = await import('../../src/components/RecordingControls');
-const { RecordingStateProvider, useRecordingState } = await import('../../src/contexts/RecordingStateContext');
+const { RecordingStateProvider, RecordingStatus, useRecordingState } = await import('../../src/contexts/RecordingStateContext');
 const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
+const { useAppAudio } = await import('../../src/hooks/useAppAudio');
+const { patchRecordingPreferences } = await import('../../src/lib/recording-preferences');
 const { markAutomatedStart, automatedRecording } = await import('../../src/lib/meeting-automation');
-const { AUTO_START_KEY, START_RECORDING_EVENT } = await import('../../src/lib/recording-launch');
+const { AUTO_START_KEY, START_RECORDING_EVENT, launchRecording } = await import('../../src/lib/recording-launch');
+let choice: ReturnType<typeof useAppAudio>;
+let state: ReturnType<typeof useRecordingState>;
+let finishStop: () => void;
+function Picker() {
+  choice = useAppAudio();
+  return null;
+}
 function Recorder() {
   const [active, setActive] = useState(false);
-  const { isRecording } = useRecordingState();
+  state = useRecordingState();
+  finishStop = () => { setActive(false); state.setStatus(RecordingStatus.IDLE); };
+  const { isRecording } = state;
   const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart(active, setActive);
   return <RecordingControls isRecording={isRecording} onRecordingStart={handleRecordingStart}
     idleMutes={idleMutes} onToggleIdleMute={toggleIdleMute}
@@ -95,13 +118,16 @@ const click = (label: string) => act(async () => { button(label).onClick(); });
 const directStart = () => act(async () => { window.dispatchEvent(new Event(START_RECORDING_EVENT)); });
 const call = { app: 'Fixture', process: 'fixture.exe' };
 beforeEach(() => {
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  Object.defineProperty(globalThis, 'window', { configurable: true,
+    value: Object.assign(new EventTarget(), { location: { pathname: '/' } }) });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
     getItem: (key: string) => session.get(key) ?? null, removeItem: (key: string) => session.delete(key),
     setItem: (key: string, value: string) => session.set(key, value),
   } });
   session.clear();
-  starts.length = changes.length = 0;
+  starts.length = changes.length = capturedScopes.length = 0;
+  prefs = { per_app_recording_enabled: false, per_app_targets: [] };
+  saveReady = Promise.resolve();
   error.mockClear();
   failStart = false;
   devices.micDevice = devices.systemDevice = null;
@@ -127,6 +153,7 @@ test('record button sends idle microphone mute with selected devices; live chang
   expect(changes).toEqual(['set_system_audio_muted:true', 'set_microphone_muted:false']);
   expect(button('Unmute output')['aria-pressed']).toBe(true);
   await act(async () => emit('recording-stopped'));
+  await act(async () => finishStop());
   await click('Start recording');
   expect(starts[1].initialMutes).toEqual({ microphone: false, system: false });
 });
@@ -197,4 +224,95 @@ test('a stale idle snapshot cannot overwrite the new recording and its initial m
   await act(async () => resolve());
   expect(button('Unmute microphone')['aria-pressed']).toBe(true);
   expect(button('Stop recording').disabled).toBe(false);
+});
+
+test('one Start owns preflight even when an external start races the record button', async () => {
+  await mount();
+  let ready!: () => void;
+  modelReady = new Promise(resolve => { ready = () => resolve(true); });
+  await click('Mute microphone');
+  await act(async () => {
+    button('Start recording').onClick();
+    launchRecording(noop);
+    launchRecording(noop);
+  });
+  await act(async () => ready());
+  expect(starts.map(s => s.initialMutes)).toEqual([{ microphone: true, system: false }]);
+});
+
+test('delayed live snapshots cannot undo either mute or pause/resume events', async () => {
+  let tick!: () => void;
+  const realInterval = globalThis.setInterval;
+  globalThis.setInterval = ((fn: () => void, ms: number) => {
+    if (ms === 500) tick = fn;
+    return 0;
+  }) as unknown as typeof setInterval;
+  try {
+    await mount();
+    await click('Start recording');
+    for (const [event, field, old] of [
+      ['microphone-mute-changed', 'isMicrophoneMuted', false],
+      ['system-audio-mute-changed', 'isSystemAudioMuted', false],
+      ['recording-paused', 'isPaused', false],
+      ['recording-resumed', 'isPaused', true],
+    ] as const) {
+      let release!: () => void;
+      const snapshot = {
+        is_recording: true, is_paused: state.isPaused,
+        is_microphone_muted: state.isMicrophoneMuted, is_system_audio_muted: state.isSystemAudioMuted,
+      };
+      initialState = new Promise(resolve => { release = () => resolve(snapshot); });
+      tick();
+      await act(async () => emit(event, { muted: true }));
+      expect(state[field]).toBe(!old);
+      await act(async () => release());
+      expect(state[field]).toBe(!old);
+    }
+  } finally {
+    globalThis.setInterval = realInterval;
+  }
+});
+
+test('a Settings choice survives navigation; Start waits for the last scope and target save', async () => {
+  let release!: () => void;
+  saveReady = new Promise(resolve => { release = resolve; });
+  await act(async () => { root = create(<Picker />); });
+  await act(async () => choice.setOnlyApps(true));
+  await act(async () => choice.addApp(fixtureApp));
+  (window.location as { pathname: string }).pathname = '/settings';
+  const navigate = mock((_href: string) => {});
+  launchRecording(navigate);
+  expect(navigate).toHaveBeenCalledWith('/');
+  (window.location as { pathname: string }).pathname = '/';
+  await act(async () => root.update(<RecordingStateProvider><Recorder /></RecordingStateProvider>));
+  expect(capturedScopes).toEqual([]);
+  const gain = patchRecordingPreferences({ system_gain: 1.5 });
+  await act(async () => release());
+  await gain;
+  expect(capturedScopes).toEqual([['fixture.exe']]);
+  expect(prefs.per_app_recording_enabled).toBe(true);
+  expect(prefs.per_app_targets[0].executable).toBe('fixture.exe');
+  expect(prefs.system_gain).toBe(1.5);
+});
+
+test('a failed restricted choice blocks capture until successfully stored', async () => {
+  prefs.per_app_targets = [fixtureApp];
+  await act(async () => { root = create(<RecordingStateProvider><Picker /><Recorder /></RecordingStateProvider>); });
+  let reject!: (error: Error) => void;
+  saveReady = new Promise((_, fail) => { reject = fail; });
+  await act(async () => choice.setOnlyApps(true));
+  await click('Mute output');
+  await click('Start recording');
+  await act(async () => reject(new Error('fixture write failed')));
+  expect(starts).toEqual([]);
+  expect(choice.saveFailed && choice.onlyApps).toBe(true);
+  expect(button('Unmute output').disabled).toBe(false);
+  await directStart();
+  expect(starts).toEqual([]);
+  saveReady = Promise.resolve();
+  await act(async () => choice.retrySave());
+  expect(choice.saveFailed).toBe(false);
+  await click('Start recording');
+  expect(capturedScopes).toEqual([['fixture.exe']]);
+  expect(starts[0].initialMutes.system).toBe(true);
 });

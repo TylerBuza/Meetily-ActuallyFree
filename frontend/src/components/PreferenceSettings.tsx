@@ -8,6 +8,7 @@ import { toast } from "sonner"
 import Analytics from "@/lib/analytics"
 import { useConfig, NotificationSettings } from "@/contexts/ConfigContext"
 import { ThemePicker } from "@/components/settings/ThemePicker"
+import { patchRecordingPreferences } from "@/lib/recording-preferences"
 
 export function PreferenceSettings() {
   const {
@@ -158,12 +159,7 @@ export function PreferenceSettings() {
       const selectedFolder = await invoke<string | null>('select_recording_folder');
       if (!selectedFolder) return;
 
-      const preferences = await invoke<Record<string, unknown> & { save_folder: string }>(
-        'get_recording_preferences',
-      );
-      await invoke('set_recording_preferences', {
-        preferences: { ...preferences, save_folder: selectedFolder },
-      });
+      await patchRecordingPreferences({ save_folder: selectedFolder });
       updateRecordingsLocation(selectedFolder);
       toast.success('Recordings folder updated');
       Analytics.track('recordings_folder_changed', { source: 'preferences' }).catch(console.error);

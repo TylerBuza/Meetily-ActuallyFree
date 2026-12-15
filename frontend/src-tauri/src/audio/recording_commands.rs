@@ -254,6 +254,26 @@ fn capture_device(name: &str, expected: DeviceType) -> Result<AudioDevice, Strin
         })
 }
 
+#[cfg(not(target_os = "macos"))]
+async fn resolve_system_device(
+    name: Option<&str>,
+    per_app_enabled: bool,
+) -> Result<Option<Arc<AudioDevice>>, String> {
+    // Windows process loopback has no output endpoint. The manager validates
+    // the chosen targets separately and will reject an empty or invalid list.
+    if cfg!(target_os = "windows") && per_app_enabled {
+        return Ok(None);
+    }
+    if let Some(name) = name {
+        let device = capture_device(name, DeviceType::Output)?;
+        match get_device_and_config(&device).await {
+            Ok(_) => return Ok(Some(Arc::new(device))),
+            Err(error) => warn!("Requested output '{name}' is unavailable ({error}); using the current default"),
+        }
+    }
+    Ok(default_output_device().ok().map(Arc::new))
+}
+
 /// Start recording with default devices
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     start_recording_with_meeting_name(app, None, InitialMutes::default()).await
@@ -387,33 +407,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     };
 
     #[cfg(not(target_os = "macos"))]
-    let system_device = match preferred_system_name {
-        Some(pref_name) => {
-            info!("ðŸ”Š Attempting to use preferred system audio: '{}'", pref_name);
-            let device = capture_device(&pref_name, DeviceType::Output)?;
-            match get_device_and_config(&device).await {
-                Ok(_) => Some(Arc::new(device)),
-                Err(e) => {
-                    warn!("Preferred system audio '{}' is no longer available: {}; using default", pref_name, e);
-                    default_output_device().ok().map(Arc::new)
-                }
-            }
-        }
-        None => {
-            info!("ðŸ”Š No system audio preference set, using system default");
-            match default_output_device() {
-                Ok(device) => {
-                    info!("âœ… Using default system audio: '{}'", device.name);
-                    Some(Arc::new(device))
-                }
-                Err(e) => {
-                    warn!("âš ï¸ No default system audio available: {}", e);
-                    warn!("   Recording will continue with microphone only");
-                    None // System audio is optional
-                }
-            }
-        }
-    };
+    let system_device = resolve_system_device(preferred_system_name.as_deref(), per_app_enabled).await?;
 
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
@@ -655,21 +649,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     };
 
     #[cfg(not(target_os = "macos"))]
-    let system_device = if let Some(ref name) = system_device_name {
-        let preferred = capture_device(name, DeviceType::Output)?;
-        match get_device_and_config(&preferred).await {
-            Ok(_) => Some(Arc::new(preferred)),
-            Err(error) => {
-                warn!(
-                    "Requested system device '{}' is unavailable ({}); using the current default",
-                    name, error
-                );
-                default_output_device().ok().map(Arc::new)
-            }
-        }
-    } else {
-        default_output_device().ok().map(Arc::new)
-    };
+    let system_device = resolve_system_device(system_device_name.as_deref(), preferences.per_app_recording_enabled).await?;
 
     device_diagnostic.complete();
     // Async-first approach for custom devices - no more blocking operations!
@@ -1319,6 +1299,15 @@ async fn stop_recording_impl<R: Runtime>(
 #[cfg(test)]
 mod capture_device_tests {
     use super::{capture_device, DeviceType};
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn chosen_apps_ignore_hidden_output_only_for_process_loopback() {
+        let hidden = Some("Not an output (input)");
+        assert!(super::resolve_system_device(hidden, true).await.unwrap().is_none());
+        assert!(super::resolve_system_device(hidden, false).await.unwrap_err().contains("output"));
+        assert!(capture_device("Not a mic (output)", DeviceType::Input).is_err());
+    }
 
     #[test]
     fn capture_device_requires_a_name_and_matching_source_before_resolution() {

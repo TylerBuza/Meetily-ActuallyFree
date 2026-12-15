@@ -16,7 +16,7 @@ Omitting the object keeps the old unmuted default. Both Rust start paths pass
 it through `RecordingManager` to `RecordingState` before publishing recording
 or opening streams. `recording-started` now includes `is_microphone_muted` and
 `is_system_audio_muted`. `RecordingStateContext` ignores outstanding snapshots
-from before a Start/Stop event.
+from before a Start/Stop, pause/resume or source mute event.
 
 At `5ff89c4` the card applied mutes *after* the started event. A synthetic
 1,024-sample callback per lane before those commands passed 545 nonzero mic
@@ -59,3 +59,23 @@ rejection before capture. Frontend `tests/hooks/recording-start.test.tsx` and
 `tests/lib/recording-start-errors.test.ts` check that an empty choice reaches
 validation and lane errors offer the correct fix. Native file tests exercise
 the preflight and decoder, not a running Tauri store or its exit handler.
+
+### Changes immediately before Start
+
+At `f9006f6`, selecting **Only chosen apps** and starting while the save was
+delayed still captured the previous all-audio scope in a simulated native
+Start. The same happened on write failure. `lib/recording-preferences.ts`
+now sequences read-modify-write operations across both pickers, the device
+and gain controls, and Settings. `useAppAudio` keeps the latest pending or
+failed choice in this WebView across route changes. `useRecordingStart`
+waits for it before invoking native Start. An unsuccessful choice stays
+visible and blocks further attempts until **Retry save** or a new selection
+succeeds. A full WebView restart loads the last saved settings.
+
+Windows process loopback uses the selected apps, so `resolve_system_device`
+skips the hidden output in that mode only. Both native paths still validate
+the mic and validate the output for all-computer-audio capture. The
+`capture_device_tests` filter includes a synthetic invalid output for both
+modes. `recording-start.test.tsx` exercises delayed and rejected saves,
+Settings navigation, competing gain updates, overlapping Start actions
+and late live-state responses using simulated IPC.
