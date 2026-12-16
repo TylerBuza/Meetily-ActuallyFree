@@ -384,6 +384,26 @@ impl RecordingSaver {
         }
     }
 
+    async fn finalize_mixed_track(&self) -> Result<PathBuf, String> {
+        let mixed = self
+            .mixed_saver
+            .as_ref()
+            .ok_or("No audio (mixed) saver initialized")?;
+        let result = mixed.lock().await.finalize().await;
+        if result.is_err() {
+            // Stop drops the saver on error. Keep the buffered mic/system
+            // windows alongside the mixed checkpoints for a later recovery.
+            for (label, source) in [("mic", &self.mic_saver), ("system", &self.system_saver)] {
+                if let Some(source) = source {
+                    if let Err(e) = source.lock().await.flush_pending_checkpoint() {
+                        warn!("Failed to checkpoint pending {label} audio after mixed failure: {e}");
+                    }
+                }
+            }
+        }
+        result.map_err(|e| format!("Failed to finalize audio (mixed): {e}"))
+    }
+
     /// Stop and save using incremental saving approach
     ///
     /// # Arguments
@@ -420,41 +440,23 @@ impl RecordingSaver {
 
         // Finalize all tracks. Mixed is required; mic/system are best-effort
         // (one side may be silent the whole meeting).
-        async fn finalize_track(
+        async fn finalize_source(
             saver: &Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
             label: &str,
-            required: bool,
-        ) -> Result<Option<PathBuf>, String> {
-            let Some(saver_arc) = saver else {
-                return if required {
-                    Err(format!("No {label} saver initialized"))
-                } else {
-                    Ok(None)
-                };
-            };
-            let mut guard = saver_arc.lock().await;
+        ) -> Option<PathBuf> {
+            let mut guard = saver.as_ref()?.lock().await;
             match guard.finalize().await {
-                Ok(path) => {
-                    info!("✅ Finalized {label}: {}", path.display());
-                    Ok(Some(path))
-                }
+                Ok(path) => Some(path),
                 Err(e) => {
-                    if required {
-                        error!("❌ Failed to finalize {label}: {e}");
-                        Err(format!("Failed to finalize {label}: {e}"))
-                    } else {
-                        warn!("⚠️ Optional track {label} not finalized: {e}");
-                        Ok(None)
-                    }
+                    warn!("⚠️ Optional track {label} not finalized: {e}");
+                    None
                 }
             }
         }
 
-        let final_audio_path = finalize_track(&self.mixed_saver, "audio (mixed)", true)
-            .await?
-            .ok_or_else(|| "Mixed audio path missing".to_string())?;
-        let mic_audio_path = finalize_track(&self.mic_saver, "mic", false).await?;
-        let system_audio_path = finalize_track(&self.system_saver, "system", false).await?;
+        let final_audio_path = self.finalize_mixed_track().await?;
+        let mic_audio_path = finalize_source(&self.mic_saver, "mic").await;
+        let system_audio_path = finalize_source(&self.system_saver, "system").await;
 
         // Save final transcripts.json with validation
         if let Some(folder) = &self.meeting_folder {
@@ -578,6 +580,58 @@ mod tests {
         let segments = saver.get_transcript_segments();
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].text, "updated");
+    }
+
+    #[tokio::test]
+    async fn failed_mixed_publication_preserves_pending_sources_for_recovery() {
+        use super::super::incremental_saver::recover_audio_from_checkpoints;
+        use super::super::recording_state::DeviceType;
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.set_recordings_folder(temp.path().to_owned());
+        saver.set_meeting_name(Some("Interrupted Stop".to_string()));
+        let sender = saver.start_accumulation(true).unwrap();
+        let folder = saver.get_meeting_folder().unwrap().clone();
+        for (device_type, sample) in [
+            (DeviceType::Microphone, 0.1),
+            (DeviceType::System, 0.2),
+            (DeviceType::Mixed, 0.3),
+        ] {
+            sender
+                .send(AudioChunk {
+                    data: vec![sample; 4800],
+                    sample_rate: 48000,
+                    timestamp: 0.0,
+                    chunk_id: 1,
+                    device_type,
+                })
+                .unwrap();
+        }
+        drop(sender);
+        saver.accumulation_handle.take().unwrap().await.unwrap();
+
+        // Block promotion after FFmpeg finishes, without blocking checkpoint writes.
+        let destination = folder.join("audio.mp4");
+        fs::create_dir(&destination).unwrap();
+        assert!(saver.finalize_mixed_track().await.is_err());
+        drop(saver);
+        for track in ["audio", "mic", "system"] {
+            let path = folder.join(format!(".checkpoints/{track}/{track}_chunk_000.mp4"));
+            assert!(path.is_file(), "missing {track} checkpoint");
+        }
+
+        fs::rename(destination, folder.join("obstruction")).unwrap();
+        let status = recover_audio_from_checkpoints(folder.to_str().unwrap().to_owned(), 48000)
+            .await
+            .unwrap();
+        assert_eq!(status.status, "success", "{}", status.message);
+        assert_eq!(status.chunk_count, 1);
+        assert_ne!(
+            fs::read(folder.join("mic.mp4")).unwrap(),
+            fs::read(folder.join("system.mp4")).unwrap()
+        );
     }
 
     #[tokio::test]
