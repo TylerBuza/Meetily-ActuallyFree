@@ -428,6 +428,10 @@ The callback changes its own atomic phase and uses a capacity-one wakeup. A
 session forwarder reads the current attempt, updates the Windows route monitor
 only for confirmed outputs and emits `recording-output-changed` to the main
 window. Failure shows a toast and a persistent Retry action on the recorder.
+As with route warnings, `show_simple_notification` also requests a native
+notification, so compact mode can surface the loss while the main window is
+hidden. This respects notification consent, OS permissions and Do Not Disturb.
+The warning describes only the lost output: the mic may be muted or paused.
 Retirement gates both streams before Stop drains workers. Native ownership
 checks and the picker reject stale callbacks, notifications and replies.
 
