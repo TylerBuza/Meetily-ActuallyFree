@@ -522,10 +522,16 @@ pub mod windows_loopback {
 
         let mut f32_buffer = Vec::new();
 
-        while !stop_flag.load(Ordering::Relaxed) {
+        // The shared stop_flag also stops the mixer, so don't set it early.
+        // Stop can win while waiting or between packets in the same wake.
+        // Finish and release a buffer already acquired, but don't get another.
+        let capturing = || {
+            !stop_flag.load(Ordering::Relaxed) && !crate::audio::recording_commands::is_stopping()
+        };
+        while capturing() {
             let wait_res = unsafe { WaitForSingleObject(event, 200) };
             if wait_res == WAIT_OBJECT_0 {
-                loop {
+                while capturing() {
                     let mut p_data = std::ptr::null_mut();
                     let mut num_frames = 0u32;
                     let mut flags = 0u32;
@@ -588,11 +594,13 @@ pub mod windows_loopback {
         queue.extend(data.iter().copied());
     }
 
-    fn mix_queued_packets(queues: &[Mutex<VecDeque<f32>>], mixed: &mut [f32]) {
+    fn mix_queued_packets(queues: &[Mutex<VecDeque<f32>>], mixed: &mut [f32]) -> usize {
         mixed.fill(0.0);
+        let mut filled = 0;
         for queue in queues {
             if let Ok(mut queue) = queue.lock() {
                 let count = queue.len().min(mixed.len());
+                filled = filled.max(count);
                 for (out, sample) in mixed.iter_mut().zip(queue.drain(..count)) {
                     *out += sample;
                 }
@@ -601,6 +609,7 @@ pub mod windows_loopback {
         for sample in mixed {
             *sample = sample.clamp(-1.0, 1.0);
         }
+        filled
     }
 
     pub fn start_multi_process_loopback(
@@ -683,8 +692,12 @@ pub mod windows_loopback {
                     next_tick = now;
                 }
 
-                mix_queued_packets(&queues_mixer, &mut mixed_buffer);
-                proc_mixer.process_audio_data(&mixed_buffer);
+                let filled = mix_queued_packets(&queues_mixer, &mut mixed_buffer);
+                // Keep draining accepted packets, not synthetic ticks of
+                // silence while the manager is waiting for native teardown.
+                if filled > 0 || !crate::audio::recording_commands::is_stopping() {
+                    proc_mixer.process_audio_data(&mixed_buffer);
+                }
             }
 
             log::info!("🛑 Multi-app audio mixer thread stopped");
@@ -737,6 +750,20 @@ pub mod windows_loopback {
         use crate::audio::devices::{AudioDevice, DeviceType as AudioDeviceType};
         use crate::audio::pipeline::AudioCapture;
         use crate::audio::recording_state::{DeviceType, InitialMutes};
+
+        #[test]
+        fn stop_drain_distinguishes_accepted_silence_and_final_partial_from_empty_ticks() {
+            let queues = [Mutex::new(VecDeque::new()), Mutex::new(VecDeque::new())];
+            enqueue_packet(&mut queues[0].lock().unwrap(), &[0.0; 960]);
+            enqueue_packet(&mut queues[1].lock().unwrap(), &[0.0; 960]);
+            enqueue_packet(&mut queues[1].lock().unwrap(), &[0.25; 274]);
+            let mut mixed = [0.0; 960];
+            assert_eq!(mix_queued_packets(&queues, &mut mixed), 960);
+            assert_eq!(mixed, [0.0; 960]);
+            assert_eq!(mix_queued_packets(&queues, &mut mixed), 274);
+            assert_eq!(mixed[..274], [0.25; 274]);
+            assert_eq!(mix_queued_packets(&queues, &mut mixed), 0);
+        }
 
         #[test]
         fn process_packets_stay_silent_when_mixed_after_unmute() {

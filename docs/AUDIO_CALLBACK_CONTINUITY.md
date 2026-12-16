@@ -342,6 +342,32 @@ with the pinned cidre Rust bindings. This does not qualify Apple linking or
 physical capture. Mute is sampled per callback, not retroactively from timestamps
 for audio still buffered in the OS. Pause and queue-overflow policy are separate.
 
+## Non-CPAL producers during Stop
+
+The Stop claim also precedes the normal shutdown of the Windows process
+loopback and macOS recording taps. In `capture/per_app.rs` the process reader
+checks before each `GetBuffer`, including after the event wait. An acquired
+packet finishes normally. The separate mixer keeps its existing stop flag:
+it can consume queued packets, including actual silence, without generating
+empty ticks during slow teardown. Setting that flag at the initial claim
+would stop the mixer before its readers.
+
+In `capture/tap_queue.rs` a recording tap reports end of input on the first
+packet after Stop. A permission probe stays independent. `capture/core_audio.rs`
+uses its existing wake path; the poller empties the ring before EOF and the
+task in `stream.rs` delivers its partial batch without a fatal disconnect.
+The callback does not wait for a drain. This adds no shutdown wait: a stalled
+tap, the existing task abort or final mixer teardown can still cut short a
+backlog that has not reached `AudioCapture`.
+
+In controlled replays, Stop during the Windows event wait or between two
+packet reads admitted 1,440 late stereo frames before the guards, zero after;
+the 480 accepted frames remained. The host-simulated Apple callback and
+poller kept all 384 accepted samples and rejected all 640 late ones, including
+when the reader needed waking. Native filter `queued_system_mute` covers the
+ring, partial batch, probe and mixer. These checks use synthetic packets,
+not physical devices or Apple native bindings.
+
 ## Live device switches and reconnects
 
 `RecordingManager::attempt_device_reconnect` matches both endpoint name and

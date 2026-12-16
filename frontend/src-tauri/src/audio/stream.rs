@@ -674,7 +674,7 @@ impl AudioStream {
                         }
                         Ok(None) => break,
                         Err(_) => {
-                            if !state_for_stream.is_recording() {
+                            if !state_for_stream.is_recording() || is_stopping() {
                                 break;
                             }
                             // A stalled system tap must not end the meeting: the
@@ -697,7 +697,7 @@ impl AudioStream {
                             "Core Audio sample rate changed during recording: {} -> {} Hz",
                             sample_rate, current_sample_rate
                         );
-                        if StreamCallbacks::claim_end(&phase) {
+                        if !is_stopping() && StreamCallbacks::claim_end(&phase) {
                             state_for_stream.report_error(AudioError::SampleRateUnsupported);
                         }
                         terminal_error_reported = true;
@@ -724,7 +724,7 @@ impl AudioStream {
                     capture.process_audio_data(&buffer);
                 }
 
-                if !terminal_error_reported && state_for_stream.is_recording()
+                if !terminal_error_reported && state_for_stream.is_recording() && !is_stopping()
                     && StreamCallbacks::claim_end(&phase)
                 {
                     error!("Core Audio stream ended unexpectedly for {}", device_name);
