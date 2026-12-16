@@ -113,6 +113,8 @@ the sidebar can reduce), not just viewport width; this retains the minimum
 transcript and notes widths from issue #25. The existing wrapped toolbars and
 Export access remain in `components/meeting/MeetingHeader.tsx` and
 `MeetingDocument.tsx`. Narrow-content browser checks are still required.
+For **Your notes** in a saved meeting, see [meeting notes](MEETING_NOTES.md)
+for edit ownership, write ordering, navigation, and retry behavior.
 
 ```text
 recording_commands.rs: start command

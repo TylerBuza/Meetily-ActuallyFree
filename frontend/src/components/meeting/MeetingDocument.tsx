@@ -39,12 +39,11 @@ import { ChatThread } from '@/components/chat/ChatThread';
 import { LanguagePickerPopover } from '@/components/LanguagePickerPopover';
 import { ModelSettingsModal, type ModelConfig } from '@/components/ModelSettingsModal';
 import { useAutosave, saveStateLabel, type SaveState } from '@/hooks/useAutosave';
+import { useMeetingNotes } from '@/hooks/meeting-details/useMeetingNotes';
 import {
   askMeeting,
-  getMeetingNotes,
   listActionItems,
   onWorkspaceChange,
-  saveMeetingNotes,
   type ActionItem,
 } from '@/lib/workspace-api';
 import { readCommittedExtraction, syncMeetingActionItems, type TranscriptLine } from '@/lib/action-item-sync';
@@ -101,6 +100,41 @@ function SaveIndicator({ state }: { state: SaveState }) {
   const label = saveStateLabel(state);
   if (!label) return null;
   return <span className={cn('text-[11px]', state === 'error' ? 'text-af-danger' : 'text-af-text-4')}>{label}</span>;
+}
+
+function YourNotes({ meetingId }: { meetingId: string }) {
+  const notes = useMeetingNotes(meetingId);
+  return (
+    <section>
+      <SectionTitle
+        icon={NotebookPen}
+        aside={notes.state === 'error' ? (
+          <span role="alert" className="flex items-center gap-2 text-xs text-af-danger">
+            Not saved
+            <Button size="xs" variant="secondary" onClick={notes.retrySave}>Retry save</Button>
+          </span>
+        ) : <SaveIndicator state={notes.state} />}
+      >
+        Your notes
+      </SectionTitle>
+      {notes.initial === 'loading' ? (
+        <Skeleton className="h-16 w-full" />
+      ) : notes.initial === 'error' ? (
+        <div role="alert" className="flex items-center gap-3 text-xs text-af-text-2">
+          Could not load your notes.
+          <Button size="xs" variant="secondary" onClick={notes.retryLoad}>Retry</Button>
+        </div>
+      ) : (
+        <NotesEditor
+          initialBlocks={notes.initial.json}
+          initialMarkdown={notes.initial.markdown}
+          placeholder="Write your own notes. They stay yours: summaries never overwrite them."
+          onLoadError={notes.loadFailed}
+          onDraft={notes.schedule}
+        />
+      )}
+    </section>
+  );
 }
 
 export function MeetingDocument(props: MeetingDocumentProps) {
@@ -166,26 +200,6 @@ function NotesTab({
   regenerateRequest,
   onRegenerateRequestHandled,
 }: MeetingDocumentProps) {
-  // ---- Notes ---------------------------------------------------------------
-  const [notes, setNotes] = useState<{ loaded: boolean; json: unknown[] | null; markdown: string | null }>({
-    loaded: false,
-    json: null,
-    markdown: null,
-  });
-  useEffect(() => {
-    let cancelled = false;
-    setNotes({ loaded: false, json: null, markdown: null });
-    void getMeetingNotes(meetingId)
-      .then((stored) => !cancelled && setNotes({ loaded: true, json: stored?.json ?? null, markdown: stored?.markdown ?? null }))
-      .catch(() => !cancelled && setNotes({ loaded: true, json: null, markdown: null }));
-    return () => {
-      cancelled = true;
-    };
-  }, [meetingId]);
-  const notesSaver = useAutosave<NotesContent>((content) =>
-    saveMeetingNotes(meetingId, content.markdown.trim() ? content.markdown : null, content.markdown.trim() ? content.json : null),
-  );
-
   // ---- Action items --------------------------------------------------------
   const [items, setItems] = useState<ActionItem[]>([]);
   const [itemsLoaded, setItemsLoaded] = useState(false);
@@ -334,23 +348,7 @@ function NotesTab({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-3xl space-y-8 px-10 pb-16 pt-6">
-        {/* Notes */}
-        <section>
-          <SectionTitle icon={NotebookPen} aside={<SaveIndicator state={notesSaver.state} />}>
-            Your notes
-          </SectionTitle>
-          {notes.loaded ? (
-            <NotesEditor
-              key={`notes-${meetingId}`}
-              initialBlocks={notes.json}
-              initialMarkdown={notes.markdown}
-              placeholder="Write your own notes. They stay yours: summaries never overwrite them."
-              onChange={notesSaver.schedule}
-            />
-          ) : (
-            <Skeleton className="h-16 w-full" />
-          )}
-        </section>
+        <YourNotes key={meetingId} meetingId={meetingId} />
 
         {/* Action items */}
         <section>
