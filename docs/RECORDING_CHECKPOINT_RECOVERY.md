@@ -83,6 +83,19 @@ the hook skips marking and cleanup and a later import can duplicate the row.
 
 ## Stop persistence follow-up
 
+At `7d8fbe1`, holding checkpoint `000` open on Windows without delete
+sharing let Stop publish all 144 AAC packets, then delete `001` and `002`.
+After releasing the handle, a simulated reload before database save treated
+`000` alone as complete and replaced the MP4 with 48 packets.
+
+Stop now deletes in ascending numeric order and stops at the first failure.
+A lock on `000` leaves all three chunks for a complete retry. A lock on
+`001` or `002` leaves only a suffix starting above zero, which recovery
+rejects before publication. With no lock, cleanup leaves no checkpoints.
+`stop_cleanup_never_leaves_a_recoverable_prefix` checks all four cases on
+Windows, including the final MP4 digest. A separate generated three-second
+replay retained all 144 packet hashes, PTS, DTS and durations in every case.
+
 At `0daec06`, the transcript listener still wrote drained updates to the
 detached accumulator after Stop took the recording manager. A blocked mixed
 destination left `transcripts.json` at “early” despite the accumulator's
@@ -110,7 +123,7 @@ failed retry, a missing index, source-only corruption, blocked promotion and
 recovery after the original inputs or destination were restored. The existing
 legacy, long-name ordering, two-checkpoint and empty-recording tests also ran.
 
-**25 passed**: 18 in-tree tests and seven isolated replays. The original
+**27 passed**: 19 in-tree tests and eight isolated replays. The original
 three-chunk case and a half-truncated middle MP4 now fail without publishing
 a prefix. After restoring the fixture, FFprobe found 144 packets (3.021333
 seconds): every packet's SHA-256 matched its input in sequence, and PTS, DTS
@@ -132,11 +145,10 @@ unknown state, reload during capture, stale scans and confirmations, changes
 during mux, database and cleanup awaits, and transcript speaker/timing retention.
 
 For the integrated native tests with the normal Windows build prerequisites
-and frontend export, use these filters from the repository root:
+and frontend export, run both filters together from the repository root:
 
 ```text
-cargo test -p meetily --lib --no-default-features audio::incremental_saver::tests
-cargo test -p meetily --lib --no-default-features audio::recording_saver::tests
+cargo test -p meetily --lib --no-default-features -- audio::incremental_saver::tests audio::recording_saver::tests
 ```
 
 This is a mux and recovery check. It cannot reconstruct missing samples or

@@ -187,7 +187,10 @@ impl IncrementalAudioSaver {
         let staged = merge_checkpoints(&checkpoints, &final_audio_path)?;
         promote(staged, &final_audio_path)?;
 
-        // Clean up this track's checkpoints directory
+        // Delete in ascending order and stop at the first failure. If 000 is
+        // locked, deleting later chunks would leave a valid-looking prefix
+        // that recovery could publish over the complete recording. A suffix
+        // starting above zero is rejected by checkpoint_sequence.
         info!(
             "Cleaning up {} {} checkpoint files",
             self.checkpoint_count, self.track
@@ -195,6 +198,7 @@ impl IncrementalAudioSaver {
         for path in &checkpoints {
             if let Err(e) = std::fs::remove_file(path) {
                 warn!("Failed to clean up {}: {e}", path.display());
+                break;
             }
         }
         let _ = std::fs::remove_dir(&self.checkpoints_dir);
@@ -620,6 +624,50 @@ mod tests {
         assert!(stage_checkpoint(&destination, |p| Ok(fs::write(p, b"later")?)).is_err());
         assert_eq!(fs::read(destination).unwrap(), original);
         assert!(saver.finalize().await.unwrap().is_file());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stop_cleanup_never_leaves_a_recoverable_prefix() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for locked in [Some(0usize), Some(1), Some(2), None] {
+            let dir = tempdir().unwrap();
+            let mut saver = three_checkpoints(dir.path());
+            let chunks = checkpoint_sequence(&saver.checkpoints_dir, "audio").unwrap();
+            let handle = locked.map(|i| {
+                // Allow reads and writes (including FFmpeg), but deny deletion.
+                fs::OpenOptions::new().read(true).share_mode(3).open(&chunks[i]).unwrap()
+            });
+            let output = saver.finalize().await.unwrap();
+            let full = fingerprint(&output).unwrap();
+            drop(handle);
+            drop(saver);
+
+            // Simulate a reload after Stop published the MP4 but before DB save.
+            let folder = dir.path().to_str().unwrap().to_owned();
+            let status = recover_audio_from_checkpoints(folder.clone(), RECOVERY.idle_epoch().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(fingerprint(&output).unwrap(), full, "locked {locked:?}");
+            for (index, chunk) in chunks.iter().enumerate() {
+                assert_eq!(chunk.exists(), locked.is_some_and(|i| index >= i), "locked {locked:?}");
+            }
+            match locked {
+                Some(0) => {
+                    assert_eq!(status.status, "success");
+                    assert_eq!(status.chunk_count, 3);
+                    cleanup_checkpoints(folder, status.cleanup_token.unwrap()).await.unwrap();
+                }
+                Some(_) => {
+                    assert_eq!(status.status, "failed");
+                    assert!(status.cleanup_token.is_none());
+                    continue;
+                }
+                None => assert_eq!(status.status, "none"),
+            }
+            assert!(!dir.path().join(".checkpoints").exists());
+        }
     }
 
     #[tokio::test]
