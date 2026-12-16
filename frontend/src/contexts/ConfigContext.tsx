@@ -389,10 +389,12 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       try {
         const prefs = await configService.getRecordingPreferences();
         if (prefs && (prefs.preferred_mic_device || prefs.preferred_system_device)) {
-          setSelectedDevices({
-            micDevice: prefs.preferred_mic_device,
-            systemDevice: prefs.preferred_system_device
-          });
+          // A recovered live switch can commit while this mount read is in
+          // flight. Hydrate the other lane without undoing that choice.
+          setSelectedDevices(current => ({
+            micDevice: current.micDevice ?? prefs.preferred_mic_device,
+            systemDevice: current.systemDevice ?? prefs.preferred_system_device,
+          }));
           console.log('Loaded device preferences:', prefs);
         }
       } catch (error) {

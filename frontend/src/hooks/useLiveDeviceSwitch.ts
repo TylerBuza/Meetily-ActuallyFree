@@ -20,6 +20,17 @@ type Snapshot = {
   output_switch: OutputSwitch | null;
 };
 
+// Both counters are native and monotonic. While the initial read is in
+// flight, keep one observation; a late pending event cannot undo a result.
+function newestOutput(a: OutputSwitch | null, b: OutputSwitch | null) {
+  if (!a || !b) return a ?? b;
+  if (a.session_id !== b.session_id) return a.session_id > b.session_id ? a : b;
+  if (a.attempt_id !== b.attempt_id) return a.attempt_id > b.attempt_id ? a : b;
+  return a.status === 'pending' ? b : a;
+}
+
+const OUTPUT_RECEIPT = 'recording-output-reconciled';
+
 // ConfigProvider outlives the recorder page. A confirmation while viewing a
 // different meeting still owns the preference; a failed output stays visible
 // when returning. A new WebView can recover the native attempt from a snapshot.
@@ -30,10 +41,11 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
     retire: () => void;
   } | null>(null);
 
-  const save = useCallback((lane: Lane, value: string | null) => {
+  const save = useCallback((lane: Lane, value: string | null, persisted?: () => void) => {
     const mic = lane === 'Microphone';
     setDevices(previous => mic ? { ...previous, micDevice: value } : { ...previous, systemDevice: value });
     void patchRecordingPreferences(mic ? { preferred_mic_device: value } : { preferred_system_device: value })
+      .then(persisted)
       .catch(error => toast.error('Could not save the audio device', { description: String(error) }));
   }, [setDevices]);
 
@@ -46,7 +58,7 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
     const latest = { Microphone: 0, SystemAudio: 0 };
     let current: OutputSwitch | null = null;
     let early: OutputSwitch | null = null;
-    let stopping: number | undefined;
+    let stoppedThrough = 0;
     let deferred: OutputSwitch | null = null;
     const retire = () => {
       if (retired) return;
@@ -56,11 +68,11 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
 
     // Command replies and notifications race. The first terminal observation
     // wins, including when it precedes the command's 'pending' reply.
-    const observe = (change: OutputSwitch, initial = false) => {
+    const observe = (change: OutputSwitch) => {
       if (retired || session !== change.session_id) return;
       if (change.attempt_id < latest.SystemAudio) {
         // A lookup can still reject without replacing the old stream.
-        if (change.status !== 'pending') deferred = change;
+        if (change.status !== 'pending') deferred = newestOutput(deferred, change);
         return;
       }
       if (current?.attempt_id === change.attempt_id &&
@@ -69,7 +81,18 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
       next = Math.max(next, change.attempt_id);
       current = change;
       setOutput(change);
-      if (initial) return;
+      if (change.status === 'pending' || (change.status === 'confirmed' && change.restoring)) return;
+
+      // Repaint a recovered result even if a prior WebView handled it. Keep
+      // one receipt across reloads; a failed write must be retried on reload.
+      const receipt = `${change.session_id}:${change.attempt_id}`;
+      try {
+        if (window.sessionStorage.getItem(OUTPUT_RECEIPT) === receipt) return;
+      } catch { /* Current-owner deduplication still works without storage. */ }
+      const remember = () => {
+        if (retired || current !== change) return;
+        try { window.sessionStorage.setItem(OUTPUT_RECEIPT, receipt); } catch { /* storage unavailable */ }
+      };
       if (change.status === 'failed') {
         const title = 'System audio is not being captured';
         const body = 'Open the recorder to retry or choose another device in Output settings.';
@@ -77,30 +100,31 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
         // Compact mode hides this WebView. Use the same consent/DND-aware
         // native notification as route warnings, once per failed attempt.
         void invoke('show_simple_notification', { title, body }).catch(() => {});
-      } else if (change.status === 'confirmed' && !change.restoring) {
-        save('SystemAudio', toDeviceOptionValue({ name: change.device_name, device_type: 'Output' }));
+        remember();
+      } else {
+        save('SystemAudio', toDeviceOptionValue({ name: change.device_name, device_type: 'Output' }), remember);
       }
     };
 
     const listeners = [
       listen<OutputSwitch>('recording-output-changed', ({ payload }) => {
-        if (session === null) early = payload;
+        if (session === null) early = newestOutput(early, payload);
         else observe(payload);
       }),
       listen<{ stage: string; session_id?: number }>('recording-shutdown-progress', ({ payload }) => {
-        if (payload.stage !== 'stopping_audio') return;
-        stopping = payload.session_id;
-        if (session === stopping) retire();
+        if (payload.stage !== 'stopping_audio' || !payload.session_id) return;
+        stoppedThrough = Math.max(stoppedThrough, payload.session_id);
+        if (session !== null && session <= stoppedThrough) retire();
       }),
     ];
     const ready = Promise.all(listeners).then(async () => {
       const snapshot = await invoke<Snapshot>('get_reconnection_status');
       if (retired || !snapshot?.session_id) return;
-      if (stopping === snapshot.session_id) return retire();
+      if (snapshot.session_id <= stoppedThrough) return retire();
       session = snapshot.session_id;
       next = snapshot.last_request_id;
-      if (snapshot.output_switch) observe(snapshot.output_switch, true);
-      if (early) observe(early);
+      const change = newestOutput(early, snapshot.output_switch);
+      if (change) observe(change);
     }).catch(error => console.error('Could not load live device state:', error));
 
     const rejected = async (lane: Lane, request: number, error: unknown) => {

@@ -435,6 +435,14 @@ The warning describes only the lost output: the mic may be muted or paused.
 Retirement gates both streams before Stop drains workers. Native ownership
 checks and the picker reject stale callbacks, notifications and replies.
 
+On main-window reload the provider reconciles the snapshot with the newest
+buffered event **before** applying a terminal result. A matching Stop invalidates
+both. One `sessionStorage` receipt (session and attempt numbers only) prevents
+repeat warnings or writes across reloads without hiding Retry. Confirmation
+is acknowledged after the preference write succeeds. A delayed initial
+preference read fills the other lane without undoing a confirmed switch.
+Without session storage, deduplication is limited to the mounted provider.
+
 The isolated Windows Rust replay now delivers **960/960** mic frames in all
 four cases (replacement or rollback, quiet or delayed failure). Native filter
 `live_reconnect` covers the lifecycle, zero-filled confirmation, synchronous

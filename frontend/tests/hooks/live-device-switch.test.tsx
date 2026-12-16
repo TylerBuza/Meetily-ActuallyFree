@@ -6,10 +6,13 @@ const noop = () => {};
 const childrenOnly = ({ children }: any) => <>{children}</>;
 const error = mock((_title: string, _options?: unknown) => {});
 const notify = mock(async (_message: { title: string; body: string }) => {});
+const persist = mock(async (preferences: any) => { prefs = preferences; });
 const events = new Map<string, Set<(event: { payload: any }) => void>>();
 const requests: { args: any; reply: (value: unknown) => void }[] = [];
 let prefs: any;
 let snapshot: any;
+let readSnapshot: () => Promise<any>;
+let readPreferences: () => Promise<any>;
 let live = true;
 let platform = 'windows';
 const change = (attempt_id: number, status: string, device_name = 'New', restoring = false) =>
@@ -27,11 +30,11 @@ mock.module('@tauri-apps/api/event', () => ({
 mock.module('@tauri-apps/api/core', () => ({
   invoke: async (name: string, args: any) => {
     switch (name) {
-      case 'get_reconnection_status': return { ...snapshot };
+      case 'get_reconnection_status': return readSnapshot();
       case 'show_simple_notification': return notify(args);
       case 'attempt_device_reconnect': return new Promise(resolve => requests.push({ args, reply: resolve }));
       case 'get_recording_preferences': return { ...prefs };
-      case 'set_recording_preferences': prefs = args.preferences; return;
+      case 'set_recording_preferences': return persist(args.preferences);
       case 'get_audio_devices': return [
         { name: 'USB', device_type: 'Input' }, { name: 'Old', device_type: 'Output' },
         { name: 'New', device_type: 'Output' }, { name: 'Desk', device_type: 'Output' },
@@ -44,7 +47,7 @@ mock.module('@tauri-apps/api/core', () => ({
 mock.module('sonner', () => ({ toast: { error } }));
 mock.module('@/services/configService', () => ({ configService: {
   getModelConfig: async () => null, getTranscriptConfig: async () => null,
-  getRecordingPreferences: async () => ({ ...prefs }),
+  getRecordingPreferences: () => readPreferences(),
 } }));
 mock.module('@/contexts/RecordingStateContext', () => ({
   useRecordingState: () => ({ isRecording: live, isPaused: true, status: live ? 'recording' : 'idle' }),
@@ -82,6 +85,15 @@ const shell = (onRecorder = true) => (
   </ConfigProvider>
 );
 const mount = () => act(async () => { root = create(shell()); });
+const reload = async () => {
+  await act(async () => { root.unmount(); });
+  await mount();
+};
+function delayedRead() {
+  let resolve!: (value: unknown) => void;
+  const pending = new Promise<unknown>(done => { resolve = done; });
+  return { read: () => pending, release: (value: unknown) => act(async () => { resolve(value); }) };
+}
 const navigate = (onRecorder: boolean) => act(async () => { root.update(shell(onRecorder)); });
 const button = (label: string) => root.root.findAllByType('button').find(
   node => node.findAllByType('span').some(span => span.props.children === label) || node.props.children === label,
@@ -96,19 +108,27 @@ const reply = (index: number, value: unknown) => act(async () => { requests[inde
 const view = () => JSON.stringify(root.toJSON());
 
 beforeEach(() => {
+  const storage = new Map<string, string>();
   Object.defineProperty(globalThis, 'window', { configurable: true, value: Object.assign(new EventTarget(), {
     matchMedia: () => ({ matches: true }),
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    },
   }) });
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null } });
   Object.assign(globalThis, { document: new EventTarget() });
   prefs = { preferred_mic_device: null, preferred_system_device: 'Old (output)', system_gain: 1.5 };
   snapshot = { session_id: 41, last_request_id: 0, output_switch: null };
+  readSnapshot = async () => ({ ...snapshot });
+  readPreferences = async () => ({ ...prefs });
   live = true;
   platform = 'windows';
   requests.length = 0;
   events.clear();
   error.mockClear();
   notify.mockClear();
+  persist.mockClear();
 });
 afterEach(() => { act(() => root?.unmount()); });
 
@@ -207,6 +227,98 @@ test('recovery reads the current attempt; a missing device leaves that pending o
   await reply(0, false);
   expect(view()).toContain('System audio is off');
   expect(prefs.preferred_system_device).toBe('Old (output)');
+});
+
+test('a recovered confirmation persists once even when its event and stale preference hydration race the snapshot', async () => {
+  const status = delayedRead();
+  const hydration = delayedRead();
+  const initial = { ...prefs, preferred_mic_device: 'USB (input)' };
+  readSnapshot = status.read;
+  readPreferences = hydration.read;
+  snapshot.last_request_id = 4;
+  snapshot.output_switch = change(3, 'confirmed');
+  await mount();
+  await emit(snapshot.output_switch);
+  await status.release(snapshot);
+  await emit(change(3, 'pending'));
+  await hydration.release(initial);
+  expect(persist).toHaveBeenCalledTimes(1);
+  expect(prefs.preferred_system_device).toBe('New (output)');
+  expect(config.selectedDevices).toEqual({ micDevice: 'USB (input)', systemDevice: 'New (output)' });
+  readPreferences = async () => ({ ...prefs });
+  await reload();
+  await emit(snapshot.output_switch);
+  expect(persist).toHaveBeenCalledTimes(1);
+  expect(config.selectedDevices.systemDevice).toBe('New (output)');
+  expect(notify).not.toHaveBeenCalled();
+});
+
+test('a recovered output failure warns once across equivalent events and reloads, then independently per session', async () => {
+  snapshot.last_request_id = 3;
+  snapshot.output_switch = change(3, 'failed', 'Old', true);
+  await mount();
+  await emit(snapshot.output_switch);
+  expect(notify).toHaveBeenCalledTimes(1);
+  expect(error).toHaveBeenCalledTimes(1);
+  await reload();
+  expect(view()).toContain('Could not restore Old');
+  expect(view()).toContain('Retry');
+  expect(notify).toHaveBeenCalledTimes(1);
+  expect(error).toHaveBeenCalledTimes(1);
+  snapshot.session_id++;
+  snapshot.output_switch = change(3, 'failed');
+  await reload();
+  expect(notify).toHaveBeenCalledTimes(2);
+  expect(persist).not.toHaveBeenCalled();
+});
+
+test('a confirmation without an event retries a failed preference write on the next reload only', async () => {
+  snapshot.last_request_id = 1;
+  snapshot.output_switch = change(1, 'confirmed');
+  persist.mockRejectedValueOnce(new Error('storage unavailable'));
+  await mount();
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+  await reload();
+  expect(prefs.preferred_system_device).toBe('New (output)');
+  await reload();
+  expect(persist).toHaveBeenCalledTimes(2);
+  expect(notify).not.toHaveBeenCalled();
+});
+
+test('only the latest same-session observation acts when events overtake a terminal snapshot', async () => {
+  const status = delayedRead();
+  readSnapshot = status.read;
+  snapshot.last_request_id = 3;
+  snapshot.output_switch = change(3, 'failed');
+  await mount();
+  await emit(change(4, 'confirmed', 'Desk'));
+  await emit(change(4, 'pending', 'Desk'));
+  await emit(change(3, 'failed'));
+  await emit({ ...change(11, 'failed'), session_id: 40 });
+  await status.release(snapshot);
+  expect(persist).toHaveBeenCalledTimes(1);
+  expect(prefs.preferred_system_device).toBe('Desk (output)');
+  expect(view()).not.toContain('Waiting for playback');
+  expect(error).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+});
+
+test('a recovered confirmed rollback never saves, and Stop invalidates an unread terminal snapshot', async () => {
+  snapshot.output_switch = change(1, 'confirmed', 'Desk', true);
+  await mount();
+  expect(view()).toContain('Restored Desk');
+  expect(persist).not.toHaveBeenCalled();
+  const status = delayedRead();
+  readSnapshot = status.read;
+  await reload();
+  await emit({ stage: 'stopping_audio', session_id: 41 }, 'recording-shutdown-progress');
+  await emit({ stage: 'stopping_audio', session_id: 40 }, 'recording-shutdown-progress');
+  await status.release({ ...snapshot, output_switch: change(2, 'confirmed') });
+  await emit(change(3, 'failed'));
+  expect(persist).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+  expect(config.outputSwitch).toBeNull();
 });
 
 test('local Stop retires a quiet output before the shutdown event and before its delayed IPC reply', async () => {
