@@ -5,7 +5,7 @@
  * actions, what's next); during a call it is the live session. The record
  * card floats at the bottom in both.
  */
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
@@ -25,10 +25,10 @@ import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
-import { indexedDBService } from '@/services/indexedDBService';
 
 export default function Home() {
   const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
+  const recoveryNavigation = useRef<ReturnType<typeof setTimeout>>();
 
   const { transcriptModelConfig, selectedDevices } = useConfig();
   const recordingState = useRecordingState();
@@ -54,44 +54,42 @@ export default function Home() {
     Analytics.trackPageView('home');
   }, []);
 
-  // On startup, tidy the crash-recovery store and look for unsaved recordings.
+  // A Start (including preflight) retires the old dialog and its pending navigation.
   useEffect(() => {
-    const busy =
-      recordingState.isRecording ||
-      status === RecordingStatus.STOPPING ||
-      status === RecordingStatus.PROCESSING_TRANSCRIPTS ||
-      status === RecordingStatus.SAVING;
-    if (busy) return;
-    void (async () => {
-      await indexedDBService.deleteOldMeetings(7).catch((error) => console.warn('Failed to clean up old meetings:', error));
-      await indexedDBService.deleteSavedMeetings(24).catch((error) => console.warn('Failed to clean up saved meetings:', error));
-      await checkForRecoverableTranscripts().catch((error) => console.error('Failed to check for recoverable meetings:', error));
-    })();
-  }, [checkForRecoverableTranscripts, recordingState.isRecording, status]);
+    if (recordingState.canStart) void checkForRecoverableTranscripts();
+    else setShowRecoveryDialog(false);
+    return () => clearTimeout(recoveryNavigation.current);
+  }, [checkForRecoverableTranscripts, recordingState.canStart]);
 
   // Offer recovery once per session.
   useEffect(() => {
-    if (recoverableMeetings.length === 0) return;
+    if (!recordingState.canStart || recoverableMeetings.length === 0) return;
     if (!sessionStorage.getItem('recovery_dialog_shown')) {
       setShowRecoveryDialog(true);
       sessionStorage.setItem('recovery_dialog_shown', 'true');
     }
-  }, [recoverableMeetings]);
+  }, [recoverableMeetings, recordingState.canStart]);
 
   const handleRecovery = async (meetingId: string) => {
     try {
       const result = await recoverMeeting(meetingId);
       if (!result.success) return;
+      const audio = result.audioRecoveryStatus;
       toast.success('Meeting recovered', {
-        description: result.audioRecoveryStatus?.status === 'success' ? 'Transcript and audio recovered.' : 'Transcript recovered (no audio was available).',
+        description: audio?.status === 'success' ? 'Transcript and audio recovered.'
+          : audio?.status === 'partial' ? 'Transcript and mixed audio recovered. Source checkpoints kept for retry.'
+          : audio?.status === 'failed' ? `Transcript recovered. Audio checkpoints kept: ${audio.message}`
+          : 'Transcript recovered (no audio checkpoints were available).',
         action: result.meetingId
           ? { label: 'Open', onClick: () => router.push(`/meeting-details?id=${result.meetingId}`) }
           : undefined,
         duration: 10000,
       });
+      if (recoverableMeetings.length === 1) sessionStorage.removeItem('recovery_dialog_shown');
+      if (result.meetingId) {
+        recoveryNavigation.current = setTimeout(() => router.push(`/meeting-details?id=${result.meetingId}`), 2000);
+      }
       await refetchMeetings();
-      if (recoverableMeetings.length === 0) sessionStorage.removeItem('recovery_dialog_shown');
-      if (result.meetingId) setTimeout(() => router.push(`/meeting-details?id=${result.meetingId}`), 2000);
     } catch (error) {
       toast.error('Could not recover the meeting', {
         description: error instanceof Error ? error.message : 'Unknown error',
@@ -117,14 +115,16 @@ export default function Home() {
     <div className="flex h-full flex-col bg-af-panel">
       <SettingsModals modals={modals} messages={messages} onClose={hideModal} />
 
-      <TranscriptRecovery
-        isOpen={showRecoveryDialog}
-        onClose={handleDialogClose}
-        recoverableMeetings={recoverableMeetings}
-        onRecover={handleRecovery}
-        onDelete={deleteRecoverableMeeting}
-        onLoadPreview={loadMeetingTranscripts}
-      />
+      {recordingState.canStart && recoverableMeetings.length > 0 && (
+        <TranscriptRecovery
+          isOpen={showRecoveryDialog}
+          onClose={handleDialogClose}
+          recoverableMeetings={recoverableMeetings}
+          onRecover={handleRecovery}
+          onDelete={deleteRecoverableMeeting}
+          onLoadPreview={loadMeetingTranscripts}
+        />
+      )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <AnimatePresence mode="wait" initial={false}>

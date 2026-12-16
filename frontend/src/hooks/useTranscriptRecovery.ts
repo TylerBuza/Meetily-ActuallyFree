@@ -5,8 +5,9 @@
  * Provides functionality to detect, preview, and recover meetings from IndexedDB.
  */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
 import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
@@ -15,11 +16,30 @@ import { announceChange } from '@/lib/workspace-api';
 import { editedSpeaker } from '@/lib/live-speaker-edits';
 
 interface AudioRecoveryStatus {
-  status: string; // "success" | "partial" | "failed" | "none"
+  status: 'success' | 'partial' | 'failed' | 'none';
   chunk_count: number;
   estimated_duration_seconds: number;
-  audio_file_path?: string;
+  audio_file_path?: string | null;
   message: string;
+  cleanup_token?: string | null;
+}
+
+interface RecoveryScan {
+  epoch: number;
+  meetings: MeetingMetadata[];
+}
+
+async function idleEpoch(): Promise<number | null> {
+  const state = await invoke<{
+    recovery_epoch: number | null;
+    is_recording: boolean;
+    is_active: boolean;
+    is_paused: boolean;
+  }>('get_recording_state');
+  if (state.is_recording || state.is_active || state.is_paused || !Number.isSafeInteger(state.recovery_epoch)) {
+    return null;
+  }
+  return state.recovery_epoch;
 }
 
 export interface UseTranscriptRecoveryReturn {
@@ -36,26 +56,47 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const [recoverableMeetings, setRecoverableMeetings] = useState<MeetingMetadata[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
+  const { canStart } = useRecordingState();
+  const revision = useRef(0);
+  const offered = useRef<RecoveryScan | null>(null);
+
+  useEffect(() => {
+    if (!canStart) {
+      setRecoverableMeetings([]);
+      setIsLoading(false);
+      setIsRecovering(false);
+    }
+    return () => {
+      revision.current++;
+      offered.current = null;
+    };
+  }, [canStart]);
 
   /**
    * Check for recoverable meetings in IndexedDB
    */
   const checkForRecoverableTranscripts = useCallback(async () => {
+    if (!canStart) return;
+    const scan = ++revision.current;
+    offered.current = null;
+    setRecoverableMeetings([]);
+    setIsRecovering(false);
     setIsLoading(true);
     try {
+      // A reloaded WebView starts out idle even if native capture is live.
+      const epoch = await idleEpoch();
+      if (epoch === null || scan !== revision.current) return;
+      await indexedDBService.deleteOldMeetings(7);
+      if (scan !== revision.current) return;
+      await indexedDBService.deleteSavedMeetings(24);
+      if (scan !== revision.current) return;
       const meetings = await indexedDBService.getAllMeetings();
-
-      // Filter out meetings older than 7 days and newer than 15 seconds
-      // The 15 seconds threshold prevents showing meetings from the current session(jus in case)
-      // where recording just stopped but hasn't been fully saved yet
+      if (scan !== revision.current) return;
+      // Age is a display filter, not proof that the recorder has stopped.
       const cutoffTime = Date.now() - (7 * 24 * 60 * 60 * 1000);
       const secondsAgo = Date.now() - (2 * 1000);
-
-      const recentMeetings = meetings.filter(m => {
-        const isWithinRetention = m.lastUpdated > cutoffTime; // Not older than 7 days
-        const isOldEnough = m.lastUpdated < secondsAgo; // Older than 15 seconds
-        return isWithinRetention && isOldEnough;
-      });
+      const recentMeetings = meetings.filter(m =>
+        !m.savedToSQLite && m.lastUpdated > cutoffTime && m.lastUpdated < secondsAgo);
 
       // Verify audio checkpoint availability for each meeting
       const meetingsWithAudioStatus = await Promise.all(
@@ -81,15 +122,47 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         })
       );
 
-
+      if (await idleEpoch() !== epoch || scan !== revision.current) return;
+      // Keep original metadata for confirmation, even when the UI hides the
+      // folder because there were no mixed checkpoints at scan time.
+      offered.current = { epoch, meetings: recentMeetings };
       setRecoverableMeetings(meetingsWithAudioStatus);
     } catch (error) {
       console.error('Failed to check for recoverable transcripts:', error);
-      setRecoverableMeetings([]);
     } finally {
-      setIsLoading(false);
+      if (scan === revision.current) setIsLoading(false);
     }
+  }, [canStart]);
+
+  const stillIdle = useCallback(async (scan: RecoveryScan) => {
+    if (offered.current !== scan) return false;
+    const epoch = await idleEpoch();
+    if (offered.current !== scan) return false;
+    if (epoch === scan.epoch) return true;
+    offered.current = null;
+    setRecoverableMeetings([]);
+    setIsRecovering(false);
+    return false;
   }, []);
+
+  const retireMeeting = useCallback((scan: RecoveryScan, meetingId: string) => {
+    if (offered.current !== scan) return;
+    scan.meetings = scan.meetings.filter(m => m.meetingId !== meetingId);
+    setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
+  }, []);
+
+  const currentMeeting = useCallback(async (scan: RecoveryScan, meetingId: string) => {
+    const previous = scan.meetings.find(m => m.meetingId === meetingId);
+    if (!previous || offered.current !== scan) return null;
+    const metadata = await indexedDBService.getMeetingMetadata(meetingId);
+    if (!metadata || metadata.savedToSQLite || metadata.startTime !== previous.startTime ||
+        metadata.lastUpdated !== previous.lastUpdated || metadata.transcriptCount !== previous.transcriptCount ||
+        metadata.folderPath !== previous.folderPath) {
+      retireMeeting(scan, meetingId);
+      return null;
+    }
+    return await stillIdle(scan) ? metadata : null;
+  }, [retireMeeting, stillIdle]);
 
   /**
    * Load transcripts for preview
@@ -110,50 +183,29 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
    * Recover a meeting from IndexedDB
    */
   const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }> => {
+    const scan = offered.current;
+    if (!scan) return { success: false };
     setIsRecovering(true);
     try {
-      // 1. Load meeting metadata
-      const metadata = await indexedDBService.getMeetingMetadata(meetingId);
-      if (!metadata) {
-        throw new Error('Meeting metadata not found');
-      }
-
-      // 2. Load all transcripts
       const transcripts = await loadMeetingTranscripts(meetingId);
+      const metadata = await currentMeeting(scan, meetingId);
+      if (!metadata) return { success: false };
       if (transcripts.length === 0) {
         throw new Error('No transcripts found for this meeting');
       }
 
-      // 3. Check for folder path
-      let folderPath = metadata.folderPath;
-
-
-      if (!folderPath) {
-        // Try to get from backend (might exist if only app crashed, not system)
-        try {
-          folderPath = await invoke<string>('get_meeting_folder_path');
-        } catch (error) {
-          folderPath = undefined;
-        }
-      }
-
-      // 4. Attempt audio recovery if folder path exists
-      let audioRecoveryStatus: AudioRecoveryStatus | null = null;
+      // The live manager's folder belongs to another session. Only this
+      // IndexedDB row can identify the interrupted recording's files.
+      const folderPath = metadata.folderPath;
+      let audioRecoveryStatus: AudioRecoveryStatus;
       if (folderPath) {
-        try {
-          audioRecoveryStatus = await invoke<AudioRecoveryStatus>(
-            'recover_audio_from_checkpoints',
-            { meetingFolder: folderPath, sampleRate: 48000 }
-          );
-        } catch (error) {
-          console.error('Audio recovery failed:', error);
-          audioRecoveryStatus = {
-            status: 'failed',
-            chunk_count: 0,
-            estimated_duration_seconds: 0,
-            message: error instanceof Error ? error.message : 'Unknown error'
-          };
-        }
+        // Media errors are returned as statuses. A rejected command can mean
+        // native ownership changed and must not be converted to a saved result.
+        audioRecoveryStatus = await invoke<AudioRecoveryStatus>(
+          'recover_audio_from_checkpoints',
+          { meetingFolder: folderPath, recoveryEpoch: scan.epoch }
+        );
+        if (!(await currentMeeting(scan, meetingId))) return { success: false };
       } else {
         audioRecoveryStatus = {
           status: 'none',
@@ -163,12 +215,11 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         };
       }
 
-      // 5. Convert StoredTranscripts to the format expected by storageService
       const formattedTranscripts = transcripts.map((t, index) => ({
         id: t.id?.toString() || `${Date.now()}-${index}`,
         text: t.text,
         timestamp: t.timestamp,
-        sequence_id: t.sequenceId || index,
+        sequence_id: t.sequenceId ?? index,
         chunk_start_time: (t as any).chunk_start_time,
         is_partial: (t as any).is_partial || false,
         confidence: t.confidence,
@@ -179,7 +230,6 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         speaker: editedSpeaker(meetingId, t.sequenceId ?? index, (t as any).speaker ?? (t as any).source ?? undefined),
       }));
 
-      // 6. Save to backend database using existing save utilities
       const saveResponse = await storageService.saveMeeting(
         metadata.title,
         formattedTranscripts,
@@ -188,6 +238,10 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       );
 
       const savedMeetingId = saveResponse.meeting_id;
+      if (!savedMeetingId) throw new Error('The database did not confirm the recovered meeting.');
+      if (!(await currentMeeting(scan, meetingId))) return { success: false };
+      await indexedDBService.markMeetingSaved(meetingId);
+      if (!(await stillIdle(scan))) return { success: false };
       // Named speakers in the recovered lines became contacts.
       announceChange('people');
 
@@ -200,22 +254,21 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         });
       }
 
-      // 7. Mark as saved in IndexedDB
-      await indexedDBService.markMeetingSaved(meetingId);
-
-
-      // 8. Clean up checkpoint files
-      if (folderPath) {
+      if (!(await stillIdle(scan))) return { success: false };
+      if (folderPath && audioRecoveryStatus.status === 'success' && audioRecoveryStatus.cleanup_token) {
         try {
-          await invoke('cleanup_checkpoints', { meetingFolder: folderPath });
+          await invoke('cleanup_checkpoints', {
+            meetingFolder: folderPath,
+            cleanupToken: audioRecoveryStatus.cleanup_token,
+          });
         } catch (error) {
           // Non-fatal - don't fail recovery if cleanup fails
           console.warn('Checkpoint cleanup failed (non-fatal):', error);
         }
+        if (!(await stillIdle(scan))) return { success: false };
       }
 
-      // 9. Remove from recoverable list
-      setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
+      retireMeeting(scan, meetingId);
 
       return {
         success: true,
@@ -223,25 +276,27 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         meetingId: savedMeetingId
       };
     } catch (error) {
-      console.error('Failed to recover meeting:', error);
-      throw error;
+      if (offered.current !== scan) return { success: false };
+      throw error instanceof Error ? error : new Error(String(error));
     } finally {
-      setIsRecovering(false);
+      if (offered.current === scan) setIsRecovering(false);
     }
-  }, [loadMeetingTranscripts]);
+  }, [currentMeeting, loadMeetingTranscripts, retireMeeting, stillIdle]);
 
   /**
    * Delete a recoverable meeting
    */
   const deleteRecoverableMeeting = useCallback(async (meetingId: string): Promise<void> => {
     try {
+      const scan = offered.current;
+      if (!scan || !(await currentMeeting(scan, meetingId))) return;
       await indexedDBService.deleteMeeting(meetingId);
-      setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
+      retireMeeting(scan, meetingId);
     } catch (error) {
       console.error('Failed to delete meeting:', error);
       throw error;
     }
-  }, []);
+  }, [currentMeeting, retireMeeting]);
 
   return {
     recoverableMeetings,

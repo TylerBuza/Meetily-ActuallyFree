@@ -62,6 +62,25 @@ A Start, even one that has finished before the next check, rejects subsequent
 publication and deletion by older jobs. This protects against the native
 recorder and other recovery commands, not arbitrary external filesystem races.
 
+## Recovery dialog
+
+`frontend/src/hooks/useTranscriptRecovery.ts` checks the native idle epoch
+before scanning IndexedDB and again before offering the result. Recorder
+preflight, capture, Stop, navigation and newer scans retire old callbacks.
+Recovery and deletion re-read the offered row's start, update time, count,
+folder and saved flag. A row without a folder never borrows the live manager's
+folder. The transcript can still be saved to SQLite when media returns
+`failed`, `partial` or `none`. A rejected ownership check abandons the job.
+Only a confirmed SQLite save with full media success can send `cleanupToken`.
+`frontend/src/app/page.tsx` hides the dialog while busy, cancels delayed
+navigation and distinguishes partial audio from missing audio.
+
+The saved flag tracks the SQLite transcript, so a partial audio recovery
+keeps the native inputs without offering a second transcript import.
+There is no separate audio-only retry button. A database write already
+dispatched cannot be cancelled: if ownership changes during that write,
+the hook skips marking and cleanup and a later import can duplicate the row.
+
 ## Stop persistence follow-up
 
 At `0daec06`, the transcript listener still wrote drained updates to the
@@ -104,6 +123,13 @@ encoder interruption and a Start between mux and publication. The harness
 extracted the native busy flags and `recording_busy` to check both commands
 during active capture, overlapping Stop and detached Stop. These were simulated
 state transitions, not hardware sessions or a full command-layer build.
+
+From `frontend/`, separate Bun 1.3.10 invocations passed
+`bun test tests/hooks/transcript-recovery.test.tsx` (15) and
+`bun test tests/hooks/recording-start.test.tsx` (33). The recovery tests
+mock native and IndexedDB calls, covering media statuses, missing receipts,
+unknown state, reload during capture, stale scans and confirmations, changes
+during mux, database and cleanup awaits, and transcript speaker/timing retention.
 
 For the integrated native tests with the normal Windows build prerequisites
 and frontend export, use these filters from the repository root:
