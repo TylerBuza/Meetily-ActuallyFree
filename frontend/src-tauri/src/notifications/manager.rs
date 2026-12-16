@@ -293,6 +293,7 @@ impl<R: Runtime> NotificationManager<R> {
 
         // Check notification type specific settings
         match &notification.notification_type {
+            NotificationType::RecordingWarning | NotificationType::MeetingDetected => true,
             NotificationType::RecordingStarted => settings.notification_preferences.show_recording_started,
             NotificationType::RecordingStopped => settings.notification_preferences.show_recording_stopped,
             NotificationType::RecordingPaused => settings.notification_preferences.show_recording_paused,

@@ -97,9 +97,9 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
         const title = 'System audio is not being captured';
         const body = 'Open the recorder to retry or choose another device in Output settings.';
         toast.error(title, { description: body });
-        // Compact mode hides this WebView. Use the same consent/DND-aware
-        // native notification as route warnings, once per failed attempt.
-        void invoke('show_simple_notification', { title, body }).catch(() => {});
+        // Compact mode hides this WebView. A stale warning may focus it but
+        // must never offer or request a new recording.
+        void invoke('show_simple_notification', { notificationType: 'RecordingWarning', title, body }).catch(() => {});
         remember();
       } else {
         save('SystemAudio', toDeviceOptionValue({ name: change.device_name, device_type: 'Output' }), remember);

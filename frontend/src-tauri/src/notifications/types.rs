@@ -15,6 +15,8 @@ pub struct Notification {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NotificationType {
+    RecordingWarning,
+    MeetingDetected,
     RecordingStarted,
     RecordingStopped,
     RecordingPaused,

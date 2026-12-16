@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 const noop = () => {};
 const childrenOnly = ({ children }: any) => <>{children}</>;
 const error = mock((_title: string, _options?: unknown) => {});
-const notify = mock(async (_message: { title: string; body: string }) => {});
+const notify = mock(async (_message: { title: string; body: string; notificationType: string }) => {});
 const persist = mock(async (preferences: any) => { prefs = preferences; });
 const events = new Map<string, Set<(event: { payload: any }) => void>>();
 const requests: { args: any; reply: (value: unknown) => void; reject: (error: unknown) => void }[] = [];
@@ -187,6 +187,7 @@ test('a hidden main window sends one actionable native warning for a failed roll
   await emit(lost);
   expect(notify).toHaveBeenCalledTimes(1);
   const [warning] = notify.mock.calls[0];
+  expect(warning.notificationType).toBe('RecordingWarning');
   expect(warning.title).toBe('System audio is not being captured');
   expect(warning.body).toContain('Output settings');
   expect(warning.body).not.toMatch(/microphone|recording continues/i);

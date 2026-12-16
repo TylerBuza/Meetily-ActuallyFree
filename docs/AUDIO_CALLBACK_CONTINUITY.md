@@ -460,10 +460,20 @@ The callback changes its own atomic phase and uses a capacity-one wakeup. A
 session forwarder reads the current attempt, updates the Windows route monitor
 only for confirmed outputs and emits `recording-output-changed` to the main
 window. Failure shows a toast and a persistent Retry action on the recorder.
-As with route warnings, `show_simple_notification` also requests a native
-notification, so compact mode can surface the loss while the main window is
-hidden. This respects notification consent, OS permissions and Do Not Disturb.
-The warning describes only the lost output: the mic may be muted or paused.
+Compact mode hides that window. Output loss and route warnings send
+`notificationType: 'RecordingWarning'` through `show_simple_notification`,
+with the existing consent, permission and Do Not Disturb checks. The warning
+describes only the lost output: the mic may be muted or paused.
+
+Windows binds the click behavior when building each toast. A warning has no
+Start button; clicking it only focuses the main window, even after Stop.
+Only `MeetingDetected` can emit `start-recording-from-notification` on a
+button or body click. `notifications::native_windows::tests` checks both
+intents. A synthetic replay through the native callback and `layout.tsx`
+previously launched twice for a stale warning (body and `start_recording`);
+now neither launches, while both still work for meeting detection. This
+exercises dispatch with a fake WinRT surface, not OS notification delivery.
+
 Retirement gates both streams before Stop drains workers. Native ownership
 checks and the picker reject stale callbacks, notifications and replies.
 

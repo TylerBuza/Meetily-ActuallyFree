@@ -34,11 +34,7 @@ impl<R: Runtime> SystemNotificationHandler<R> {
         // never end up showing no toast at all.
         #[cfg(windows)]
         {
-            match crate::notifications::native_windows::show_toast(
-                &self.app_handle,
-                &notification.title,
-                &notification.body,
-            ) {
+            match crate::notifications::native_windows::show_toast(&self.app_handle, &notification) {
                 Ok(_) => {
                     log_info!("Showed native Windows toast: {}", notification.title);
                     return Ok(());

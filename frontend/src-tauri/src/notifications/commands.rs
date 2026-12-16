@@ -1,5 +1,5 @@
 use crate::notifications::{
-    types::{Notification, NotificationType, NotificationPriority, NotificationTimeout},
+    types::{Notification, NotificationType},
     settings::NotificationSettings,
     manager::NotificationManager,
 };
@@ -92,37 +92,17 @@ pub async fn show_notification(
     }
 }
 
-/// Show a simple native notification from a plain title + body.
-///
-/// Used by Meeting Detection (and any other lightweight prompt) so callers
-/// don't need to construct the full `Notification` type. Best-effort.
+/// Only an explicit MeetingDetected prompt offers Start. Older callers
+/// sending just title and body get the focus-only warning behavior.
 #[tauri::command]
 pub async fn show_simple_notification(
     title: String,
     body: String,
+    notification_type: Option<NotificationType>,
     manager_state: State<'_, NotificationManagerState<Wry>>,
 ) -> Result<(), String> {
-    let notification = Notification {
-        id: None,
-        title,
-        body,
-        notification_type: NotificationType::Test,
-        priority: NotificationPriority::Normal,
-        timeout: NotificationTimeout::Default,
-        icon: None,
-        sound: true,
-        actions: Vec::new(),
-    };
-
-    let manager_lock = manager_state.read().await;
-    if let Some(manager) = manager_lock.as_ref() {
-        manager
-            .show_notification(notification)
-            .await
-            .map_err(|e| format!("Failed to show notification: {}", e))
-    } else {
-        Err("Notification manager not initialized".to_string())
-    }
+    let kind = notification_type.unwrap_or(NotificationType::RecordingWarning);
+    show_notification(Notification::new(title, body, kind), manager_state).await
 }
 
 /// Show a test notification

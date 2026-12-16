@@ -28,6 +28,7 @@
 //! - It is deliberately best-effort: if the platform toast can't be raised the
 //!   caller falls back to the Tauri plugin, so we never regress to *no* toast.
 
+use super::types::{Notification, NotificationType};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
@@ -108,42 +109,89 @@ fn register_aumid(icon: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Show a native toast attributed to Meetily, with a **Start recording** action.
-/// Button (and body click) emit `start-recording-from-notification` so the UI
-/// can start capture the same way as the sidebar / in-app toast.
+const START_ACTION: &str = "start_recording";
+
+// A toast can be clicked long after Stop, even after another meeting prompt
+// appeared. Bind its authority when it is built, never from the click alone.
+#[derive(Clone, Copy)]
+enum ToastIntent {
+    FocusOnly,
+    MeetingPrompt,
+}
+
+impl ToastIntent {
+    fn for_type(kind: &NotificationType) -> Self {
+        match kind {
+            NotificationType::MeetingDetected => Self::MeetingPrompt,
+            _ => Self::FocusOnly,
+        }
+    }
+
+    fn button(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::FocusOnly => None,
+            Self::MeetingPrompt => Some(("Start recording", START_ACTION)),
+        }
+    }
+
+    fn activation_event(self, action: Option<&str>) -> Option<&'static str> {
+        // tauri-winrt-notification reports a toast-body click as None.
+        match (self, action) {
+            (Self::MeetingPrompt, None | Some(START_ACTION)) => Some("start-recording-from-notification"),
+            _ => None,
+        }
+    }
+}
+
 pub fn show_toast<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    title: &str,
-    body: &str,
+    notification: &Notification,
 ) -> Result<(), String> {
     ensure_app_identity();
 
-    use tauri::{Emitter, Manager};
+    use tauri::Emitter;
     use tauri_winrt_notification::{Duration, Toast};
 
+    let intent = ToastIntent::for_type(&notification.notification_type);
+    let mut toast = Toast::new(APP_USER_MODEL_ID)
+        .title(&notification.title)
+        .text1(&notification.body)
+        .duration(Duration::Long);
+    if let Some((label, action)) = intent.button() {
+        toast = toast
+            .text2("Tap Start recording to begin in Meetily.")
+            .add_button(label, action);
+    }
     let app_click = app.clone();
-    Toast::new(APP_USER_MODEL_ID)
-        .title(title)
-        .text1(body)
-        .text2("Tap Start recording to begin in Meetily.")
-        .duration(Duration::Long)
-        .add_button("Start recording", "start_recording")
+    toast
         .on_activated(move |action| {
-            let do_start = match action.as_deref() {
-                Some("start_recording") | None => true,
-                Some(_) => false,
-            };
-            if do_start {
-                // Bring the app forward, then ask the frontend to start.
-                if let Some(win) = app_click.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                let _ = app_click.emit("start-recording-from-notification", ());
+            crate::tray::focus_main_window(&app_click);
+            if let Some(event) = intent.activation_event(action.as_deref()) {
+                let _ = app_click.emit(event, ());
             }
             Ok(())
         })
         .show()
         .map_err(|e| format!("winrt toast failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_clicks_cannot_start_even_after_a_meeting_prompt() {
+        let warning = ToastIntent::for_type(&NotificationType::RecordingWarning);
+        let prompt = ToastIntent::for_type(&NotificationType::MeetingDetected);
+        let (label, action) = prompt.button().unwrap();
+        assert_eq!(label, "Start recording");
+        assert_eq!(warning.button(), None);
+        for argument in [None, Some(action), Some(""), Some("other")] {
+            assert_eq!(warning.activation_event(argument), None);
+        }
+        let start = Some("start-recording-from-notification");
+        assert_eq!(prompt.activation_event(None), start);
+        assert_eq!(prompt.activation_event(Some(action)), start);
+        assert_eq!(prompt.activation_event(Some("other")), None);
+    }
 }

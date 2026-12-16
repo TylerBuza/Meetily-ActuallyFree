@@ -268,6 +268,7 @@ export default function RootLayout({
           duration: 30000,
         });
         invoke('show_simple_notification', {
+          notificationType: 'RecordingWarning',
           title: event.payload.title,
           body: event.payload.message,
         }).catch(() => {});
@@ -316,6 +317,7 @@ export default function RootLayout({
         // OS toast with a Start recording button (Windows native path).
         if (notify) {
           invoke('show_simple_notification', {
+            notificationType: 'MeetingDetected',
             title: `${app} meeting detected`,
             body: 'Start recording this meeting now?',
           }).catch(() => {});
