@@ -163,14 +163,15 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
   [PR #58](https://github.com/TylerBuza/Meetily-ActuallyFree/pull/58);
   `duration_survives_stop_and_cleanup_then_resets_for_next_session` covers the
   state transitions independently of transcript availability.
-- Recovery-only corrections from reviewing
-  [PR #60](https://github.com/TylerBuza/Meetily-ActuallyFree/pull/60):
-  `audio/incremental_saver.rs` orders numbered AAC checkpoints numerically,
-  explicitly muxes MP4 to the temporary `.recovering` path and renames it over
-  the destination only after FFmpeg succeeds. Cleanup requires a success marker
-  and preserves incomplete or extra source checkpoints. Tests use synthetic
-  audio, out-of-order filenames and partial recovery. This is not a change
-  to the normal encoder or a fix for the stepwise track drift in issue #73.
+- [Checkpoint recovery](RECORDING_CHECKPOINT_RECOVERY.md) builds on the numeric
+  AAC ordering and cleanup markers from reviewing
+  [PR #60](https://github.com/TylerBuza/Meetily-ActuallyFree/pull/60).
+  Stop and recovery now stage each MP4 and reject it if FFmpeg logs errors,
+  even when it exits with code 0. Recovery rejects gaps and duplicates in
+  checkpoint numbering. If the mix fails at Stop, the saver tries to
+  checkpoint both pending source tails for retry.
+  Synthetic Windows tests checked packet order and timestamps after retry,
+  not physical capture or the track drift in issue #73.
 - Capture/pipeline input is currently configured at 48 kHz. The streaming observer
   receives **16 kHz mono**, using the exact same resampled audio as VAD.
 - Observer start positions and Sortformer segment boundaries use **16 kHz sample
