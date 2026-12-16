@@ -353,9 +353,10 @@ In `stream.rs` a live error and retirement compete for the same stream. Stop
 retires callbacks before native teardown. A disconnect during CPAL open fails
 that attempt; a listener retained after failure or replacement cannot stop a
 later stream. If the old endpoint cannot shut down, or neither the new nor the
-previous endpoint opens, the manager drains the other lane through normal Stop
-before `report_error` closes pipeline input and schedules final save. Existing
-worker and Windows native timeouts still apply; a timeout can cost queued audio.
+previous microphone opens, the manager drains the other lane through normal
+Stop before `report_error` closes pipeline input and schedules final save.
+Existing worker and Windows native timeouts still apply; a timeout can cost
+queued audio.
 
 The `live_reconnect` regressions ran with synthetic endpoints in an isolated
 Windows Rust harness. Before the lifecycle fix, a retired microphone disconnect
@@ -373,7 +374,52 @@ rollback. The `live_reconnect_tests::wasapi_` cases cover delayed errors, a
 silent microphone, and idle loopback. Before the fix the delayed error published
 the failed mic and lost 960/960 retained frames; the replay now preserves them.
 
-This check is specific to microphone switches. A healthy Windows output loopback
-may deliver **no** packets until playback. CPAL exposes no positive `Start`
-acknowledgement for that case; delayed output-start failure can still arrive as
-a live error. Initial recording startup also retains its existing behavior.
+### Windows output switches
+
+A healthy Windows render loopback can deliver **no** packets until playback.
+CPAL exposes no positive `Start` acknowledgement in that case. In a synthetic
+replay at `ba2d0ce`, the named output picker got `true` before the WASAPI error.
+Both a delayed Start failure and a rejected switch followed by a delayed
+rollback failure closed the pipeline and lost **960/960** buffered microphone
+frames. Quiet success delivered all 960, despite the identical initial reply.
+
+`RecordingControls` → `RecordingVoiceLane` → `AudioDeviceCard` radios invoke
+`attempt_device_reconnect` even while paused. `useLiveDeviceSwitch` lives in
+`ConfigProvider` across page navigation. It subscribes before reading
+`get_reconnection_status` for the session ID, last request number and current
+output attempt. The command takes `deviceName`, `deviceType`, `sessionId` and
+`requestId`. The manager rejects superseded requests per lane. A missing
+endpoint still returns `false` without changing streams. Microphones and
+non-Windows endpoints still return `true` on success. A Windows output attempt
+returns `{session_id, attempt_id, device_name, restoring, status}`:
+
+- `pending`: the old producer has drained and the new one is installed but has
+  not produced a nonempty packet. The mixer reserves the lane. No timer, command
+  or manager lock waits for audio. A quiet rollback is also pending.
+- `confirmed`: the first nonempty packet, including all zeros, arrived before
+  pause/mute processing. Only a confirmed new choice updates the next recording's
+  preference. A confirmed rollback identifies the previous output instead.
+  A subsequent live stream error retains its terminal behavior.
+- `failed`: a pre-confirmation error disables the mixer lane while keeping the
+  microphone and pipeline open. The failed endpoint remains owned for bounded
+  cleanup on Retry or Stop, never as an implicit rollback target. If neither
+  open succeeds synchronously, a surviving microphone continues likewise.
+  Losing the last source is terminal. Chosen-app capture cannot switch to an
+  output, and a delayed failure never initiates another capture.
+
+The callback changes its own atomic phase and uses a capacity-one wakeup. A
+session forwarder reads the current attempt, updates the Windows route monitor
+only for confirmed outputs and emits `recording-output-changed` to the main
+window. Failure shows a toast and a persistent Retry action on the recorder.
+Retirement gates both streams before Stop drains workers. Native ownership
+checks and the picker reject stale callbacks, notifications and replies.
+
+The isolated Windows Rust replay now delivers **960/960** mic frames in all
+four cases (replacement or rollback, quiet or delayed failure). Native filter
+`live_reconnect` covers the lifecycle, zero-filled confirmation, synchronous
+failures, retry, loss of the last source and Stop. Run
+`bun test tests/hooks/live-device-switch.test.tsx` separately from `frontend/`
+for the real picker and preference handler with mocked Tauri IPC. These are
+synthetic checks, not driver, speaker playback, or saved-file qualification.
+Initial recording startup still uses its existing open/error policy. Silence
+alone cannot distinguish an idle stream from a driver that never reports back.

@@ -8,6 +8,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import Analytics from '@/lib/analytics';
 import { RecordingStatus, useRecordingState } from './RecordingStateContext';
+import { useLiveDeviceSwitch } from '@/hooks/useLiveDeviceSwitch';
 
 export interface OllamaModel {
   name: string;
@@ -43,7 +44,7 @@ export interface NotificationSettings {
   };
 }
 
-interface ConfigContextType {
+interface ConfigContextType extends ReturnType<typeof useLiveDeviceSwitch> {
   // Model configuration
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
@@ -143,6 +144,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     typeof window === 'undefined' ? 'auto' : localStorage.getItem('primaryLanguage') || 'auto'
   );
   const { isRecording, isPaused, status } = useRecordingState();
+  const { outputSwitch, selectDevice, retireDeviceSwitches } = useLiveDeviceSwitch(
+    isRecording && status === RecordingStatus.RECORDING, setSelectedDevices,
+  );
   // Native Whisper reads the preference per chunk, including the final drain.
   const languageLocked = isRecording || isPaused ||
     ![RecordingStatus.IDLE, RecordingStatus.COMPLETED, RecordingStatus.ERROR].includes(status);
@@ -520,6 +524,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     setTranscriptModelConfig,
     selectedDevices,
     setSelectedDevices,
+    outputSwitch,
+    selectDevice,
+    retireDeviceSwitches,
     selectedLanguage,
     setSelectedLanguage: handleSetSelectedLanguage,
     languageLocked,
@@ -544,6 +551,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     updateProviderApiKey,
     transcriptModelConfig,
     selectedDevices,
+    outputSwitch,
+    selectDevice,
+    retireDeviceSwitches,
     selectedLanguage,
     handleSetSelectedLanguage,
     languageLocked,

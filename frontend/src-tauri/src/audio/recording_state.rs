@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use anyhow::Result;
@@ -135,6 +135,8 @@ impl RecordingClock {
 /// Unified state management for audio recording
 pub struct RecordingState {
     // Core recording state
+    session_id: AtomicU64,
+    output_changed: OnceLock<mpsc::Sender<()>>,
     is_recording: AtomicBool,
     is_paused: AtomicBool,
     microphone_muted: AtomicBool,
@@ -174,6 +176,8 @@ pub struct RecordingState {
 impl RecordingState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            session_id: AtomicU64::new(0),
+            output_changed: OnceLock::new(),
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             microphone_muted: AtomicBool::new(false),
@@ -203,6 +207,8 @@ impl RecordingState {
     }
 
     pub fn start_recording_with_mutes(&self, mutes: InitialMutes) -> Result<()> {
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        self.session_id.store(NEXT_SESSION.fetch_add(1, Ordering::Relaxed), Ordering::Release);
         {
             let mut clock = self.clock.lock().unwrap();
             *clock = RecordingClock { start: Some(Instant::now()), ..Default::default() };
@@ -219,6 +225,25 @@ impl RecordingState {
         self.microphone_capture_active.store(false, Ordering::SeqCst);
         self.system_capture_active.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id.load(Ordering::Acquire)
+    }
+
+    // A manager owns one session. Coalesce changes: the consumer reads the
+    // current stream under manager ownership, never a stale callback payload.
+    #[cfg(windows)]
+    pub(super) fn listen_for_output_changes(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel(1);
+        self.output_changed.set(tx).expect("one output listener per recording");
+        rx
+    }
+
+    pub(super) fn notify_output_changed(&self) {
+        if let Some(sender) = self.output_changed.get() {
+            let _ = sender.try_send(());
+        }
     }
 
     pub fn set_capture_active(&self, device_type: DeviceType, active: bool) {
@@ -258,6 +283,9 @@ impl RecordingState {
         self.capture_setup_complete.store(false, Ordering::SeqCst);
         self.microphone_capture_active.store(false, Ordering::SeqCst);
         self.system_capture_active.store(false, Ordering::SeqCst);
+        // The command forwarder can exit now, even if native teardown keeps
+        // a reference to this state through a delayed callback.
+        self.notify_output_changed();
         // CRITICAL: Clear audio sender to close the pipeline channel
         // This ensures the pipeline loop exits properly after processing all chunks
         *self.audio_sender.lock().unwrap() = None;
@@ -369,6 +397,9 @@ impl RecordingState {
     }
 
     pub fn get_system_device(&self) -> Option<Arc<AudioDevice>> {
+        if matches!(self.active_capture_sources(), Some((_, false))) {
+            return None;
+        }
         self.system_device.lock().unwrap().clone()
     }
 
@@ -528,6 +559,8 @@ impl RecordingState {
 impl Default for RecordingState {
     fn default() -> Self {
         Self {
+            session_id: AtomicU64::new(0),
+            output_changed: OnceLock::new(),
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             microphone_muted: AtomicBool::new(false),

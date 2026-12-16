@@ -16,8 +16,10 @@ use tokio::task::JoinHandle;
 
 use super::{
     devices::{AudioDevice, DeviceType},
+    recording_manager::ReconnectResult,
     recording_preferences::{load_recording_preferences, RecordingPreferences},
     recording_state::InitialMutes,
+    stream::OutputSwitch,
     get_device_and_config,
     parse_audio_device,
     default_input_device,   // Get default microphone
@@ -121,16 +123,20 @@ fn install_fatal_error_callback<R: Runtime>(
     app: &AppHandle<R>,
 ) {
     let app_for_error = app.clone();
+    let owner = Arc::downgrade(manager.get_state());
     manager.set_error_callback(move |error| {
         let _ = app_for_error.emit("recording-error", error.user_message());
         let app_for_stop = app_for_error.clone();
+        let owner = owner.clone();
         tauri::async_runtime::spawn(async move {
             // A stream can fail while startup is still installing global state.
             // Serialize teardown behind startup so final-save never races a
             // missing manager/listener or a late recording-started event.
             let _engine_lifecycle_guard =
                 super::common::acquire_engine_lifecycle_lock().await;
-            if IS_RECORDING.load(Ordering::SeqCst) {
+            let current = RECORDING_MANAGER.lock().unwrap().as_ref()
+                .is_some_and(|manager| owner.ptr_eq(&Arc::downgrade(manager.get_state())));
+            if current && IS_RECORDING.load(Ordering::SeqCst) {
                 let _ = stop_recording_inner(
                     app_for_stop,
                     RecordingArgs {
@@ -181,6 +187,38 @@ fn start_windows_audio_route_monitor<R: Runtime>(
     manager: &RecordingManager,
     system_device_name: Option<String>,
 ) {
+    // One bounded wakeup channel per ordinary loopback session. Only this
+    // consumer touches Tauri and the Zoom route monitor, never the CPAL thread.
+    let mut changes = manager.get_state().listen_for_output_changes();
+    let session_id = manager.get_state().session_id();
+    let handle = app.clone();
+    tokio::spawn(async move {
+        while changes.recv().await.is_some() {
+            let app = handle.clone();
+            let sent = tokio::task::spawn_blocking(move || {
+                let guard = RECORDING_MANAGER.lock().unwrap();
+                let manager = guard.as_ref()?;
+                if IS_STOPPING.load(Ordering::SeqCst) || manager.get_state().session_id() != session_id {
+                    return None;
+                }
+                let change = manager.output_switch()?;
+                if change.status == super::stream::OutputStatus::Confirmed {
+                    super::windows_audio_sessions::start_monitoring(app.clone(), change.device_name.clone());
+                } else {
+                    super::windows_audio_sessions::stop_monitoring();
+                }
+                drop(guard);
+                if let Err(error) = app.emit_to("main", "recording-output-changed", change) {
+                    warn!("Could not notify the recorder of an output change: {error}");
+                }
+                Some(())
+            }).await;
+            if !matches!(sent, Ok(Some(()))) {
+                break;
+            }
+        }
+    });
+
     let system_capture_active = manager
         .get_state()
         .active_capture_sources()
@@ -841,6 +879,11 @@ async fn stop_recording_impl<R: Runtime>(
     }
     let _stop_guard = StopGuard;
 
+    // Once taken, queued switch jobs can no longer open or publish a source.
+    let mut manager_for_cleanup = RECORDING_MANAGER.lock().unwrap().take();
+    if let Some(manager) = manager_for_cleanup.as_mut() {
+        manager.retire_streams();
+    }
     #[cfg(target_os = "windows")]
     super::windows_audio_sessions::stop_monitoring();
 
@@ -853,17 +896,13 @@ async fn stop_recording_impl<R: Runtime>(
         "recording-shutdown-progress",
         serde_json::json!({
             "stage": "stopping_audio",
+            "session_id": manager_for_cleanup.as_ref().map(|manager| manager.get_state().session_id()),
             "message": "Stopping audio capture...",
             "progress": 20
         }),
     );
 
     // Step 1: Stop audio capture immediately (no more new chunks) with proper error handling
-    let manager_for_cleanup = {
-        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-        global_manager.take()
-    };
-
     let stop_result = if let Some(mut manager) = manager_for_cleanup {
         // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
         info!("ðŸš€ Using FORCE FLUSH to eliminate pipeline accumulation delays");
@@ -1599,6 +1638,9 @@ impl From<DeviceEvent> for DeviceEventResponse {
 pub struct ReconnectionStatus {
     pub is_reconnecting: bool,
     pub disconnected_device: Option<DisconnectedDeviceInfo>,
+    pub session_id: Option<u64>,
+    pub last_request_id: u64,
+    pub output_switch: Option<OutputSwitch>,
 }
 
 /// Information about a disconnected device
@@ -1633,7 +1675,9 @@ pub async fn poll_audio_device_events() -> Result<Option<DeviceEventResponse>, S
 pub async fn get_reconnection_status() -> Result<ReconnectionStatus, String> {
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 
-    if let Some(manager) = manager_guard.as_ref() {
+    if let Some(manager) = manager_guard.as_ref().filter(|manager| {
+        manager.is_recording() && !IS_STOPPING.load(Ordering::SeqCst)
+    }) {
         let state = manager.get_state();
         let disconnected_device = state.get_disconnected_device().map(|(device, device_type)| {
             DisconnectedDeviceInfo {
@@ -1645,12 +1689,18 @@ pub async fn get_reconnection_status() -> Result<ReconnectionStatus, String> {
         Ok(ReconnectionStatus {
             is_reconnecting: manager.is_reconnecting(),
             disconnected_device,
+            session_id: Some(state.session_id()),
+            last_request_id: manager.last_device_request(),
+            output_switch: manager.output_switch(),
         })
     } else {
         // Not recording, no reconnection in progress
         Ok(ReconnectionStatus {
             is_reconnecting: false,
             disconnected_device: None,
+            session_id: None,
+            last_request_id: 0,
+            output_switch: None,
         })
     }
 }
@@ -1670,7 +1720,9 @@ pub async fn get_active_audio_output() -> Result<super::playback_monitor::AudioO
 pub async fn attempt_device_reconnect(
     device_name: String,
     device_type: String,
-) -> Result<bool, String> {
+    session_id: u64,
+    request_id: u64,
+) -> Result<ReconnectResult, String> {
     // Parse device type first
     let monitor_type = match device_type.as_str() {
         "Microphone" => DeviceMonitorType::Microphone,
@@ -1678,40 +1730,21 @@ pub async fn attempt_device_reconnect(
         _ => return Err(format!("Invalid device type: {}", device_type)),
     };
 
-    // Check if recording is active
-    {
-        let manager_guard = RECORDING_MANAGER.lock().unwrap();
-        if manager_guard.is_none() {
-            return Err("Recording not active".to_string());
-        }
-    } // Release lock
-
-    // Spawn blocking task to handle the async reconnection
+    // Check ownership *inside* the blocking job, after acquiring the manager.
+    // A request queued before Stop must never open a device in the next session.
     let result = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async {
             let mut manager_guard = RECORDING_MANAGER.lock().unwrap();
-            if let Some(manager) = manager_guard.as_mut() {
-                manager.attempt_device_reconnect(&device_name, monitor_type).await
-            } else {
-                Err(anyhow::anyhow!("Recording not active"))
-            }
+            let manager = manager_guard.as_mut().ok_or_else(|| anyhow::anyhow!("Recording not active"))?;
+            anyhow::ensure!(manager.get_state().session_id() == session_id
+                && !IS_STOPPING.load(Ordering::SeqCst), "Recording session ended");
+            let reply = manager.attempt_device_reconnect(&device_name, monitor_type, request_id).await?;
+            anyhow::ensure!(!IS_STOPPING.load(Ordering::SeqCst), "Recording session ended");
+            Ok::<_, anyhow::Error>(reply)
         })
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))?;
 
-    match result {
-        Ok(success) => {
-            if success {
-                info!("âœ… Manual reconnection successful");
-            } else {
-                warn!("âŒ Manual reconnection failed - device not available");
-            }
-            Ok(success)
-        }
-        Err(e) => {
-            error!("Manual reconnection error: {}", e);
-            Err(e.to_string())
-        }
-    }
+    result.map_err(|error| error.to_string())
 }

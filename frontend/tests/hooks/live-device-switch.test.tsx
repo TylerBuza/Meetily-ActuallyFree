@@ -1,0 +1,258 @@
+import React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+
+const noop = () => {};
+const childrenOnly = ({ children }: any) => <>{children}</>;
+const error = mock((_title: string, _options?: unknown) => {});
+const events = new Map<string, Set<(event: { payload: any }) => void>>();
+const requests: { args: any; reply: (value: unknown) => void }[] = [];
+let prefs: any;
+let snapshot: any;
+let live = true;
+let platform = 'windows';
+const change = (attempt_id: number, status: string, device_name = 'New', restoring = false) =>
+  ({ session_id: snapshot.session_id, attempt_id, device_name, restoring, status });
+const emit = (payload: unknown, name = 'recording-output-changed') =>
+  act(async () => { events.get(name)?.forEach(fn => fn({ payload })); });
+
+mock.module('@tauri-apps/api/event', () => ({
+  listen: async (name: string, callback: (event: { payload: any }) => void) => {
+    if (!events.has(name)) events.set(name, new Set());
+    events.get(name)!.add(callback);
+    return () => events.get(name)?.delete(callback);
+  },
+}));
+mock.module('@tauri-apps/api/core', () => ({
+  invoke: async (name: string, args: any) => {
+    switch (name) {
+      case 'get_reconnection_status': return { ...snapshot };
+      case 'attempt_device_reconnect': return new Promise(resolve => requests.push({ args, reply: resolve }));
+      case 'get_recording_preferences': return { ...prefs };
+      case 'set_recording_preferences': prefs = args.preferences; return;
+      case 'get_audio_devices': return [
+        { name: 'USB', device_type: 'Input' }, { name: 'Old', device_type: 'Output' },
+        { name: 'New', device_type: 'Output' }, { name: 'Desk', device_type: 'Output' },
+      ];
+      case 'get_ollama_models':
+      case 'get_recordable_apps': return [];
+    }
+  },
+}));
+mock.module('sonner', () => ({ toast: { error } }));
+mock.module('@/services/configService', () => ({ configService: {
+  getModelConfig: async () => null, getTranscriptConfig: async () => null,
+  getRecordingPreferences: async () => ({ ...prefs }),
+} }));
+mock.module('@/contexts/RecordingStateContext', () => ({
+  useRecordingState: () => ({ isRecording: live, isPaused: true, status: live ? 'recording' : 'idle' }),
+  RecordingStatus: { IDLE: 'idle', RECORDING: 'recording', STARTING: 'starting' },
+}));
+mock.module('@/hooks/usePlatform', () => ({ usePlatform: () => platform }));
+mock.module('@/hooks/usePendingGroup', () => ({ usePendingGroup: () => [null, noop] }));
+mock.module('@/lib/analytics', () => ({ default: { trackButtonClick: noop } }));
+mock.module('@/components/groups/GroupBits', () => ({ GroupPicker: noop }));
+mock.module('@/components/recording/AppAudioSource', () => ({
+  AppAudioSource: noop, useAppAudioSupported: () => platform !== 'linux',
+}));
+mock.module('@/components/LiveAudioVisualizer', () => ({ LiveAudioVisualizer: noop }));
+mock.module('@/components/ui/tooltip', () => ({
+  Tooltip: childrenOnly, TooltipTrigger: childrenOnly, TooltipContent: noop, Hint: childrenOnly,
+}));
+// Render the actual RecordingVoiceLane → AudioDeviceCard → radio buttons.
+// Only the floating portal and DOM measurement are absent from this renderer.
+mock.module('@/components/ui/popover', () => ({
+  Popover: childrenOnly, PopoverTrigger: childrenOnly, PopoverContent: childrenOnly,
+}));
+const { ConfigProvider, useConfig } = await import('../../src/contexts/ConfigContext');
+const { RecordingControls } = await import('../../src/components/RecordingControls');
+let config: ReturnType<typeof useConfig>;
+let root: ReactTestRenderer;
+function Observe() {
+  config = useConfig();
+  return null;
+}
+const shell = (onRecorder = true) => (
+  <ConfigProvider>
+    <Observe />
+    {onRecorder && <RecordingControls isRecording={live} onRecordingStart={noop} onRecordingStop={noop}
+      idleMutes={{ microphone: false, system: false }} onToggleIdleMute={noop} />}
+  </ConfigProvider>
+);
+const mount = () => act(async () => { root = create(shell()); });
+const navigate = (onRecorder: boolean) => act(async () => { root.update(shell(onRecorder)); });
+const button = (label: string) => root.root.findAllByType('button').find(
+  node => node.findAllByType('span').some(span => span.props.children === label) || node.props.children === label,
+);
+async function pick(name: string, label = 'System audio') {
+  await act(async () => { button(label)!.props.onClick(); });
+  const radio = button(name)!;
+  expect(radio.props.role).toBe('radio');
+  await act(async () => { radio.props.onClick(); });
+}
+const reply = (index: number, value: unknown) => act(async () => { requests[index].reply(value); });
+const view = () => JSON.stringify(root.toJSON());
+
+beforeEach(() => {
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: Object.assign(new EventTarget(), {
+    matchMedia: () => ({ matches: true }),
+  }) });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null } });
+  Object.assign(globalThis, { document: new EventTarget() });
+  prefs = { preferred_mic_device: null, preferred_system_device: 'Old (output)', system_gain: 1.5 };
+  snapshot = { session_id: 41, last_request_id: 0, output_switch: null };
+  live = true;
+  platform = 'windows';
+  requests.length = 0;
+  events.clear();
+  error.mockClear();
+});
+afterEach(() => { act(() => root?.unmount()); });
+
+test('paused Windows output switch stays pending; failure while away survives navigation and retry', async () => {
+  await mount();
+  await pick('New');
+  expect(requests[0].args).toEqual({ deviceName: 'New', deviceType: 'SystemAudio', sessionId: 41, requestId: 1 });
+  await reply(0, change(1, 'pending'));
+  expect(view()).toContain('Waiting for playback');
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+  await navigate(false);
+  await emit(change(1, 'failed'));
+  expect(error).toHaveBeenCalledTimes(1);
+  await navigate(true);
+  expect(view()).toContain('System audio is off');
+  expect(config.selectedDevices.systemDevice).toBe('Old (output)');
+  await act(async () => { button('Retry')!.props.onClick(); });
+  expect(requests[1].args).toEqual({ ...requests[0].args, requestId: 2 });
+  await emit(change(2, 'confirmed'));
+  await reply(1, change(2, 'pending'));
+  await emit(change(1, 'failed'));
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(view()).not.toContain('Waiting for playback');
+  expect(view()).not.toContain('System audio is off');
+  expect(prefs.preferred_system_device).toBe('New (output)');
+  expect(config.selectedDevices.systemDevice).toBe('New (output)');
+});
+
+test('a pending rollback is not a successful new choice, including delayed failure and restored capture', async () => {
+  await mount();
+  await pick('New');
+  await reply(0, change(1, 'pending', 'Old', true));
+  expect(view()).toContain('Restoring Old');
+  await emit(change(1, 'failed', 'Old', true));
+  expect(view()).toContain('Could not restore Old');
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+  await pick('Desk');
+  await reply(1, change(2, 'pending', 'Desk'));
+  await pick('New');
+  await reply(2, change(3, 'pending', 'Desk', true));
+  await emit(change(3, 'confirmed', 'Desk', true));
+  expect(view()).toContain('Restored Desk');
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+  expect(config.selectedDevices.systemDevice).toBe('Old (output)');
+});
+
+test('newer output wins over late IPC replies; microphone and preference fields remain independent', async () => {
+  await mount();
+  await pick('New');
+  await pick('Desk');
+  await pick('USB', 'Microphone');
+  expect(requests[2].args).toEqual({ deviceName: 'USB', deviceType: 'Microphone', sessionId: 41, requestId: 3 });
+  await reply(2, true);
+  await reply(1, change(2, 'pending', 'Desk'));
+  await reply(0, change(1, 'confirmed'));
+  await emit(change(1, 'failed'));
+  expect(view()).toContain('Waiting for playback');
+  await navigate(false);
+  await emit(change(2, 'confirmed', 'Desk'));
+  await navigate(true);
+  expect(prefs).toEqual({ preferred_mic_device: 'USB (input)', preferred_system_device: 'Desk (output)', system_gain: 1.5 });
+  expect(config.selectedDevices).toEqual({ micDevice: 'USB (input)', systemDevice: 'Desk (output)' });
+  expect(error).not.toHaveBeenCalled();
+});
+
+test('recovery reads the current attempt; a missing device leaves that pending output observable', async () => {
+  snapshot.last_request_id = 4;
+  snapshot.output_switch = change(3, 'pending');
+  await mount();
+  expect(view()).toContain('Waiting for playback');
+  await pick('Desk');
+  expect(requests[0].args.requestId).toBe(5);
+  // The older pending snapshot arrives after the notification.
+  await emit(change(3, 'failed'));
+  await reply(0, false);
+  expect(view()).toContain('System audio is off');
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+});
+
+test('local Stop retires a quiet output before the shutdown event and before its delayed IPC reply', async () => {
+  await mount();
+  await pick('New');
+  await emit(change(1, 'pending'));
+  expect(view()).toContain('Waiting for playback');
+  await act(async () => { root.root.findByProps({ 'aria-label': 'Stop recording' }).props.onClick(); });
+  await reply(0, change(1, 'confirmed'));
+  await emit(change(1, 'failed'));
+  expect(error).not.toHaveBeenCalled();
+  expect(view()).not.toContain('Waiting for playback');
+  expect(config.selectedDevices.systemDevice).toBe('Old (output)');
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+});
+
+test('a rejected device request cannot warn after native Stop takes the session but before its event', async () => {
+  await mount();
+  await pick('New');
+  snapshot.session_id = null;
+  await reply(0, false);
+  expect(error).not.toHaveBeenCalled();
+  expect(config.selectedDevices.systemDevice).toBe('Old (output)');
+});
+
+test('Stop, a new session and a delayed old Stop ignore stale switches, replies and warnings', async () => {
+  await mount();
+  await pick('New');
+  const stale = change(1, 'confirmed');
+  const stop = { stage: 'stopping_audio', session_id: 41 };
+  await emit(stop, 'recording-shutdown-progress');
+  await emit(stale);
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+  live = false;
+  await navigate(true);
+  snapshot.session_id++;
+  live = true;
+  await navigate(true);
+  await pick('Desk');
+  expect(requests[1].args.sessionId).toBe(42);
+  await emit(stop, 'recording-shutdown-progress');
+  await reply(1, change(1, 'pending', 'Desk'));
+  await reply(0, stale);
+  await emit({ ...stale, status: 'failed' });
+  expect(error).not.toHaveBeenCalled();
+  expect(prefs.preferred_system_device).toBe('Old (output)');
+  await emit(change(1, 'confirmed', 'Desk'));
+  expect(prefs.preferred_system_device).toBe('Desk (output)');
+});
+
+test('idle choices save directly; Linux keeps boolean results; Mac and chosen apps do not offer output radios', async () => {
+  live = false;
+  await mount();
+  await pick('New');
+  expect(requests).toHaveLength(0);
+  expect(prefs.preferred_system_device).toBe('New (output)');
+  live = true;
+  platform = 'linux';
+  await navigate(true);
+  await pick('Desk');
+  await reply(0, true);
+  expect(prefs.preferred_system_device).toBe('Desk (output)');
+  platform = 'macos';
+  await navigate(true);
+  expect(button('System audio')!.props.disabled).toBe(true);
+  await navigate(false);
+  platform = 'windows';
+  prefs.per_app_recording_enabled = true;
+  prefs.per_app_targets = [{ name: 'Fixture', executable: 'fixture.exe' }];
+  await navigate(true);
+  expect(button('System audio')).toBeUndefined();
+  expect(requests).toHaveLength(1);
+});

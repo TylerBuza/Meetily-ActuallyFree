@@ -12,13 +12,22 @@ use super::devices::get_safe_recording_devices_macos;
 use super::devices::{default_input_device, default_output_device};
 use super::recording_state::{InitialMutes, RecordingState, AudioChunk, DeviceType as RecordingDeviceType};
 use super::pipeline::AudioPipelineManager;
-use super::stream::AudioStreamManager;
+use super::stream::{AudioStreamManager, OutputStatus, OutputSwitch};
 use super::recording_saver::RecordingSaver;
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
 
 /// Stream manager type enumeration
 pub enum StreamManagerType {
     Standard(AudioStreamManager),
+}
+
+/// Keep the boolean reply for immediate switches and absent devices. A Windows
+/// output change also describes which open (selection or rollback) survived.
+#[derive(Debug, serde::Serialize)]
+#[serde(untagged)]
+pub enum ReconnectResult {
+    Immediate(bool),
+    Output(OutputSwitch),
 }
 
 /// Simplified recording manager that coordinates all audio components
@@ -31,6 +40,8 @@ pub struct RecordingManager {
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
     per_app_enabled: bool,
     per_app_targets: Vec<crate::audio::recording_preferences::PerAppTarget>,
+    last_mic_request: u64,
+    last_output_request: u64,
 }
 
 // SAFETY: RecordingManager contains types that we've marked as Send
@@ -53,6 +64,8 @@ impl RecordingManager {
             device_event_receiver: Some(device_event_receiver),
             per_app_enabled: false,
             per_app_targets: Vec::new(),
+            last_mic_request: 0,
+            last_output_request: 0,
         }
     }
 
@@ -572,19 +585,53 @@ impl RecordingManager {
         devices.into_iter().find(|d| d.device_type == role && d.name == name)
     }
 
-    /// Manual switches and reconnects use the same live stream owner. `false`
-    /// means the requested endpoint was missing and capture was untouched.
-    pub async fn attempt_device_reconnect(&mut self, device_name: &str, device_type: DeviceMonitorType) -> Result<bool> {
+    pub(super) fn output_switch(&self) -> Option<OutputSwitch> {
+        self.stream_manager.output_switch()
+    }
+
+    pub(super) fn retire_streams(&mut self) {
+        self.stream_manager.retire_streams();
+    }
+
+    pub(super) fn last_device_request(&self) -> u64 {
+        self.last_mic_request.max(self.last_output_request)
+    }
+
+    /// IPC jobs may acquire the manager out of order. A later choice in one
+    /// lane must neither resurrect an older request nor cancel the other lane.
+    pub async fn attempt_device_reconnect(
+        &mut self, device_name: &str, device_type: DeviceMonitorType, request_id: u64,
+    ) -> Result<ReconnectResult> {
         info!("🔄 Attempting to reconnect device: {} ({:?})", device_name, device_type);
         anyhow::ensure!(self.is_recording(), "Recording not active");
+        let last = match device_type {
+            DeviceMonitorType::Microphone => &mut self.last_mic_request,
+            DeviceMonitorType::SystemAudio => &mut self.last_output_request,
+        };
+        anyhow::ensure!(request_id > *last, "Superseded device request");
+        *last = request_id;
         let devices = list_audio_devices().await?;
         let Some(device) = Self::reconnect_device(devices, device_name, device_type) else {
             warn!("❌ Device '{}' not yet available", device_name);
-            return Ok(false);
+            return Ok(ReconnectResult::Immediate(false));
         };
 
-        self.stream_manager.replace_endpoint(Arc::new(device)).await?;
-        Ok(true)
+        let output = device.device_type == DeviceType::Output;
+        let result = self.stream_manager.replace_endpoint(Arc::new(device), request_id).await;
+        if cfg!(windows) && output {
+            let Some(change) = self.output_switch().filter(|change| change.attempt_id == request_id) else {
+                result?;
+                anyhow::bail!("Output ended during device switch");
+            };
+            if let Err(error) = result {
+                warn!("Output switch failed: {error}");
+            }
+            self.state.notify_output_changed();
+            return Ok(ReconnectResult::Output(change));
+        }
+        result?;
+        anyhow::ensure!(self.is_recording(), "Recording ended during device switch");
+        Ok(ReconnectResult::Immediate(true))
     }
 
     /// Handle a device disconnect event
@@ -608,25 +655,19 @@ impl RecordingManager {
     }
 
     /// Handle a device reconnect event
-    pub async fn handle_device_reconnect(&mut self, device_name: String, device_type: DeviceMonitorType) -> Result<()> {
+    pub async fn handle_device_reconnect(
+        &mut self, device_name: String, device_type: DeviceMonitorType,
+    ) -> Result<ReconnectResult> {
         info!("📱 Device reconnected: {} ({:?})", device_name, device_type);
 
-        // Attempt to reconnect the device
-        match self.attempt_device_reconnect(&device_name, device_type).await {
-            Ok(true) => {
-                info!("✅ Successfully reconnected device: {}", device_name);
-                self.state.stop_reconnecting();
-                Ok(())
-            }
-            Ok(false) => {
-                warn!("Device reconnect attempt failed (device not yet available)");
-                Err(anyhow::anyhow!("Device not available"))
-            }
-            Err(e) => {
-                error!("Device reconnect failed: {}", e);
-                Err(e)
-            }
+        let request_id = self.last_device_request() + 1;
+        let result = self.attempt_device_reconnect(&device_name, device_type, request_id).await?;
+        match &result {
+            ReconnectResult::Immediate(false) => anyhow::bail!("Device not available"),
+            ReconnectResult::Output(change) if change.restoring || change.status != OutputStatus::Confirmed => {}
+            _ => self.state.stop_reconnecting(),
         }
+        Ok(result)
     }
 
     /// Check if currently attempting to reconnect

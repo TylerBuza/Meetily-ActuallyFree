@@ -151,7 +151,7 @@ mock.module('@/components/ui/dropdown-menu', () => ({
 mock.module('@/components/ui/combobox', () => ({ Combobox: noop }));
 mock.module('@/components/groups/GroupEditor', () => ({ openGroupEditor: noop }));
 mock.module('@/lib/meeting-actions', () => ({ deleteMeetings: noop, moveMeetingsToGroup: noop, renameMeeting: noop }));
-mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedDevices: devices }) }));
+mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedDevices: devices, retireDeviceSwitches: noop }) }));
 mock.module('@/services/configService', () => ({ configService: { getTranscriptConfig: async () => null } }));
 mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({
   clearTranscripts: noop, setMeetingTitle: noop, transcriptsRef, flushBuffer: flush, markMeetingAsSaved: noop,
