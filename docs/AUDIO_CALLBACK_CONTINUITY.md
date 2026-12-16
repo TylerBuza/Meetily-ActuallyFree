@@ -350,7 +350,24 @@ lane. A microphone switch keeps the original chosen-app tap and resolved PIDs;
 an output switch cannot turn that tap into all-computer audio.
 
 In `stream.rs` a live error and retirement compete for the same stream. Stop
-retires callbacks before native teardown. A disconnect during CPAL open fails
+claims `IS_STOPPING` **before** waiting for the manager mutex. Reconnect can
+still hold that mutex during discovery, teardown or open. It rechecks the
+claim at each boundary, including CPAL build/play, rollback and publication.
+An in-flight native call can finish; a handle returned after cancellation
+goes through bounded cleanup. New CPAL packets and disconnects cannot enter
+the pipeline after observing the claim. `RecordingState` stays live until
+the Stop owner drains accepted worker blocks and resampler tails.
+
+An isolated command replay held discovery, old teardown, configuration, build
+or play across Stop on both the replacement and rollback paths. At `27f5288`
+the command returned an error but still installed an endpoint in nine such
+interleavings. Now no later open, play or installation follows the claim.
+A tenth replay delivered a mic disconnect after Stop claimed discovery:
+the mic tail at pipeline input went from **0/960** to **960/960** frames.
+`live_reconnect_tests::stop_claim_` exercises cancellation while recording
+state is still active, including both lanes and failed rollback.
+
+A disconnect during CPAL open fails
 that attempt; a listener retained after failure or replacement cannot stop a
 later stream. If the old endpoint cannot shut down, or neither the new nor the
 previous microphone opens, the manager drains the other lane through normal

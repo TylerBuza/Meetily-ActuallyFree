@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use super::devices::{AudioDevice, get_device_and_config};
 use super::pipeline::AudioCapture;
+use super::recording_commands::is_stopping;
 use super::recording_state::{RecordingState, DeviceType};
 use super::capture::{AudioCaptureBackend, get_current_backend};
 
@@ -215,6 +216,11 @@ impl StreamCallbacks {
     // CPAL delivers packets and errors on its WASAPI thread. Race only the
     // phase transition against publication/retirement, never wait for playback.
     fn accept_packet(phase: &AtomicU8, state: &RecordingState, samples: &[f32]) -> bool {
+        // Stop claims the session before it can take the manager lock. Keep
+        // RecordingState live for already enqueued frames, not new callbacks.
+        if is_stopping() {
+            return false;
+        }
         match phase.load(Ordering::Acquire) {
             Self::OUTPUT_OPENING | Self::OUTPUT_PENDING if !samples.is_empty() => {
                 match phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| match current {
@@ -271,6 +277,14 @@ impl StreamCallbacks {
         // A retained listener should not keep the DSP and its senders alive.
         let capture = Arc::downgrade(capture);
         move |error| {
+            if is_stopping() {
+                // Still release a waiting mic opener. A terminal report here
+                // would close pipeline input ahead of the Stop owner's drain.
+                if let Some(signal) = failed.take() {
+                    let _ = signal.try_send(Err(error));
+                }
+                return;
+            }
             let previous = phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| match phase {
                 Self::OUTPUT_PENDING => Some(Self::OUTPUT_FAILING),
                 Self::CLOSED | Self::OUTPUT_FAILED | Self::OUTPUT_FAILING => None,
@@ -403,8 +417,15 @@ impl AudioStream {
         anyhow::ensure!(!NATIVE_CLEANUPS.is_pending(),
             "Previous Windows audio cleanup is still running; retry recording shortly");
 
-        // Get the underlying cpal device and config
+        // Discovery, setup and the native build can each outlive a concurrent
+        // Stop. Keep checking before handing off to the next native operation.
+        let check_open = || {
+            anyhow::ensure!(state.is_recording() && !is_stopping(), "Recording ended during audio setup");
+            Ok(())
+        };
+        check_open()?;
         let (cpal_device, config) = get_device_and_config(&device).await?;
+        check_open()?;
 
         info!("Audio config - Sample rate: {}, Channels: {}, Format: {:?}",
               config.sample_rate().0, config.channels(), config.sample_format());
@@ -446,7 +467,7 @@ impl AudioStream {
             let worker = CaptureWorker::spawn(CAPTURE_QUEUE_BLOCKS, move |frame: CaptureFrame| {
                 frame.deliver(samples_per_second, |samples, timestamp, muted|
                     worker_capture.process_audio_data_at(samples, timestamp, muted));
-                if worker_overflowed.swap(false, Ordering::Relaxed) && !reported_overflow {
+                if worker_overflowed.swap(false, Ordering::Relaxed) && !reported_overflow && !is_stopping() {
                     warn!("{:?} processing queue overflowed; some audio was lost", source);
                     worker_state.report_error(AudioError::BufferOverflow);
                     reported_overflow = true;
@@ -510,21 +531,28 @@ impl AudioStream {
             Arc::new(move |samples, _| capture.process_audio_data(samples))
         };
 
+        let callback_state = state.clone();
         let phase = callbacks.0.clone();
         let mut first_packet = WasapiMicStart::on_packet(start.as_ref());
+        check_open()?;
         let stream = super::cpal_input::open(
             &cpal_device, &config,
             move |samples, info| {
-                // macOS can deliver samples during build, before play returns.
-                if StreamCallbacks::accept_packet(&phase, &state, samples) {
-                    first_packet(samples);
+                // A stopping mic opener must wake even when no more frames
+                // may enter the worker. Loopback has no first-packet waiter.
+                first_packet(samples);
+                if StreamCallbacks::accept_packet(&phase, &callback_state, samples) {
                     on_samples(samples, info);
                 }
             },
             callbacks.on_error(&capture, start.as_ref()),
         )?;
 
-        let played = stream.play().map_err(anyhow::Error::from);
+        // Once a handle exists, unwind through bounded Stop rather than
+        // dropping a WASAPI handle on the command thread.
+        let played = check_open()
+            .and_then(|_| stream.play().map_err(anyhow::Error::from))
+            .and_then(|_| check_open());
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let backend = match capture_worker {
             Some((worker, _)) => StreamBackend::CpalWorker { stream, worker },
@@ -542,7 +570,10 @@ impl AudioStream {
         });
         // A disconnect during open belongs to this attempt, not the recording.
         // Let the switch owner restore the previous endpoint if possible.
-        if let Err(error) = started.and_then(|_| self.callbacks.activate()) {
+        if let Err(error) = started.and_then(|_| {
+            anyhow::ensure!(!is_stopping(), "Recording ended during audio setup");
+            self.callbacks.activate()
+        }) {
             if let Err(cleanup) = self.stop() {
                 anyhow::bail!("{error}; failed to close the new endpoint: {cleanup}");
             }
@@ -583,6 +614,7 @@ impl AudioStream {
             })?;
 
         info!("✅ Stream: CoreAudioCapture created, starting the recording tap...");
+        anyhow::ensure!(state.is_recording() && !is_stopping(), "Recording ended during audio setup");
         let core_stream = capture_impl.stream_with_state(Some(state.clone()))
             .map_err(|e| {
                 error!("❌ Stream: starting the recording tap failed: {}", e);
@@ -961,7 +993,7 @@ impl AudioStreamManager {
 
     pub(super) fn output_switch(&self) -> Option<OutputSwitch> {
         let attempt = self.output_attempt.as_ref()?;
-        if !self.state.is_recording() {
+        if !self.state.is_recording() || is_stopping() {
             return None;
         }
         let status = match &self.system_stream {
@@ -1065,7 +1097,7 @@ impl AudioStreamManager {
 
     pub(super) async fn replace_endpoint(&mut self, device: Arc<AudioDevice>, attempt_id: u64) -> Result<()> {
         let state = self.state.clone();
-        self.replace_endpoint_with(device, attempt_id, |device, source| {
+        self.replace_endpoint_with(device, attempt_id, is_stopping, |device, source| {
             #[cfg(windows)]
             {
                 AudioStream::create_cpal_stream(device, state.clone(), source, None, true)
@@ -1075,12 +1107,15 @@ impl AudioStreamManager {
         }).await
     }
 
-    fn fail_switch(&mut self, error: anyhow::Error) -> anyhow::Error {
+    fn fail_switch(&mut self, error: anyhow::Error, allowed: impl Fn() -> bool) -> anyhow::Error {
+        if !allowed() {
+            return error;
+        }
         // Still under the command's exclusive manager ownership. Drain the
         // remaining lane through normal bounded Stop before report_error closes
         // pipeline input. Its callback schedules final save after we return.
         let cleanup = self.stop_streams();
-        if self.state.is_recording() {
+        if allowed() {
             self.state.report_error(super::recording_state::AudioError::StreamFailed);
         }
         match cleanup {
@@ -1093,13 +1128,18 @@ impl AudioStreamManager {
         &mut self,
         device: Arc<AudioDevice>,
         attempt_id: u64,
+        stopping: impl Fn() -> bool,
         mut open: impl FnMut(Arc<AudioDevice>, DeviceType) -> F,
     ) -> Result<()>
     where
         F: std::future::Future<Output = Result<AudioStream>>,
     {
         use super::devices::DeviceType::{Input, Output};
-        anyhow::ensure!(self.state.is_recording(), "Recording not active");
+        // The command holds the manager across discovery, stop and open.
+        // Explicit Stop can therefore own shutdown while state is still live.
+        let state = self.state.clone();
+        let allowed = || state.is_recording() && !stopping();
+        anyhow::ensure!(allowed(), "Recording not active");
         let current = match device.device_type {
             Input => self.microphone_stream.as_ref(),
             Output => match self.system_stream.as_ref() {
@@ -1124,21 +1164,22 @@ impl AudioStreamManager {
         // Opening a stream starts callbacks immediately. Gate and drain the old
         // producer first; a failed shutdown must not leave two producers alive.
         if let Some(stream) = current {
-            stream.stop().map_err(|error| self.fail_switch(error))?;
+            stream.stop().map_err(|error| self.fail_switch(error, allowed))?;
         }
 
-        // A terminal callback can stop the recording even while this command
-        // holds the manager lock. Never restart or publish a source after that.
-        anyhow::ensure!(self.state.is_recording(), "Recording ended during device switch");
+        anyhow::ensure!(allowed(), "Recording ended during device switch");
         if cfg!(windows) && source == DeviceType::System {
             self.output_attempt = Some(OutputAttempt { id: attempt_id, device: device.clone(), restoring: false });
         }
         let (stream, result) = match open(device, source.clone()).await {
             Ok(stream) => (stream, Ok(())),
             Err(error) => {
-                let Some(previous) = previous.filter(|_| self.state.is_recording()) else {
-                    if source == DeviceType::System && self.microphone_stream.is_none() && self.state.is_recording() {
-                        return Err(self.fail_switch(error));
+                if !allowed() {
+                    return Err(error);
+                }
+                let Some(previous) = previous else {
+                    if source == DeviceType::System && self.microphone_stream.is_none() {
+                        return Err(self.fail_switch(error, allowed));
                     }
                     return Err(error);
                 };
@@ -1150,17 +1191,19 @@ impl AudioStreamManager {
                 }
                 let restored = open(previous, source.clone()).await.map_err(|restore| {
                     let failure = anyhow::anyhow!("{error}; could not restore the previous device: {restore}");
-                    if cfg!(windows) && source == DeviceType::System && self.microphone_stream.is_some() {
+                    if !allowed() {
+                        failure
+                    } else if cfg!(windows) && source == DeviceType::System && self.microphone_stream.is_some() {
                         self.state.set_capture_active(DeviceType::System, false);
                         failure
                     } else {
-                        self.fail_switch(failure)
+                        self.fail_switch(failure, allowed)
                     }
                 })?;
                 (restored, Err(error))
             }
         };
-        if !self.state.is_recording() {
+        if !allowed() {
             stream.stop()?;
             anyhow::bail!("Recording ended during device switch");
         }
@@ -1300,7 +1343,7 @@ mod live_reconnect_tests {
         let tap_stopped = stop_flag(&streams.system_stream.as_ref().unwrap().1);
         streams.state.set_microphone_muted(true);
         streams.state.pause_recording().unwrap();
-        streams.replace_endpoint_with(mic.clone(), 1, |device, source| {
+        streams.replace_endpoint_with(mic.clone(), 1, is_stopping, |device, source| {
             #[cfg(windows)]
             assert!(old_mic_stopped.load(Ordering::Acquire));
             assert_eq!(source, DeviceType::Microphone);
@@ -1308,7 +1351,7 @@ mod live_reconnect_tests {
         }).await.unwrap();
 
         let output = Arc::new(AudioDevice::new("Speakers".into(), Output));
-        let err = streams.replace_endpoint_with(output, 2, |_, _| {
+        let err = streams.replace_endpoint_with(output, 2, is_stopping, |_, _| {
             ready(Err(anyhow::anyhow!("unexpected output open")))
         }).await.unwrap_err();
         assert!(err.to_string().contains("chosen apps"));
@@ -1333,7 +1376,7 @@ mod live_reconnect_tests {
         let mic = streams.state.get_microphone_device().unwrap();
         let mut opened = vec![];
         let next = Arc::new(AudioDevice::new("New".into(), Output));
-        let err = streams.replace_endpoint_with(next, 1, |device, source| {
+        let err = streams.replace_endpoint_with(next, 1, is_stopping, |device, source| {
             assert_eq!(source, DeviceType::System);
             opened.push(device.name.clone());
             ready(if device.name == "New" {
@@ -1363,7 +1406,7 @@ mod live_reconnect_tests {
             let mut opened = vec![];
             let mut retired = stop_flag(streams.microphone_stream.as_ref().unwrap());
             let next = Arc::new(AudioDevice::new("New".into(), Input));
-            let err = streams.replace_endpoint_with(next, 1, |device, source| {
+            let err = streams.replace_endpoint_with(next, 1, is_stopping, |device, source| {
                 assert!(retired.load(Ordering::Acquire));
                 assert!(state.is_recording());
                 assert_eq!(state.get_microphone_device().unwrap().name, "Old mic");
@@ -1422,7 +1465,7 @@ mod live_reconnect_tests {
         state.set_microphone_muted(true);
         let next = Arc::new(AudioDevice::new("Quiet".into(), Input));
         let mut listener = None;
-        streams.replace_endpoint_with(next.clone(), 1, |device, source| {
+        streams.replace_endpoint_with(next.clone(), 1, is_stopping, |device, source| {
             let mut stream = synthetic(device);
             stream.callbacks = StreamCallbacks::opening();
             let capture = attach_capture(&mut stream, &state, 48_000);
@@ -1478,7 +1521,7 @@ mod live_reconnect_tests {
             assert!(frame.enqueue(&sender, &mut 0));
 
             let next = Arc::new(AudioDevice::new("New".into(), Output));
-            let result = streams.replace_endpoint_with(next.clone(), 1, |device, _| {
+            let result = streams.replace_endpoint_with(next.clone(), 1, is_stopping, |device, _| {
                 ready(if rollback && device.name == "New" {
                     Err(anyhow::anyhow!("synchronous rejection"))
                 } else {
@@ -1505,13 +1548,13 @@ mod live_reconnect_tests {
 
             // A failed stream is owned for cleanup only, never a rollback target.
             let mut opens = 0;
-            streams.replace_endpoint_with(next.clone(), 2, |_, _| {
+            streams.replace_endpoint_with(next.clone(), 2, is_stopping, |_, _| {
                 opens += 1;
                 ready(Err(anyhow::anyhow!("still unavailable")))
             }).await.unwrap_err();
             assert_eq!(opens, 1);
             assert_eq!(streams.output_switch().unwrap().status, OutputStatus::Failed);
-            streams.replace_endpoint_with(next, 3, |device, _| ready(Ok(idle_loopback(device, &state)))).await.unwrap();
+            streams.replace_endpoint_with(next, 3, is_stopping, |device, _| ready(Ok(idle_loopback(device, &state)))).await.unwrap();
             assert!(!StreamCallbacks::accept_packet(&phase, &state, &[0.5]));
             error(cpal::StreamError::DeviceNotAvailable);
             assert!(changes.try_recv().is_err());
@@ -1539,7 +1582,7 @@ mod live_reconnect_tests {
             state.pause_recording().unwrap();
             state.set_system_audio_muted(true);
             let next = Arc::new(AudioDevice::new("Quiet".into(), Output));
-            let result = streams.replace_endpoint_with(next, 1, |device, _| {
+            let result = streams.replace_endpoint_with(next, 1, is_stopping, |device, _| {
                 ready(if rollback && device.name == "Quiet" {
                     Err(anyhow::anyhow!("offline"))
                 } else {
@@ -1575,13 +1618,13 @@ mod live_reconnect_tests {
         let mut changes = state.listen_for_output_changes();
         let next = Arc::new(AudioDevice::new("Quiet".into(), Output));
         for id in [1, 2] {
-            streams.replace_endpoint_with(next.clone(), id, |device, _| ready(Ok(idle_loopback(device, &state)))).await.unwrap();
+            streams.replace_endpoint_with(next.clone(), id, is_stopping, |device, _| ready(Ok(idle_loopback(device, &state)))).await.unwrap();
             let stream = &streams.system_stream.as_ref().unwrap().1;
             let phase = stream.callbacks.0.clone();
             let retained = stream.capture.clone().unwrap();
             let mut error = stream.callbacks.on_error(&retained, None);
             if id == 1 {
-                streams.replace_endpoint_with(next.clone(), 10, |device, _| ready(Ok(idle_loopback(device, &state)))).await.unwrap();
+                streams.replace_endpoint_with(next.clone(), 10, is_stopping, |device, _| ready(Ok(idle_loopback(device, &state)))).await.unwrap();
             } else {
                 state.notify_output_changed();
                 streams.retire_streams();
@@ -1610,7 +1653,7 @@ mod live_reconnect_tests {
                     state.set_capture_active(DeviceType::Microphone, false);
                 }
                 let next = Arc::new(AudioDevice::new("New".into(), Output));
-                let _ = streams.replace_endpoint_with(next, 1, |device, _| {
+                let _ = streams.replace_endpoint_with(next, 1, is_stopping, |device, _| {
                     if !delayed {
                         return ready(Err(anyhow::anyhow!("both unavailable")));
                     }
@@ -1640,7 +1683,7 @@ mod live_reconnect_tests {
         let old_capture = attach_capture(old, &state, 48_000);
         let mut stale = old.callbacks.on_error(&old_capture, None);
         let next = Arc::new(AudioDevice::new("New".into(), Input));
-        streams.replace_endpoint_with(next.clone(), 1, |device, _| {
+        streams.replace_endpoint_with(next.clone(), 1, is_stopping, |device, _| {
             stale(cpal::StreamError::DeviceNotAvailable);
             let mut stream = synthetic(device);
             stream.callbacks = StreamCallbacks::opening();
@@ -1671,7 +1714,7 @@ mod live_reconnect_tests {
             let capture = attach_capture(&mut candidate, &streams.state, 48_000);
             let mut listener = candidate.callbacks.on_error(&capture, None);
             let mut attempt = Some(candidate);
-            let err = streams.replace_endpoint_with(next, 1, |device, _| {
+            let err = streams.replace_endpoint_with(next, 1, is_stopping, |device, _| {
                 let Some(stream) = attempt.take() else { return ready(Ok(synthetic(device))) };
                 ready(match failure {
                     "build" => {
@@ -1702,7 +1745,7 @@ mod live_reconnect_tests {
         // Interleave after the callback wins but before it updates RecordingState.
         assert!(StreamCallbacks::claim_end(&old.callbacks.0));
         let next = Arc::new(AudioDevice::new("New".into(), Input));
-        streams.replace_endpoint_with(next, 1, |_, _| -> std::future::Ready<_> {
+        streams.replace_endpoint_with(next, 1, is_stopping, |_, _| -> std::future::Ready<_> {
             panic!("must not open a new mic during a terminal report")
         }).await.unwrap_err();
         assert_eq!(streams.active_stream_count(), 2);
@@ -1731,7 +1774,7 @@ mod live_reconnect_tests {
         let next = Arc::new(AudioDevice::new("New".into(), Input));
         #[cfg(windows)]
         let tap_stopped = stop_flag(&streams.system_stream.as_ref().unwrap().1);
-        let err = streams.replace_endpoint_with(next.clone(), 1, |device, source| {
+        let err = streams.replace_endpoint_with(next.clone(), 1, is_stopping, |device, source| {
             assert_eq!(source, DeviceType::Microphone);
             ready(Err(anyhow::anyhow!("{} disconnected", device.name)))
         }).await.unwrap_err();
@@ -1741,7 +1784,7 @@ mod live_reconnect_tests {
         assert!(tap_stopped.load(Ordering::Acquire));
         assert!(!streams.has_active_streams());
         assert!(streams.state.has_fatal_error() && !streams.state.is_recording());
-        streams.replace_endpoint_with(next, 2, |_, _| -> std::future::Ready<_> {
+        streams.replace_endpoint_with(next, 2, is_stopping, |_, _| -> std::future::Ready<_> {
             panic!("retry must not start capture while Stop is pending")
         }).await.unwrap_err();
         streams.stop_streams().unwrap();
@@ -1772,7 +1815,7 @@ mod live_reconnect_tests {
             reported.send(state.get_stats().chunks_processed).unwrap();
         });
         let next = Arc::new(AudioDevice::new("New".into(), Input));
-        streams.replace_endpoint_with(next, 1, |_, _| ready(Err(anyhow::anyhow!("offline")))).await.unwrap_err();
+        streams.replace_endpoint_with(next, 1, is_stopping, |_, _| ready(Err(anyhow::anyhow!("offline")))).await.unwrap_err();
         assert_eq!(reports.try_recv().unwrap(), 1);
         let tail = rx.try_recv().unwrap();
         assert_eq!(tail.device_type, DeviceType::System);
@@ -1793,7 +1836,7 @@ mod live_reconnect_tests {
             stream.backend = StreamBackend::WorkerWithoutDevice(worker);
         }
         let next = Arc::new(AudioDevice::new("New".into(), Input));
-        let err = streams.replace_endpoint_with(next, 1, |_, _| -> std::future::Ready<_> {
+        let err = streams.replace_endpoint_with(next, 1, is_stopping, |_, _| -> std::future::Ready<_> {
             panic!("must not open a device after a failed shutdown")
         }).await.unwrap_err();
         assert_eq!(err.to_string().matches("Capture worker shutdown failed").count(), 2);
@@ -1803,12 +1846,100 @@ mod live_reconnect_tests {
     }
 
     #[tokio::test]
+    async fn stop_claim_during_discovery_or_old_worker_teardown_prevents_open() {
+        // Drop runs on the real capture worker before it acknowledges Stop.
+        // This places the claim inside old-stream teardown without a sleep.
+        struct ClaimOnDrop(Arc<AtomicBool>);
+        impl Drop for ClaimOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        for during_discovery in [true, false] {
+            let mut streams = recording(SystemScope::Output);
+            let stopping = Arc::new(AtomicBool::new(during_discovery));
+            let claim = ClaimOnDrop(stopping.clone());
+            let output = &mut streams.system_stream.as_mut().unwrap().1;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            streams.state.set_audio_sender(tx);
+            let capture = attach_capture(output, &streams.state, 16_000);
+            let worker = CaptureWorker::spawn(1, move |frame: CaptureFrame| {
+                let _hold = &claim;
+                capture.process_audio_data_at(&frame.samples, frame.timestamp, frame.muted);
+            }).unwrap();
+            let frame = CaptureFrame { samples: vec![0.5; 320], timestamp: 0.02, muted: false, missing_samples: 0 };
+            assert!(frame.enqueue(&worker.sender(), &mut 0));
+            output.backend = StreamBackend::WorkerWithoutDevice(worker);
+            let next = Arc::new(AudioDevice::new("New".into(), Output));
+            streams.replace_endpoint_with(next, 1, || stopping.load(Ordering::Acquire), |_, _| -> std::future::Ready<_> {
+                panic!("Stop owns the session; must not start an endpoint")
+            }).await.unwrap_err();
+            assert_eq!(streams.system_stream.is_some(), during_discovery);
+            assert!(streams.state.is_recording() && !rx.is_closed());
+            streams.stop_streams().unwrap();
+            streams.state.stop_recording();
+            assert_eq!(rx.try_recv().unwrap().data.len(), 960);
+            assert!(rx.is_closed() && rx.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_claim_during_candidate_or_rollback_never_publishes_or_reports_fatal() {
+        for role in [Input, Output] {
+            for claim_at in [1, 2] {
+                for succeeds in [true, false] {
+                    let mut streams = recording(SystemScope::Output);
+                    let state = streams.state.clone();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    state.set_audio_sender(tx);
+                    let survivor = if role == Input {
+                        &mut streams.system_stream.as_mut().unwrap().1
+                    } else {
+                        streams.microphone_stream.as_mut().unwrap()
+                    };
+                    attach_capture(survivor, &state, 16_000).process_audio_data_at(&[0.5; 320], 0.02, false);
+                    let stopping = AtomicBool::new(false);
+                    let next = Arc::new(AudioDevice::new("New".into(), role.clone()));
+                    let mut calls = 0;
+                    let mut opened = None;
+                    streams.replace_endpoint_with(next, 1, || stopping.load(Ordering::Acquire), |device, _| {
+                        calls += 1;
+                        if calls < claim_at {
+                            return ready(Err(anyhow::anyhow!("try rollback")));
+                        }
+                        stopping.store(true, Ordering::Release);
+                        ready(if succeeds {
+                            let stream = synthetic(device);
+                            opened = Some(stream.callbacks.0.clone());
+                            Ok(stream)
+                        } else {
+                            Err(anyhow::anyhow!("could not start"))
+                        })
+                    }).await.unwrap_err();
+                    assert_eq!(calls, claim_at);
+                    if let Some(phase) = opened {
+                        assert_eq!(phase.load(Ordering::Acquire), StreamCallbacks::CLOSED);
+                    }
+                    assert_eq!(streams.microphone_stream.is_some(), role == Output);
+                    assert_eq!(streams.system_stream.is_some(), role == Input);
+                    assert!(state.is_recording() && !rx.is_closed() && rx.is_empty());
+                    assert_eq!(state.get_error_count(), 0);
+                    streams.stop_streams().unwrap();
+                    state.stop_recording();
+                    assert_eq!(rx.try_recv().unwrap().data.len(), 960);
+                    assert!(rx.is_closed() && rx.is_empty());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn terminal_callback_during_open_prevents_publication_or_retry() {
         for opened in [true, false] {
             let mut streams = recording(SystemScope::ChosenApps);
             let state = streams.state.clone();
             let next = Arc::new(AudioDevice::new("New".into(), Input));
-            let result = streams.replace_endpoint_with(next, 1, |device, _| {
+            let result = streams.replace_endpoint_with(next, 1, is_stopping, |device, _| {
                 state.report_error(AudioError::StreamFailed);
                 ready(if opened { Ok(synthetic(device)) } else { Err(anyhow::anyhow!("ended")) })
             }).await;

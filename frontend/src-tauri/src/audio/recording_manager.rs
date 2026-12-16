@@ -603,7 +603,7 @@ impl RecordingManager {
         &mut self, device_name: &str, device_type: DeviceMonitorType, request_id: u64,
     ) -> Result<ReconnectResult> {
         info!("🔄 Attempting to reconnect device: {} ({:?})", device_name, device_type);
-        anyhow::ensure!(self.is_recording(), "Recording not active");
+        anyhow::ensure!(self.is_recording() && !super::recording_commands::is_stopping(), "Recording not active");
         let last = match device_type {
             DeviceMonitorType::Microphone => &mut self.last_mic_request,
             DeviceMonitorType::SystemAudio => &mut self.last_output_request,
@@ -611,6 +611,7 @@ impl RecordingManager {
         anyhow::ensure!(request_id > *last, "Superseded device request");
         *last = request_id;
         let devices = list_audio_devices().await?;
+        anyhow::ensure!(!super::recording_commands::is_stopping(), "Recording ended during device discovery");
         let Some(device) = Self::reconnect_device(devices, device_name, device_type) else {
             warn!("❌ Device '{}' not yet available", device_name);
             return Ok(ReconnectResult::Immediate(false));
@@ -618,6 +619,7 @@ impl RecordingManager {
 
         let output = device.device_type == DeviceType::Output;
         let result = self.stream_manager.replace_endpoint(Arc::new(device), request_id).await;
+        anyhow::ensure!(!super::recording_commands::is_stopping(), "Recording ended during device switch");
         if cfg!(windows) && output {
             let Some(change) = self.output_switch().filter(|change| change.attempt_id == request_id) else {
                 result?;
