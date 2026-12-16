@@ -34,7 +34,7 @@ import { useWaveform } from '@/hooks/useWaveform';
 import { useLabs } from '@/hooks/useLabs';
 import { cleanTranscriptText } from '@/lib/labs';
 import { announceChange, getMeetingGroup, setMeetingGroup } from '@/lib/workspace-api';
-import { deleteMeetings, renameMeeting } from '@/lib/meeting-actions';
+import { renameMeeting } from '@/lib/meeting-actions';
 import { displayTitle } from '@/lib/meeting-titles';
 import { cn } from '@/lib/utils';
 import { meetingSpeakerRoster, savedSpeakerLabels, speakerColorIndexMap, speakerKey } from '@/utils/speakerUtils';
@@ -434,9 +434,6 @@ export default function PageContent({
         onCopySummary={copyOperations.handleCopySummary}
         hasSummary={!!meetingData.aiSummary}
         onOpenFolder={meetingOperations.handleOpenMeetingFolder}
-        onDelete={async () => {
-          await deleteMeetings([meeting.id]);
-        }}
         onTranscriptChanged={() => refreshAfterSpeakerChange()}
       />
 

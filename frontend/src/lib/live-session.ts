@@ -5,6 +5,8 @@
  * meeting is saved, then land on the saved meeting.
  */
 import { defaultMeetingTitle, finalizeDefaultTitle, groupMeetingTitle } from '@/lib/meeting-titles';
+import type { NotesDraft } from '@/components/editor/NotesEditor';
+import { noteSnapshot } from '@/lib/note-snapshot';
 
 const TITLE_KEY = 'af-live-title';
 const NOTES_KEY = 'af-live-notes';
@@ -22,6 +24,8 @@ export interface LiveNotes {
   markdown: string;
   json: unknown[] | null;
   updatedAt: number;
+  /** Only set when the transcript committed but its initial notes did not. */
+  failedMeetingId?: string;
 }
 
 function read<T>(storage: Storage | undefined, key: string): T | null {
@@ -43,8 +47,11 @@ function write(storage: Storage | undefined, key: string, value: unknown) {
 }
 
 const session = () => (typeof window === 'undefined' ? undefined : window.sessionStorage);
-// Notes survive a crash or reload of the window.
-const local = () => (typeof window === 'undefined' ? undefined : window.localStorage);
+// Keep the in-memory handoff usable if WebView storage is unavailable.
+function local() {
+  try { return typeof window === 'undefined' ? undefined : window.localStorage; }
+  catch { return undefined; }
+}
 
 export function readLiveTitle(): LiveTitle | null {
   const value = read<LiveTitle>(session(), TITLE_KEY);
@@ -72,13 +79,46 @@ export function finalLiveTitle(fallback: string, endedAt: Date = new Date()): st
   return finalizeDefaultTitle(live.title, new Date(live.startedAt), endedAt);
 }
 
+// The recorder panel can unmount before Stop, or remain mounted past commit.
+// Own the debounce here so Stop can read the latest keystroke synchronously
+// and endLiveSession can invalidate late conversions and unmount flushes.
+type LiveDraft = { blocks: NotesDraft['json']; markdown?: string; updatedAt: number };
+// undefined means this WebView has not taken ownership yet (e.g. after reload).
+let latest: LiveDraft | LiveNotes | null | undefined;
+let timer: number | undefined;
+
+export function stageLiveNotes(draft: NotesDraft) {
+  const revision = { blocks: draft.json, updatedAt: Date.now() };
+  latest = revision;
+  void draft.markdown.then(markdown => {
+    if (latest === revision) latest.markdown = markdown;
+  });
+  window.clearTimeout(timer);
+  timer = window.setTimeout(flushLiveNotes, 400);
+}
+
+export function flushLiveNotes() {
+  if (timer === undefined) return;
+  window.clearTimeout(timer);
+  timer = undefined;
+  write(local(), NOTES_KEY, readLiveNotes());
+}
+
 export function readLiveNotes(): LiveNotes | null {
+  if (latest !== undefined) {
+    if (!latest || 'json' in latest) return latest;
+    const { markdown, json } = noteSnapshot(latest.blocks, latest.markdown);
+    return { markdown: markdown ?? '', json, updatedAt: latest.updatedAt };
+  }
   const value = read<LiveNotes>(local(), NOTES_KEY);
   return value && typeof value.markdown === 'string' ? value : null;
 }
 
-export function writeLiveNotes(notes: { markdown: string; json: unknown[] | null } | null) {
-  write(local(), NOTES_KEY, notes ? { ...notes, updatedAt: Date.now() } : null);
+export function writeLiveNotes(notes: Omit<LiveNotes, 'updatedAt'> | null) {
+  if (timer !== undefined) window.clearTimeout(timer);
+  timer = undefined;
+  latest = notes ? { ...notes, updatedAt: Date.now() } : null;
+  write(local(), NOTES_KEY, latest);
 }
 
 /** A new recording starts with its automatic title and an empty page. */
@@ -87,9 +127,15 @@ export function beginLiveSession(title: string, startedAt: number) {
   writeLiveTitle({ title, manual: false, startedAt });
 }
 
-export function endLiveSession() {
-  writeLiveNotes(null);
+export function endLiveSession(failed?: { meetingId: string; notes: LiveNotes }) {
+  writeLiveNotes(failed ? { ...failed.notes, failedMeetingId: failed.meetingId } : null);
   writeLiveTitle(null);
+}
+
+/** A later recording owns the same slot. Only remove the failed handoff for this ID. */
+export function discardFailedLiveNotes(meetingId: string) {
+  if (latest && 'blocks' in latest) return;
+  if (readLiveNotes()?.failedMeetingId === meetingId) writeLiveNotes(null);
 }
 
 /** Subscribe to title changes made anywhere in this window. */

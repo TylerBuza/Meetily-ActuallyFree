@@ -13,8 +13,8 @@ import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
 } from '@/lib/summary-language-preferences';
-import { endLiveSession, finalLiveTitle, readLiveNotes, writeLiveTitle } from '@/lib/live-session';
-import { announceChange, saveMeetingNotes } from '@/lib/workspace-api';
+import { endLiveSession, finalLiveTitle, readLiveNotes, type LiveNotes } from '@/lib/live-session';
+import { announceChange, onWorkspaceChange } from '@/lib/workspace-api';
 import { endAutomatedRecording } from '@/lib/meeting-automation';
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
@@ -26,6 +26,49 @@ interface UseRecordingStopReturn {
   isSavingTranscript: boolean;
   summaryStatus: SummaryStatus;
   setIsStopping: (value: boolean) => void;
+}
+
+// A failed initial insert must never retry over a possibly edited meeting.
+// The live panel closes at Stop, so offer the original snapshot here, even
+// if another recording has since taken ownership of the local draft slot.
+function offerCallNotes(notes: LiveNotes, meetingId?: string) {
+  const text = notes.markdown.trim() ? notes.markdown : notes.json && JSON.stringify(notes.json);
+  if (!text) {
+    if (meetingId) toast.warning('Could not confirm that your call notes were cleared.');
+    return;
+  }
+  let retired = false;
+  let unsubscribe: (() => void) | undefined;
+  const retire = () => {
+    retired = true;
+    unsubscribe?.();
+  };
+  const id = toast.warning('Your call notes were not saved to the meeting', {
+    description: 'Copy them before closing Meetily. Paste them into the meeting to keep them.',
+    duration: Infinity,
+    onDismiss: retire,
+    action: {
+      label: 'Copy notes',
+      onClick: async event => {
+        event.preventDefault();
+        if (retired) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          retire();
+          toast.dismiss(id);
+        } catch {
+          if (!retired) toast.error('Could not copy your notes. Please try again.');
+        }
+      },
+    },
+  });
+  if (meetingId) {
+    unsubscribe = onWorkspaceChange(['notes'], ({ deletedMeetingId }) => {
+      if (deletedMeetingId !== meetingId) return;
+      retire();
+      toast.dismiss(id);
+    });
+  }
 }
 
 /**
@@ -255,16 +298,26 @@ export function useRecordingStop(): UseRecordingStopReturn {
           last_transcript: freshTranscripts.length > 0 ? freshTranscripts[freshTranscripts.length - 1].text.substring(0, 30) + '...' : 'none',
         });
 
+        const liveNotes = readLiveNotes();
+        let meetingCommitted = false;
         try {
           const responseData = await storageService.saveMeeting(
             meetingName,
             freshTranscripts,
             folderPath,
-            recordingStartedAt
+            recordingStartedAt,
+            liveNotes ? { markdown: liveNotes.markdown.trim() ? liveNotes.markdown : null, json: liveNotes.json } : null,
           );
 
           const meetingId = responseData.meeting_id;
           if (meetingId) {
+            meetingCommitted = true;
+            if (!liveNotes || responseData.notes_saved === true) {
+              endLiveSession();
+            } else {
+              endLiveSession({ meetingId, notes: liveNotes });
+              offerCallNotes(liveNotes, meetingId);
+            }
             // Saving turns names given during the call into contacts; the
             // contact list is loaded once, so tell every screen to reload it.
             announceChange('people');
@@ -280,23 +333,6 @@ export function useRecordingStop(): UseRecordingStopReturn {
             } catch (error) {
               console.warn('Could not file this meeting into its group', error);
             }
-            // Notes typed during the call become the meeting's notes. If that
-            // fails they stay in the draft rather than being dropped.
-            const liveNotes = readLiveNotes();
-            let notesSaved = true;
-            if (liveNotes?.markdown.trim()) {
-              try {
-                await saveMeetingNotes(meetingId, liveNotes.markdown, liveNotes.json);
-              } catch (error) {
-                notesSaved = false;
-                console.warn('Could not save the notes taken during the call', error);
-                toast.warning('Your call notes were not saved to the meeting', {
-                  description: 'Copy them from the Notes tab on the recorder before starting another recording.',
-                });
-              }
-            }
-            if (notesSaved) endLiveSession();
-            else writeLiveTitle(null);
           }
           if (!meetingId) {
             console.error('No meeting_id in response:', responseData);
@@ -426,6 +462,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
           }
 
         } catch (saveError) {
+          if (!meetingCommitted && liveNotes) offerCallNotes(liveNotes);
           console.error('Failed to save meeting to database:', saveError);
           setStatus(RecordingStatus.ERROR, saveError instanceof Error ? saveError.message : 'Unknown error');
           toast.error('Failed to save meeting', {

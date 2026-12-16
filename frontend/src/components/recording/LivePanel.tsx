@@ -10,17 +10,15 @@ import { NotebookPen, Sparkles, UserCheck, Users } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Hint } from '@/components/ui/tooltip';
-import { NotesEditor, type NotesContent } from '@/components/editor/NotesEditor';
+import { NotesEditor } from '@/components/editor/NotesEditor';
 import { ChatThread } from '@/components/chat/ChatThread';
 import { useUserName } from '@/hooks/useUserName';
 import { displaySpeaker, isUserSpeaker, speakerDot, speakerKey } from '@/utils/speakerUtils';
 import { buildLiveContext, lineAt, type LiveLine } from '@/lib/live-context';
-import { readLiveNotes, writeLiveNotes } from '@/lib/live-session';
+import { flushLiveNotes, readLiveNotes, stageLiveNotes } from '@/lib/live-session';
 import type { DetectedSpeaker } from '@/types';
 
 export type LivePanelTab = 'speakers' | 'notes' | 'ask';
-
-const NOTES_SAVE_DELAY = 400;
 
 function SpeakersTab({
   speakers,
@@ -111,19 +109,10 @@ function SpeakersTab({
   );
 }
 
-function NotesTab() {
+function NotesTab({ isStopping }: { isStopping: boolean }) {
   // Read once: the editor owns the content after that.
   const [initial] = useState(() => readLiveNotes());
-  const timer = useRef<number | null>(null);
-  const latest = useRef<NotesContent | null>(null);
-
-  const flush = useCallback(() => {
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = null;
-    if (latest.current) writeLiveNotes({ markdown: latest.current.markdown, json: latest.current.json });
-  }, []);
-
-  useEffect(() => flush, [flush]);
+  useEffect(() => flushLiveNotes, []);
 
   return (
     <div className="h-full overflow-y-auto px-5 py-4 pl-11">
@@ -131,11 +120,8 @@ function NotesTab() {
         initialBlocks={initial?.json ?? null}
         initialMarkdown={initial?.json ? null : initial?.markdown ?? null}
         placeholder="Type notes as the call goes. They are saved to this meeting when you stop."
-        onChange={(content) => {
-          latest.current = content;
-          if (timer.current !== null) window.clearTimeout(timer.current);
-          timer.current = window.setTimeout(flush, NOTES_SAVE_DELAY);
-        }}
+        editable={!isStopping}
+        onDraft={stageLiveNotes}
       />
     </div>
   );
@@ -147,6 +133,7 @@ export function LivePanel({
   speakers,
   lines,
   sessionKey,
+  isStopping,
   onIdentify,
   onMarkMe,
   onJumpTo,
@@ -157,6 +144,7 @@ export function LivePanel({
   lines: LiveLine[];
   /** Changes per recording, so each call gets its own Ask AI thread. */
   sessionKey: string;
+  isStopping: boolean;
   onIdentify: (speaker: string) => void;
   onMarkMe: (speaker: string) => void;
   /** A cited moment was clicked. */
@@ -214,7 +202,7 @@ export function LivePanel({
         <SpeakersTab speakers={speakers} onIdentify={onIdentify} onMarkMe={onMarkMe} />
       </TabsContent>
       <TabsContent value="notes" forceMount className="mt-0 min-h-0 flex-1 data-[state=inactive]:hidden">
-        <NotesTab key={sessionKey} />
+        <NotesTab key={sessionKey} isStopping={isStopping} />
       </TabsContent>
       <TabsContent value="ask" className="mt-0 min-h-0 flex-1 data-[state=inactive]:hidden">
         <ChatThread

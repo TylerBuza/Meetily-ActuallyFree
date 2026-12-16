@@ -1,4 +1,4 @@
-# Saved meetings: Your notes
+# Your notes: recording handoff and saved meetings
 
 ## Reproduction
 
@@ -17,12 +17,49 @@ old Markdown with newer blocks. Failure on the first conversion sent
 blank editor; failed saves lost the draft on leaving. The positive control,
 explicitly clearing all text, saved an empty row.
 
+On `18e98e6`, the editor alone passed its 17 cases, but Stop announced the
+new meeting, waited for group assignment, then upserted the live notes. With
+group filing held, the saved-meeting writer acknowledged “Edited” and the
+row contained “Edited”. Releasing filing replaced it with “During call”.
+The first seven additional editor cases also failed: a damaged JSON-only
+row opened blank, failed saves were hidden behind Ask AI, and successful
+deletion left drafts and late callbacks alive. A library delete followed by
+unmount dispatched another notes write; the sidebar left the active meeting
+when only the *other* member of a batch was deleted.
+
+## Recording handoff
+
+- `components/recording/LivePanel.tsx` passes synchronous BlockNote snapshots
+  to `lib/live-session.ts`. The session owns the latest edit and 400 ms
+  local-storage debounce. Navigation flushes it; Stop makes the panel
+  read-only. If conversion is still pending, `lib/note-snapshot.ts` renders
+  that revision's blocks. Late conversions and teardown cannot repopulate a
+  finished recording's slot.
+- `hooks/useRecordingStop.ts` passes optional `initialNotes` to
+  `services/storageService.ts` → `api_save_transcript` → native
+  `TranscriptsRepository::save_transcript`. `MeetingNotesRepository` inserts
+  the seed **inside the creating transaction**, before any reader can see
+  the new meeting, including readers that race the IPC reply. Group filing,
+  refresh and navigation never write that row. No schema change.
+- No draft gives `notes_saved: null`; a deliberate clear sends a present
+  object with two null fields. Only `true` confirms a supplied draft. A
+  notes-only insert failure rolls back its savepoint and returns `false`
+  with the committed transcript. A failed meeting commit rejects the call
+  and leaves the recording unmarked. Failed or unconfirmed notes stay in
+  the existing `af-live-notes` slot. A persistent **Copy notes** action
+  holds the original Markdown (JSON text for blocks without Markdown) for
+  manual recovery; there is no blind retry over later edits. A subsequent
+  recording reuses the slot, but the action retains its own snapshot.
+
 ## Ownership
 
 - `frontend/src/components/meeting/MeetingDocument.tsx` keys `YourNotes` by
   meeting ID. `hooks/meeting-details/useMeetingNotes.ts` reads the initial row
-  through `lib/workspace-api.ts`. A missing or cleared row opens blank. A
-  rejected read or Markdown import shows **Retry** instead of a blank editor.
+  through `lib/workspace-api.ts` with `forEdit: true`. Like export, this
+  rejects malformed JSON when no readable Markdown remains. Other readers
+  retain their best-effort behavior. A missing or cleared row opens blank.
+  Invalid block shapes and BlockNote import failures fall back to readable
+  Markdown; an unreadable only copy shows **Retry** instead of an editor.
   Reads and imports from a closed view cannot populate the next one.
 - `components/editor/NotesEditor.tsx` mounts the editable draft only after
   initialization. Its `onDraft` hands off the exact BlockNote JSON and that
@@ -35,10 +72,17 @@ explicitly clearing all text, saved an empty row.
   intermediate edits coalesce into the latest draft. Only that draft's
   acknowledgement can display **Saved**. A quick reopen joins the writer
   and starts from its blocks. After success the next visit reads SQLite again.
-- Failure keeps the latest edit, including a clear, and offers **Retry save**
-  in the section or in a notification if the view has closed. Further typing
-  supersedes that draft. The native `MeetingNotesRepository` still owns the
-  `meeting_notes` row and the existing `api_get_meeting_notes` / save commands.
+- Failure keeps the latest edit, including a clear, with **Retry save** in
+  the section. Because the tab stays mounted behind Ask AI, visibility and
+  attachment are tracked separately. Hiding or leaving an unresolved failure
+  shows one actionable notification. A new edit, retry or deletion retires it.
+- The header, sidebar and library use `lib/meeting-actions.ts`. Each confirmed
+  deletion immediately emits a `notes` change with `deletedMeetingId`, retires
+  the matching failed live slot and cancels the writer, even mid-batch. Only
+  successfully deleted IDs are returned for refresh/navigation. An in-flight
+  native write cannot be recalled: the upsert selects its meeting in the
+  **same SQL statement**, so a completed delete wins even without SQLite FK
+  enforcement. A failed deletion retains the draft and retry.
 
 ## Verification and limits
 
@@ -46,22 +90,42 @@ Run separately from `frontend/`:
 
 ```text
 pnpm dlx bun@1.3.10 test tests/meeting/notes.test.tsx
+pnpm dlx bun@1.3.10 test tests/meeting/notes-handoff.test.tsx
+pnpm dlx bun@1.3.10 test tests/meeting/notes-delete.test.tsx
 pnpm dlx bun@1.3.10 test tests/meeting/summary-actions.test.tsx
+pnpm dlx bun@1.3.10 test tests/meeting/export.test.tsx
+pnpm dlx bun@1.3.10 test tests/hooks/recording-start.test.tsx
 pnpm dlx bun@1.3.10 test tests/lib/blocknote-markdown.test.ts
 ```
 
-All 17 notes, 10 summary-action and 3 conversion tests passed locally. The
-notes suite mounts the production document and editor with a BlockNote event
-double, controlled timers and Tauri `mockIPC`. It holds and rejects individual
-reads, conversions and writes, including a failure after switching meetings
-and retrying while editing another. A separate React DOM check in jsdom 25.0.1
-used the actual BlockNote 0.36.0 editor, the notes hook and mocked IPC.
-“Plan **Friday**” loaded without a write, inserting “ - ship” and leaving
-saved the formatted edit, reopening restored it, and Select All → Delete
-sent two nulls.
+The 24 editor, 11 handoff and 3 deletion cases passed locally. React fixtures
+use Tauri `mockIPC`, controlled timers and editor events. They mount the
+production document, live panel, Stop hook, sidebar, library and header across
+the three suites. They cover Save before the group reply, clear before Stop's
+IPC reply, unavailable storage, failed/missing receipts, hidden retries,
+partial deletion, pending conversions and stale callbacks. A separate React
+DOM smoke check with real BlockNote 0.36.0, jsdom 25.0.1 and mocked IPC passed:
+formatted JSON hydration without writes, edit/reopen, Select All → Delete,
+legacy partial blocks, invalid blocks with and without Markdown, live staging
+and read-only Stop.
 
-Pending or failed edits live only in the same WebView, one latest draft per
-affected meeting. Reloading the WebView or closing the app can lose uncommitted
-edits. Other readers, including export, see committed rows. These checks cover
-the saved-meeting editor, not concurrent independent WebViews, recording-time
-notes, native SQLite faults or an installed desktop client.
+Native filters for the coordinated gate, from `frontend/src-tauri/`:
+
+```text
+cargo test --lib meeting_notes
+cargo test --lib save_links_live_named_speaker_for_enrollment
+```
+
+Both filters passed (4 + 1) in an isolated offline SQLx harness using the
+repository sources, production migrations and synthetic in-memory SQLite.
+Checks include read errors, initial insert and edit, rejecting a second seed,
+deletion with foreign keys disabled, an `AFTER INSERT` trigger raising `FAIL`
+while preserving the transcript, and saving without notes. This targeted
+harness excludes Tauri command wiring and the app build.
+
+Pending saved-editor drafts and recovery actions live only in the same WebView.
+Reloading or closing the app can lose them. The recorder's single existing
+local slot is best effort; a clipboard copy is not a rich-editor restore.
+Other readers, including export, see committed rows. No independent-window
+coordination, crash-recovery import of live notes, physical recording or
+installed desktop client was qualified here.

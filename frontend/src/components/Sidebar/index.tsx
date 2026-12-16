@@ -258,11 +258,10 @@ const Sidebar: React.FC = () => {
 
   const confirmDelete = async () => {
     if (!pendingDelete) return;
-    const ids = pendingDelete;
-    const deleted = await deleteMeetings(ids);
-    if (deleted > 0) {
+    const deleted = await deleteMeetings(pendingDelete);
+    if (deleted.length > 0) {
       setSelectedIds(new Set());
-      if (activeMeetingId && ids.includes(activeMeetingId)) router.push('/');
+      if (activeMeetingId && deleted.includes(activeMeetingId)) router.push('/');
     }
   };
 

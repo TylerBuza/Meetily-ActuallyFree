@@ -17,7 +17,9 @@ const notes = (text: string) => ({ markdown: text, json: paragraph(text) });
 const rows = new Map<string, Notes>();
 const writes: Write[] = [];
 const alerts: Array<{ label: string; onClick: () => void }> = [];
-let read: (id: string) => Promise<Notes | null>;
+const dismissed: Array<string | number> = [];
+let read: (id: string, strict: boolean) => Promise<Notes | null>;
+let remove: (id: string) => Promise<void>;
 let save: (write: Write) => Promise<void>;
 let parse: (markdown: string) => Promise<Blocks>;
 let convert: (blocks: Blocks) => Promise<string>;
@@ -39,11 +41,18 @@ class Editor {
   blocksToMarkdownLossy(blocks: Blocks) { return convert(blocks); }
 }
 const wrap = ({ children }: React.PropsWithChildren) => <>{children}</>;
+const Tabs = ({ children }: React.PropsWithChildren) => <>{children}</>;
 const hide = () => null;
 const View = () => null;
 mock.module('sonner', () => ({ toast: {
-  error: (_: string, options: { action: typeof alerts[number] }) => alerts.push(options.action),
+  error: (_: string, options?: { action?: typeof alerts[number] }) => {
+    if (options?.action) alerts.push(options.action);
+    return alerts.length;
+  },
+  dismiss: (id: number | string) => dismissed.push(id),
+  success: hide,
 } }));
+mock.module('@/lib/analytics', () => ({ default: { trackMeetingDeleted: hide } }));
 mock.module('@blocknote/react', () => ({
   useCreateBlockNote: ({ initialContent }: { initialContent?: Blocks }) =>
     React.useMemo(() => new Editor(initialContent), []),
@@ -54,7 +63,7 @@ mock.module('@/components/editor/blocknote-menus', () => ({
   BlockNoteLayerProvider: wrap, blockNoteMenus: {}, useBlockNoteLayer: () => null,
 }));
 mock.module('@/lib/app-theme', () => ({ themeInfo: () => ({ dark: false }), useAppTheme: () => ['vanilla'] }));
-mock.module('@/components/ui/tabs', () => ({ Tabs: wrap, TabsContent: wrap, TabsList: hide, TabsTrigger: hide }));
+mock.module('@/components/ui/tabs', () => ({ Tabs, TabsContent: wrap, TabsList: hide, TabsTrigger: hide }));
 mock.module('@/components/ui/popover', () => ({ Popover: hide, PopoverContent: hide, PopoverTrigger: hide }));
 mock.module('@/components/ui/select', () => ({
   Select: hide, SelectContent: hide, SelectItem: hide, SelectTrigger: hide, SelectValue: hide,
@@ -70,6 +79,7 @@ mock.module('@/lib/summary-language-preferences', () => ({
   readMeetingSummaryLanguage: async () => ({ language: null }), saveMeetingSummaryLanguage: async () => {},
 }));
 const { MeetingDocument } = await import('../../src/components/meeting/MeetingDocument');
+const { deleteMeetings } = await import('../../src/lib/meeting-actions');
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -89,16 +99,22 @@ beforeEach(() => {
     }),
   });
   rows.clear();
-  writes.length = alerts.length = 0;
+  writes.length = alerts.length = dismissed.length = 0;
   parse = async text => paragraph(text);
   convert = async blocks => blocks[0].content[0]?.text ?? '';
   read = async id => rows.get(id) ?? null;
+  remove = async () => {};
   save = async () => {};
   mockIPC(async (command, args) => {
     const write = args as Write;
     if (command === 'api_list_action_items') return [];
+    if (command === 'api_delete_meeting') {
+      await remove(write.meetingId);
+      rows.delete(write.meetingId);
+      return { status: 'success' };
+    }
     if (command === 'api_get_meeting_notes') {
-      const saved = await read(write.meetingId);
+      const saved = await read(write.meetingId, (args as { forEdit?: boolean }).forEdit === true);
       return saved && {
         updatedAt: '2026-01-01',
         ...(saved.json && { json: saved.json }),
@@ -146,6 +162,8 @@ const editor = () => root.root.findByType(View).props.editor as Editor;
 const type = (text: string) => act(async () => editor().replaceBlocks(editor().document, paragraph(text)));
 const status = () => root.root.findAllByType('section')[0].findAllByType('span').flatMap(node => node.children);
 const retry = () => act(async () => root.root.findAllByType('section')[0].findByType('button').props.onClick());
+const switchTab = (tab: string) => act(async () => root.root.findByType(Tabs).props.onValueChange(tab));
+const erase = (id: string) => act(async () => { await deleteMeetings([id]); });
 
 test('reopening before the navigation flush commits keeps the last edit and leaves the next meeting independent', async () => {
   const first = deferred();
@@ -397,4 +415,143 @@ test('deliberate deletion saves an empty row and never restores the old text', a
   await open('empty');
   expect(editor().document).toEqual(paragraph(''));
   expect(writes).toEqual([{ meetingId: 'empty', markdown: null, json: null }]);
+});
+
+test('a damaged JSON-only row must not look cleared to the editor; a readable fallback remains editable', async () => {
+  // Native best-effort reads suppress the parse error and omit both fields.
+  read = async (_, strict) => {
+    if (strict) throw new Error('Unreadable saved notes.');
+    return { markdown: null, json: null };
+  };
+  await open('damaged');
+  expect(root.root.findAllByType(View)).toHaveLength(0);
+  read = async () => ({ markdown: 'Recovered from Markdown', json: null });
+  await retry();
+  expect(editor().document).toEqual(paragraph('Recovered from Markdown'));
+  expect(writes).toEqual([]);
+});
+
+test('invalid block shapes cannot load as blank; legacy partial blocks and an empty array still open', async () => {
+  read = async () => ({ markdown: null, json: { broken: true } as unknown as Blocks });
+  await open('object');
+  expect(root.root.findAllByType(View)).toHaveLength(0);
+  read = async () => ({ markdown: 'Backup', json: [null] as unknown as Blocks });
+  await retry();
+  expect(editor().document).toEqual(paragraph('Backup'));
+  read = async () => ({ markdown: null, json: [{ content: 'Legacy' }] as unknown as Blocks });
+  await open('partial');
+  expect(editor().document as unknown[]).toEqual([{ content: 'Legacy' }]);
+  read = async () => ({ markdown: null, json: [] });
+  await open('empty-array');
+  expect(editor().document).toEqual(paragraph(''));
+  expect(writes).toHaveLength(0);
+});
+
+test('a failed write while Ask AI covers the mounted editor warns once and retries after leaving', async () => {
+  const held = deferred();
+  save = () => held.promise;
+  await open('ask');
+  await type('Follow up');
+  await tick();
+  await switchTab('ask');
+  await act(async () => held.reject(new Error('Disk full')));
+  expect(alerts).toHaveLength(1);
+  await leave();
+  expect(alerts).toHaveLength(1);
+  save = async () => {};
+  await act(async () => alerts[0].onClick());
+  await open('ask');
+  expect(rows.get('ask')).toEqual(notes('Follow up'));
+  expect(status()).not.toContain('Saving…');
+  expect(writes).toHaveLength(2);
+});
+
+test('an inline failure becomes actionable on hiding; later typing supersedes its notification', async () => {
+  save = async () => { throw new Error('Busy'); };
+  await open('hidden-after');
+  await type('Unsent');
+  await tick();
+  expect(alerts).toHaveLength(0);
+  await switchTab('ask');
+  expect(alerts).toHaveLength(1);
+  await switchTab('notes');
+  save = async () => {};
+  await type('Newer');
+  expect(dismissed).toHaveLength(1);
+  await act(async () => alerts[0].onClick());
+  expect(writes).toHaveLength(1);
+  await tick();
+  expect(status()).toContain('Saved');
+  expect(alerts).toHaveLength(1);
+});
+
+test('confirmed delete retires a pending debounce before navigation, and ignores a stale editor callback', async () => {
+  await open('deleted');
+  await type('Pending');
+  const stale = editor();
+  await erase('deleted');
+  await act(async () => stale.replaceBlocks(stale.document, paragraph('Late event')));
+  await leave();
+  await tick();
+  expect(writes).toHaveLength(0);
+  expect(alerts).toHaveLength(0);
+});
+
+test('deletion during a pending read, conversion or write suppresses late callbacks and queued work', async () => {
+  const fetching = deferred<Notes>();
+  read = () => fetching.promise;
+  await open('reading');
+  await erase('reading');
+  await act(async () => fetching.resolve(notes('Too late')));
+  expect(root.root.findAllByType(View)).toHaveLength(0);
+
+  read = async () => null;
+  const markdown = deferred<string>();
+  convert = () => markdown.promise;
+  await open('converting');
+  await type('In conversion');
+  await leave();
+  await erase('converting');
+  await act(async () => markdown.resolve('In conversion'));
+  expect(writes).toHaveLength(0);
+
+  convert = async blocks => blocks[0].content[0].text;
+  const pending = deferred();
+  save = () => pending.promise;
+  await open('writing');
+  await type('In flight');
+  await tick();
+  await type('Queued');
+  await erase('writing');
+  await leave();
+  await act(async () => pending.reject(new Error('Meeting not found')));
+  expect(writes.map(w => w.markdown)).toEqual(['In flight']);
+  expect(alerts).toHaveLength(0);
+});
+
+test('a deleted background draft cannot be retried, even by an old toast in a partially failed batch', async () => {
+  save = async () => { throw new Error('Disk full'); };
+  for (const id of ['removed', 'remains']) {
+    await open(id);
+    await type(id);
+    await leave();
+  }
+  const log = spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    remove = async id => { if (id === 'remains') throw new Error('Locked'); };
+    await deleteMeetings(['removed', 'remains']);
+  } finally {
+    log.mockRestore();
+  }
+  expect(dismissed).toHaveLength(1);
+  save = async () => {};
+  await act(async () => alerts[0].onClick());
+  await open('removed');
+  expect(editor().document).toEqual(paragraph(''));
+  await open('remains');
+  expect(editor().document).toEqual(paragraph('remains'));
+  expect(status()).toContain('Not saved');
+  await retry();
+  expect(writes.map(w => w.meetingId)).toEqual(['removed', 'remains', 'remains']);
+  expect(rows.get('remains')).toEqual(notes('remains'));
 });

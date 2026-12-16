@@ -99,6 +99,17 @@ export interface NotesEditorProps {
   onReady?: () => void;
 }
 
+// PartialBlock permits omitted types (legacy paragraphs). A scalar or an
+// unrecognized object, however, can otherwise silently render as a blank line.
+function isBlockList(value: unknown): value is PartialBlock[] {
+  return Array.isArray(value) && value.every(block =>
+    block && typeof block === 'object' &&
+    (typeof block.type === 'string' || block.content != null) &&
+    (block.content == null || typeof block.content === 'string' ||
+      Array.isArray(block.content) || block.content.type === 'tableContent') &&
+    (block.children == null || isBlockList(block.children)));
+}
+
 export function NotesEditor({
   initialBlocks,
   initialMarkdown,
@@ -119,15 +130,27 @@ export function NotesEditor({
   onChangeRef.current = onChange;
 
   const editor = useCreateBlockNote({
-    initialContent: initialBlocks && initialBlocks.length > 0 ? (initialBlocks as PartialBlock[]) : undefined,
+    // For saved notes, decode below so BlockNote rejecting a block can fall
+    // back to Markdown or show Retry rather than throwing during render.
+    initialContent: !onLoadError && initialBlocks?.length ? (initialBlocks as PartialBlock[]) : undefined,
     placeholders: { emptyDocument: placeholder, default: "Type '/' for headings, lists, and checklists" },
   });
 
-  // Markdown-only content is parsed after the editor exists.
+  // Draft editors remain hidden while importing either representation.
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (!(initialBlocks && initialBlocks.length > 0) && initialMarkdown?.trim()) {
+      let hasBlocks = !!initialBlocks?.length;
+      if (onLoadError && initialBlocks != null) {
+        try {
+          if (!isBlockList(initialBlocks)) throw new Error('Unreadable note blocks');
+          if (hasBlocks) editor.replaceBlocks(editor.document, initialBlocks);
+        } catch {
+          if (!initialMarkdown?.trim()) return onLoadError();
+          hasBlocks = false;
+        }
+      }
+      if (!hasBlocks && initialMarkdown?.trim()) {
         try {
           const blocks = await editor.tryParseMarkdownToBlocks(initialMarkdown);
           if (cancelled) return;
@@ -163,7 +186,7 @@ export function NotesEditor({
   const lastMarkdown = useRef(initialMarkdown ?? '');
   useEffect(() => {
     return editor.onChange(async () => {
-      if (!loaded.current) return;
+      if (!loaded.current || (onDraft && !editable)) return;
       if (onDraft) {
         const json = editor.document;
         const markdown = blocksToMarkdownSafely(editor, json, { source: 'notes-editor' }).then(result => result.markdown);
@@ -175,7 +198,7 @@ export function NotesEditor({
       if (result.ok && result.markdown !== undefined) lastMarkdown.current = result.markdown;
       onChangeRef.current?.({ json: editor.document, markdown: result.markdown ?? lastMarkdown.current });
     });
-  }, [editor, onDraft]);
+  }, [editor, onDraft, editable]);
 
   if (loadingDraft) return <Skeleton className="h-16 w-full" />;
   return (

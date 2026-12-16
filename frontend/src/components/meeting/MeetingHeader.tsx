@@ -42,6 +42,7 @@ import { RetranscribeDialog } from '@/components/MeetingDetails/RetranscribeDial
 import { useConfig } from '@/contexts/ConfigContext';
 import { formatDuration, parseDate } from '@/lib/dates';
 import { timeRange } from '@/lib/meeting-titles';
+import { deleteMeetings } from '@/lib/meeting-actions';
 import { useUserName } from '@/hooks/useUserName';
 import { isUnnamedSpeaker, isUserSpeaker } from '@/utils/speakerUtils';
 import { useDiarizationEngine } from '@/hooks/useDiarizationEngine';
@@ -63,7 +64,6 @@ export interface MeetingHeaderProps {
   onCopySummary: () => void;
   hasSummary: boolean;
   onOpenFolder: () => void;
-  onDelete: () => Promise<void>;
   /** After speakers are re-identified or the transcript is enhanced. */
   onTranscriptChanged: () => Promise<void> | void;
 }
@@ -84,7 +84,6 @@ export function MeetingHeader({
   onCopySummary,
   hasSummary,
   onOpenFolder,
-  onDelete,
   onTranscriptChanged,
 }: MeetingHeaderProps) {
   const router = useRouter();
@@ -239,8 +238,8 @@ export function MeetingHeader({
         description="The transcript, summary, notes, and action items are removed. Audio files stay in your recordings folder."
         confirmLabel="Delete"
         onConfirm={async () => {
-          await onDelete();
-          router.push('/');
+          const deleted = await deleteMeetings([meetingId]);
+          if (deleted.includes(meetingId)) router.push('/');
         }}
       />
 

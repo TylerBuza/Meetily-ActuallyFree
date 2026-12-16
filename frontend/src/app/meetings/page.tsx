@@ -463,7 +463,7 @@ export default function MeetingsPage() {
         onConfirm={async () => {
           if (!pendingDelete) return;
           const deleted = await deleteMeetings(pendingDelete);
-          if (deleted > 0) setSelected(new Set());
+          if (deleted.length > 0) setSelected(new Set());
         }}
       />
     </div>

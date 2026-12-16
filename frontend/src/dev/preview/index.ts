@@ -617,7 +617,8 @@ function handle(cmd: string, args: Args): unknown {
         })),
       );
       state.summaries.set(id, null);
-      return { meeting_id: id };
+      if (args.initialNotes) state.notes.set(id, { ...args.initialNotes, updatedAt: now() });
+      return { meeting_id: id, notes_saved: args.initialNotes ? true : null };
     }
     case 'api_save_meeting_title': {
       const entry = meeting(args.meetingId);
@@ -625,9 +626,11 @@ function handle(cmd: string, args: Args): unknown {
       return null;
     }
     case 'api_delete_meeting':
+      if (!meeting(args.meetingId)) throw new Error('Meeting not found');
       state.meetings = state.meetings.filter((entry) => entry.id !== args.meetingId);
+      state.notes.delete(args.meetingId);
       state.actionItems = state.actionItems.filter((item) => item.meetingId !== args.meetingId);
-      return null;
+      return { status: 'success' };
     case 'api_set_meetings_group':
       for (const entry of state.meetings) {
         if ((args.meetingIds as string[]).includes(entry.id)) entry.group_id = args.groupId ?? null;
@@ -638,6 +641,7 @@ function handle(cmd: string, args: Args): unknown {
       return notes ?? null;
     }
     case 'api_save_meeting_notes':
+      if (!meeting(args.meetingId)) throw new Error('Meeting not found');
       state.notes.set(args.meetingId, { markdown: args.markdown ?? null, json: args.json ?? null, updatedAt: now() });
       return null;
     case 'api_get_meeting_audio':

@@ -293,6 +293,7 @@ export function LiveSession({
         <div className="h-full" style={{ width: PANEL_WIDTH, maxWidth: '100%' }}>
           <LivePanel
             tab={tab}
+            isStopping={isStopping || isProcessingStop}
             onTabChange={setTab}
             speakers={detectedSpeakers}
             lines={lines}

@@ -1,3 +1,4 @@
+use super::meeting_notes::{InitialMeetingNotes, MeetingNotesRepository};
 use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use sqlx::{Connection, Error as SqlxError, SqlitePool};
@@ -5,6 +6,12 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
+
+pub struct SavedTranscript {
+    pub meeting_id: String,
+    /// None: no draft supplied. Only Some(true) authorizes clearing the draft.
+    pub notes_saved: Option<bool>,
+}
 
 impl TranscriptsRepository {
     /// Saves a new meeting and its associated transcript segments.
@@ -16,7 +23,8 @@ impl TranscriptsRepository {
         transcripts: &[TranscriptSegment],
         folder_path: Option<String>,
         recording_started_at: Option<DateTime<Utc>>,
-    ) -> Result<String, SqlxError> {
+        initial_notes: Option<InitialMeetingNotes>,
+    ) -> Result<SavedTranscript, SqlxError> {
         let meeting_id = format!("meeting-{}", Uuid::new_v4());
 
         let mut conn = pool.acquire().await?;
@@ -97,10 +105,28 @@ impl TranscriptsRepository {
         )
         .await?;
 
-        // Commit the transaction
+        // A library refresh can observe the meeting as soon as COMMIT returns,
+        // even before the Stop caller receives its ID. Seed the row here. A
+        // notes-only failure must still allow saving the transcript, as before.
+        let notes_saved = if let Some(notes) = initial_notes {
+            let mut savepoint = transaction.begin().await?;
+            match MeetingNotesRepository::insert_initial(&mut savepoint, &meeting_id, notes).await {
+                Ok(()) => {
+                    savepoint.commit().await?;
+                    Some(true)
+                }
+                Err(_) => {
+                    savepoint.rollback().await?;
+                    error!("Failed to save initial notes for meeting {}", meeting_id);
+                    Some(false)
+                }
+            }
+        } else {
+            None
+        };
         transaction.commit().await?;
 
-        Ok(meeting_id)
+        Ok(SavedTranscript { meeting_id, notes_saved })
     }
 
     /// Searches for a query string across a meeting's transcript text, its
@@ -315,11 +341,72 @@ mod tests {
             audio_start_time: Some(0.0), audio_end_time: Some(2.0), duration: Some(2.0),
             speaker: Some(speaker.into()),
         };
-        let meeting = TranscriptsRepository::save_transcript(&pool, "Test", &[make_turn("Alice"), make_turn("Speaker 2")], None, None)
+        let meeting = TranscriptsRepository::save_transcript(&pool, "Test", &[make_turn("Alice"), make_turn("Speaker 2")], None, None, None)
             .await.unwrap();
+        assert_eq!(meeting.notes_saved, None);
         let linked: Vec<String> = sqlx::query_scalar("SELECT speaker_label FROM person_speakers WHERE meeting_id = ?")
-            .bind(meeting).fetch_all(&pool).await.unwrap();
+            .bind(meeting.meeting_id).fetch_all(&pool).await.unwrap();
         assert_eq!(linked, vec!["Alice"]);
+    }
+
+    #[tokio::test]
+    async fn meeting_notes_handoff_and_delete_preserve_the_single_owner() {
+        use super::super::meeting::MeetingsRepository;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        let seed = || InitialMeetingNotes {
+            markdown: None,
+            json: Some(serde_json::json!([{"type":"image","props":{"url":"fixture.png"}}])),
+        };
+        let saved = TranscriptsRepository::save_transcript(&pool, "Test", &[], None, None, Some(seed()))
+            .await.unwrap();
+        assert_eq!(saved.notes_saved, Some(true));
+        let id = &saved.meeting_id;
+        let read = || MeetingNotesRepository::get(&pool, id, true);
+        assert_eq!(read().await.unwrap().unwrap().json, seed().json);
+        MeetingNotesRepository::save(&pool, id, Some("Edited".into()), None).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(MeetingNotesRepository::insert_initial(&mut conn, id, seed()).await.is_err());
+        drop(conn);
+        assert_eq!(read().await.unwrap().unwrap().markdown.as_deref(), Some("Edited"));
+        assert!(MeetingsRepository::delete_meeting(&pool, id).await.unwrap().is_some());
+        assert!(matches!(
+            MeetingNotesRepository::save(&pool, id, Some("Late edit".into()), None).await,
+            Err(SqlxError::RowNotFound)
+        ));
+        assert!(read().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn meeting_notes_handoff_reports_failure_without_losing_the_transcript() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        // FAIL can leave the row inserted unless the savepoint rolls back.
+        sqlx::raw_sql(
+            "CREATE TRIGGER fail_notes AFTER INSERT ON meeting_notes
+             BEGIN SELECT RAISE(FAIL, 'synthetic note failure'); END;"
+        ).execute(&pool).await.unwrap();
+        let turn = TranscriptSegment {
+            id: "unused".into(), text: "Retain me".into(), timestamp: "2026-09-27T00:00:00Z".into(),
+            audio_start_time: None, audio_end_time: None, duration: None, speaker: None,
+        };
+        let notes = InitialMeetingNotes { markdown: Some("Live draft".into()), json: None };
+        let saved = TranscriptsRepository::save_transcript(&pool, "Test", &[turn], None, None, Some(notes))
+            .await.unwrap();
+        assert_eq!(saved.notes_saved, Some(false));
+        let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id = ?")
+            .bind(&saved.meeting_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(text, "Retain me");
+        assert!(MeetingNotesRepository::get(&pool, &saved.meeting_id, true).await.unwrap().is_none());
     }
 
     #[test]

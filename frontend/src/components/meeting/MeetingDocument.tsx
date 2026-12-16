@@ -102,8 +102,9 @@ function SaveIndicator({ state }: { state: SaveState }) {
   return <span className={cn('text-[11px]', state === 'error' ? 'text-af-danger' : 'text-af-text-4')}>{label}</span>;
 }
 
-function YourNotes({ meetingId }: { meetingId: string }) {
-  const notes = useMeetingNotes(meetingId);
+function YourNotes({ meetingId, visible }: { meetingId: string; visible: boolean }) {
+  const notes = useMeetingNotes(meetingId, visible);
+  if (notes.state === 'deleted') return null;
   return (
     <section>
       <SectionTitle
@@ -154,7 +155,7 @@ export function MeetingDocument(props: MeetingDocumentProps) {
         </TabsList>
       </div>
       <TabsContent value="notes" className="mt-0 min-h-0 flex-1 data-[state=active]:flex data-[state=inactive]:hidden" forceMount>
-        <NotesTab {...props} />
+        <NotesTab {...props} visible={tab === 'notes'} />
       </TabsContent>
       <TabsContent value="ask" className="mt-0 min-h-0 flex-1 data-[state=inactive]:hidden" forceMount>
         <ChatThread
@@ -174,6 +175,7 @@ export function MeetingDocument(props: MeetingDocumentProps) {
 
 function NotesTab({
   meetingId,
+  visible,
   aiSummary,
   actionSource,
   summaryUserEdited: userEdited,
@@ -199,7 +201,7 @@ function NotesTab({
   onManageTemplates,
   regenerateRequest,
   onRegenerateRequestHandled,
-}: MeetingDocumentProps) {
+}: MeetingDocumentProps & { visible: boolean }) {
   // ---- Action items --------------------------------------------------------
   const [items, setItems] = useState<ActionItem[]>([]);
   const [itemsLoaded, setItemsLoaded] = useState(false);
@@ -348,7 +350,7 @@ function NotesTab({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-3xl space-y-8 px-10 pb-16 pt-6">
-        <YourNotes key={meetingId} meetingId={meetingId} />
+        <YourNotes key={meetingId} meetingId={meetingId} visible={visible} />
 
         {/* Action items */}
         <section>

@@ -9,7 +9,7 @@ use crate::{
     database::{
         models::{MeetingModel, SpeakerLabelCount},
         repositories::{
-            meeting::MeetingsRepository, setting::SettingsRepository,
+            meeting::MeetingsRepository, meeting_notes::InitialMeetingNotes, setting::SettingsRepository,
             transcript::TranscriptsRepository, vocabulary::VocabularyRepository,
         },
     },
@@ -1198,6 +1198,7 @@ pub async fn api_save_transcript<R: Runtime>(
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
     recording_started_at: Option<String>,
+    initial_notes: Option<InitialMeetingNotes>,
     auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
@@ -1264,18 +1265,20 @@ pub async fn api_save_transcript<R: Runtime>(
         &transcripts_to_save,
         folder_path,
         recording_started_at,
+        initial_notes,
     )
     .await
     {
-        Ok(meeting_id) => {
+        Ok(saved) => {
             log_info!(
                 "Successfully saved transcript and created meeting with id: {}",
-                meeting_id
+                saved.meeting_id
             );
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Transcript saved successfully",
-                "meeting_id": meeting_id
+                "meeting_id": saved.meeting_id,
+                "notes_saved": saved.notes_saved
             }))
         }
         Err(e) => {
