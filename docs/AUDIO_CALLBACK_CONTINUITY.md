@@ -481,9 +481,16 @@ On main-window reload the provider reconciles the snapshot with the newest
 buffered event **before** applying a terminal result. A matching Stop invalidates
 both. One `sessionStorage` receipt (session and attempt numbers only) prevents
 repeat warnings or writes across reloads without hiding Retry. Confirmation
-is acknowledged after the preference write succeeds. A delayed initial
-preference read fills the other lane without undoing a confirmed switch.
-Without session storage, deduplication is limited to the mounted provider.
+is acknowledged after the preference write succeeds. Without session storage,
+deduplication is limited to the mounted provider.
+
+`ConfigProvider` alone hydrates devices for `useRecordingStart`. Its initial
+read fills only untouched lanes: an explicit default (`null`) is a choice.
+`RecordingSettings` reads the same record for its own form only. Previously
+a delayed Settings read could pass A to the next Start even after B was
+saved. The picker tests delay reads across recovery, save and navigation,
+then check the Start IPC arguments. A failed write leaves the choice in
+memory for this window; a still-live confirmed output can retry on reload.
 
 The isolated Windows Rust replay now delivers **960/960** mic frames in all
 four cases (replacement or rollback, quiet or delayed failure). Native filter

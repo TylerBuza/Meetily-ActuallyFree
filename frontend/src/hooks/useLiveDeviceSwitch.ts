@@ -34,7 +34,10 @@ const OUTPUT_RECEIPT = 'recording-output-reconciled';
 // ConfigProvider outlives the recorder page. A confirmation while viewing a
 // different meeting still owns the preference; a failed output stays visible
 // when returning. A new WebView can recover the native attempt from a snapshot.
-export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetStateAction<SelectedDevices>>) {
+export function useLiveDeviceSwitch(
+  live: boolean,
+  setDevices: Dispatch<SetStateAction<Partial<SelectedDevices>>>,
+) {
   const [output, setOutput] = useState<OutputSwitch | null>(null);
   const owner = useRef<{
     select: (lane: Lane, value: string) => Promise<void>;

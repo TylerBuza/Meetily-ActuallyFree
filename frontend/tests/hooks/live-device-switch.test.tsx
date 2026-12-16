@@ -7,6 +7,8 @@ const childrenOnly = ({ children }: any) => <>{children}</>;
 const error = mock((_title: string, _options?: unknown) => {});
 const notify = mock(async (_message: { title: string; body: string; notificationType: string }) => {});
 const persist = mock(async (preferences: any) => { prefs = preferences; });
+const readStored = mock(async () => ({ ...prefs }));
+const start = mock(async (_args: any) => {});
 const events = new Map<string, Set<(event: { payload: any }) => void>>();
 const requests: { args: any; reply: (value: unknown) => void; reject: (error: unknown) => void }[] = [];
 let prefs: any;
@@ -33,8 +35,11 @@ mock.module('@tauri-apps/api/core', () => ({
       case 'get_reconnection_status': return readSnapshot();
       case 'show_simple_notification': return notify(args);
       case 'attempt_device_reconnect': return new Promise((reply, reject) => requests.push({ args, reply, reject }));
-      case 'get_recording_preferences': return { ...prefs };
+      case 'get_recording_preferences': return readStored();
       case 'set_recording_preferences': return persist(args.preferences);
+      case 'parakeet_has_available_models':
+      case 'parakeet_is_model_loaded': return true;
+      case 'start_recording_with_devices_and_meeting': return start(args);
       case 'get_audio_devices': return [
         { name: 'Built-in', device_type: 'Input' }, { name: 'Headset', device_type: 'Input' },
         { name: 'USB', device_type: 'Input' }, { name: 'Old', device_type: 'Output' },
@@ -46,12 +51,19 @@ mock.module('@tauri-apps/api/core', () => ({
   },
 }));
 mock.module('sonner', () => ({ toast: { error } }));
+mock.module('@tauri-apps/plugin-store', () => ({ Store: { load: async () => ({ get: noop }) } }));
+mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({ setMeetingTitle: noop, clearTranscripts: noop }) }));
+mock.module('@/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({ meetings: [], setIsMeetingActive: noop }) }));
 mock.module('@/services/configService', () => ({ configService: {
   getModelConfig: async () => null, getTranscriptConfig: async () => null,
   getRecordingPreferences: () => readPreferences(),
 } }));
 mock.module('@/contexts/RecordingStateContext', () => ({
-  useRecordingState: () => ({ isRecording: live, isPaused: true, status: live ? 'recording' : 'idle' }),
+  useRecordingState: () => ({
+    isRecording: live, isPaused: live, canStart: !live, status: live ? 'recording' : 'idle',
+    cancelPreflight: noop, setStatus: noop,
+    claimStart: () => live ? null : { isCurrent: () => true, release: noop, confirmStarted: noop },
+  }),
   RecordingStatus: { IDLE: 'idle', RECORDING: 'recording', STARTING: 'starting' },
 }));
 mock.module('@/hooks/usePlatform', () => ({ usePlatform: () => platform }));
@@ -72,20 +84,26 @@ mock.module('@/components/ui/popover', () => ({
 }));
 const { ConfigProvider, useConfig } = await import('../../src/contexts/ConfigContext');
 const { RecordingControls } = await import('../../src/components/RecordingControls');
+const { RecordingSettings } = await import('../../src/components/RecordingSettings');
+const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
 let config: ReturnType<typeof useConfig>;
 let root: ReactTestRenderer;
 function Observe() {
   config = useConfig();
   return null;
 }
-const shell = (onRecorder = true) => (
+function Recorder() {
+  const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart();
+  return <RecordingControls isRecording={live} onRecordingStart={handleRecordingStart} onRecordingStop={noop}
+    idleMutes={idleMutes} onToggleIdleMute={toggleIdleMute} />;
+}
+const shell = (onRecorder: boolean | 'settings' = true) => (
   <ConfigProvider>
     <Observe />
-    {onRecorder && <RecordingControls isRecording={live} onRecordingStart={noop} onRecordingStop={noop}
-      idleMutes={{ microphone: false, system: false }} onToggleIdleMute={noop} />}
+    {onRecorder === 'settings' ? <RecordingSettings /> : onRecorder && <Recorder />}
   </ConfigProvider>
 );
-const mount = () => act(async () => { root = create(shell()); });
+const mount = (page: boolean | 'settings' = true) => act(async () => { root = create(shell(page)); });
 const reload = async () => {
   await act(async () => { root.unmount(); });
   await mount();
@@ -95,7 +113,16 @@ function delayedRead() {
   const pending = new Promise<unknown>(done => { resolve = done; });
   return { read: () => pending, release: (value: unknown) => act(async () => { resolve(value); }) };
 }
-const navigate = (onRecorder: boolean) => act(async () => { root.update(shell(onRecorder)); });
+const navigate = (page: boolean | 'settings') => act(async () => { root.update(shell(page)); });
+async function nextStart() {
+  live = false;
+  await navigate(true);
+  const button = root.root.findByProps({ 'aria-label': 'Start recording' });
+  expect(button.props.disabled).toBe(false);
+  await act(async () => { button.props.onClick(); });
+  expect(start).toHaveBeenCalledTimes(1);
+  return start.mock.calls[0][0];
+}
 const button = (label: string) => root.root.findAllByType('button').find(
   node => node.findAllByType('span').some(span => span.props.children === label) || node.props.children === label,
 );
@@ -130,6 +157,7 @@ beforeEach(() => {
   error.mockClear();
   notify.mockClear();
   persist.mockClear();
+  start.mockClear();
 });
 afterEach(() => { act(() => root?.unmount()); });
 
@@ -300,6 +328,79 @@ test('a recovered confirmation persists once even when its event and stale prefe
   expect(notify).not.toHaveBeenCalled();
 });
 
+for (const [began, finished] of [['before', 'after'], ['during', 'during'], ['during', 'after']]) {
+  test(`Settings read begun ${began} and finished ${finished} recovery save respects the next Start`, async () => {
+    const settings = delayedRead();
+    const writing = delayedRead();
+    const old = { ...prefs, preferred_mic_device: 'USB (input)', auto_save: true, file_format: 'mp4', save_folder: 'Fixture' };
+    prefs = old;
+    snapshot.last_request_id = 1;
+    snapshot.output_switch = change(1, 'confirmed');
+    persist.mockImplementationOnce(async updated => { await writing.read(); prefs = updated; });
+    if (began === 'before') {
+      readStored.mockImplementationOnce(settings.read);
+      await mount('settings');
+    } else {
+      await mount();
+      readStored.mockImplementationOnce(settings.read);
+      await navigate('settings');
+    }
+    const saving = persist.mock.calls.length;
+    if (finished === 'during') await settings.release(old);
+    const selectedWhileSaving = config.selectedDevices.systemDevice;
+    await writing.release(null);
+    if (finished === 'after') await settings.release(old);
+    expect(saving).toBe(1);
+    expect(view()).toContain('Fixture');
+    expect(prefs.preferred_system_device).toBe('New (output)');
+    expect(await nextStart()).toMatchObject({ micDeviceName: 'USB (input)', systemDeviceName: 'New (output)' });
+    expect(selectedWhileSaving).toBe('New (output)');
+    expect(config.selectedDevices.systemDevice).toBe('New (output)');
+  });
+}
+
+test('a late read from unmounted Settings preserves a pending switch and its last confirmed choice', async () => {
+  await mount();
+  const old = { ...prefs };
+  const settings = delayedRead();
+  readStored.mockImplementationOnce(settings.read);
+  await navigate('settings');
+  await navigate(true);
+  await pick('New');
+  await reply(0, change(1, 'confirmed'));
+  await pick('Desk');
+  await reply(1, change(2, 'pending', 'Desk'));
+  await settings.release(old);
+  expect(view()).toContain('Waiting for playback');
+  expect(config.outputSwitch).toEqual(change(2, 'pending', 'Desk'));
+  expect(prefs.preferred_system_device).toBe('New (output)');
+  expect((await nextStart()).systemDeviceName).toBe('New (output)');
+});
+
+test('Settings opened after a failed save keeps the deliberate picker choice for Start', async () => {
+  live = false;
+  await mount();
+  persist.mockRejectedValueOnce(new Error('storage unavailable'));
+  await pick('USB', 'Microphone');
+  await navigate('settings');
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(prefs.preferred_mic_device).toBeNull();
+  expect(await nextStart()).toMatchObject({ micDeviceName: 'USB (input)', systemDeviceName: 'Old (output)' });
+});
+
+test('delayed provider hydration fills the untouched lane but respects an explicit default', async () => {
+  live = false;
+  const hydration = delayedRead();
+  readPreferences = hydration.read;
+  const initial = { ...prefs, preferred_mic_device: 'USB (input)' };
+  prefs = initial;
+  await mount();
+  await act(async () => config.selectDevice('SystemAudio', 'default'));
+  await hydration.release(initial);
+  expect(prefs.preferred_system_device).toBeNull();
+  expect(await nextStart()).toMatchObject({ micDeviceName: 'USB (input)', systemDeviceName: null });
+});
+
 test('a recovered output failure warns once across equivalent events and reloads, then independently per session', async () => {
   snapshot.last_request_id = 3;
   snapshot.output_switch = change(3, 'failed', 'Old', true);
@@ -326,6 +427,8 @@ test('a confirmation without an event retries a failed preference write on the n
   await mount();
   expect(error).toHaveBeenCalledTimes(1);
   expect(prefs.preferred_system_device).toBe('Old (output)');
+  await navigate('settings');
+  expect(config.selectedDevices.systemDevice).toBe('New (output)');
   await reload();
   expect(prefs.preferred_system_device).toBe('New (output)');
   await reload();

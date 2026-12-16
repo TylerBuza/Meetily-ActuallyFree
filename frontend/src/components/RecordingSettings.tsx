@@ -52,7 +52,7 @@ interface RecordingSettingsProps {
 }
 
 export function RecordingSettings({ onSave }: RecordingSettingsProps) {
-  const { updateRecordingsLocation, setSelectedDevices } = useConfig();
+  const { updateRecordingsLocation } = useConfig();
   const [preferences, setPreferences] = useState<RecordingPreferences>({
     save_folder: '',
     auto_save: true,
@@ -68,16 +68,13 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const [isChoosingFolder, setIsChoosingFolder] = useState(false);
   const [showRecordingNotification, setShowRecordingNotification] = useState(true);
 
-  // Load recording preferences on component mount
+  // This snapshot belongs to the form. ConfigProvider owns device choices;
+  // this read can be older than a switch even if it finishes after the save.
   useEffect(() => {
     const loadPreferences = async () => {
       try {
         const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
         setPreferences(prefs);
-        setSelectedDevices({
-          micDevice: prefs.preferred_mic_device ?? null,
-          systemDevice: prefs.preferred_system_device ?? null,
-        });
       } catch (error) {
         console.error('Failed to load recording preferences:', error);
         // If loading fails, get default folder path

@@ -55,7 +55,6 @@ interface ConfigContextType extends ReturnType<typeof useLiveDeviceSwitch> {
 
   // Device configuration
   selectedDevices: SelectedDevices;
-  setSelectedDevices: (devices: SelectedDevices) => void;
 
   // Language preference
   selectedLanguage: string;
@@ -134,18 +133,20 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
 
-  // Device configuration state
-  const [selectedDevices, setSelectedDevices] = useState<SelectedDevices>({
-    micDevice: null,
-    systemDevice: null
-  });
+  // Only an absent lane may be hydrated. A deliberate default is null, even
+  // while its preference write is pending or if that write fails.
+  const [devices, setDevices] = useState<Partial<SelectedDevices>>({});
+  const selectedDevices = useMemo<SelectedDevices>(() => ({
+    micDevice: devices.micDevice ?? null,
+    systemDevice: devices.systemDevice ?? null,
+  }), [devices]);
 
   const [selectedLanguage, setSelectedLanguage] = useState(() =>
     typeof window === 'undefined' ? 'auto' : localStorage.getItem('primaryLanguage') || 'auto'
   );
   const { isRecording, isPaused, status } = useRecordingState();
   const { outputSwitch, selectDevice, retireDeviceSwitches } = useLiveDeviceSwitch(
-    isRecording && status === RecordingStatus.RECORDING, setSelectedDevices,
+    isRecording && status === RecordingStatus.RECORDING, setDevices,
   );
   // Native Whisper reads the preference per chunk, including the final drain.
   const languageLocked = isRecording || isPaused ||
@@ -391,9 +392,10 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
         if (prefs && (prefs.preferred_mic_device || prefs.preferred_system_device)) {
           // A recovered live switch can commit while this mount read is in
           // flight. Hydrate the other lane without undoing that choice.
-          setSelectedDevices(current => ({
-            micDevice: current.micDevice ?? prefs.preferred_mic_device,
-            systemDevice: current.systemDevice ?? prefs.preferred_system_device,
+          setDevices(current => ({
+            micDevice: prefs.preferred_mic_device,
+            systemDevice: prefs.preferred_system_device,
+            ...current,
           }));
           console.log('Loaded device preferences:', prefs);
         }
@@ -525,7 +527,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     transcriptModelConfig,
     setTranscriptModelConfig,
     selectedDevices,
-    setSelectedDevices,
     outputSwitch,
     selectDevice,
     retireDeviceSwitches,
