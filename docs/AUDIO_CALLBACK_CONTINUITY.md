@@ -349,6 +349,12 @@ input/output role. `AudioStreamManager::replace_endpoint` replaces only that
 lane. A microphone switch keeps the original chosen-app tap and resolved PIDs;
 an output switch cannot turn that tap into all-computer audio.
 
+`useLiveDeviceSwitch` sends one mic request at a time and retains only the
+newest waiting mic choice. In the rapid A → B → C picker replay, a missing C
+or rollback to B previously left the UI and preference on A. Now B's success
+updates both before C is attempted; Stop retires the queued choice. The
+output lane can still issue a request while the mic reply is outstanding.
+
 In `stream.rs` a live error and retirement compete for the same stream. Stop
 claims `IS_STOPPING` **before** waiting for the manager mutex. Reconnect can
 still hold that mutex during discovery, teardown or open. It rechecks the
@@ -367,11 +373,11 @@ the mic tail at pipeline input went from **0/960** to **960/960** frames.
 `live_reconnect_tests::stop_claim_` exercises cancellation while recording
 state is still active, including both lanes and failed rollback.
 
-A disconnect during CPAL open fails
-that attempt; a listener retained after failure or replacement cannot stop a
-later stream. If the old endpoint cannot shut down, or neither the new nor the
-previous microphone opens, the manager drains the other lane through normal
-Stop before `report_error` closes pipeline input and schedules final save.
+A disconnect during CPAL open fails that attempt; a listener retained after
+failure or replacement cannot stop a later stream. If the old endpoint cannot
+shut down, or neither the new nor the previous microphone opens, the manager
+drains the other lane through normal Stop before `report_error` closes
+pipeline input and schedules final save.
 Existing worker and Windows native timeouts still apply; a timeout can cost
 queued audio.
 

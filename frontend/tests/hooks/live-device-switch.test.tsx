@@ -8,7 +8,7 @@ const error = mock((_title: string, _options?: unknown) => {});
 const notify = mock(async (_message: { title: string; body: string }) => {});
 const persist = mock(async (preferences: any) => { prefs = preferences; });
 const events = new Map<string, Set<(event: { payload: any }) => void>>();
-const requests: { args: any; reply: (value: unknown) => void }[] = [];
+const requests: { args: any; reply: (value: unknown) => void; reject: (error: unknown) => void }[] = [];
 let prefs: any;
 let snapshot: any;
 let readSnapshot: () => Promise<any>;
@@ -32,10 +32,11 @@ mock.module('@tauri-apps/api/core', () => ({
     switch (name) {
       case 'get_reconnection_status': return readSnapshot();
       case 'show_simple_notification': return notify(args);
-      case 'attempt_device_reconnect': return new Promise(resolve => requests.push({ args, reply: resolve }));
+      case 'attempt_device_reconnect': return new Promise((reply, reject) => requests.push({ args, reply, reject }));
       case 'get_recording_preferences': return { ...prefs };
       case 'set_recording_preferences': return persist(args.preferences);
       case 'get_audio_devices': return [
+        { name: 'Built-in', device_type: 'Input' }, { name: 'Headset', device_type: 'Input' },
         { name: 'USB', device_type: 'Input' }, { name: 'Old', device_type: 'Output' },
         { name: 'New', device_type: 'Output' }, { name: 'Desk', device_type: 'Output' },
       ];
@@ -215,6 +216,51 @@ test('newer output wins over late IPC replies; microphone and preference fields 
   expect(error).not.toHaveBeenCalled();
 });
 
+for (const failure of ['missing', 'rolled back']) {
+  test(`rapid mic choices keep the effective USB mic when the later headset is ${failure}`, async () => {
+    prefs.preferred_mic_device = 'Built-in (input)';
+    await mount();
+    await pick('USB', 'Microphone');
+    await pick('Headset', 'Microphone');
+    await reply(0, true);
+    expect(requests.map(request => request.args.deviceName)).toEqual(['USB', 'Headset']);
+    if (failure === 'missing') await reply(1, false);
+    else await act(async () => { requests[1].reject('Headset failed to start'); });
+    expect(config.selectedDevices.micDevice).toBe('USB (input)');
+    expect(prefs.preferred_mic_device).toBe('USB (input)');
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(button('Microphone')!.findAllByType('span').some(span => span.props.children === 'USB')).toBe(true);
+  });
+}
+
+test('the mic lane keeps only the newest queued choice and does not block output', async () => {
+  await mount();
+  await pick('USB', 'Microphone');
+  await pick('Headset', 'Microphone');
+  await pick('Built-in', 'Microphone');
+  await pick('Desk');
+  expect(requests.map(request => request.args.deviceName)).toEqual(['USB', 'Desk']);
+  await reply(1, change(2, 'confirmed', 'Desk'));
+  await reply(0, true);
+  expect(requests[2].args).toEqual({ deviceName: 'Built-in', deviceType: 'Microphone', sessionId: 41, requestId: 3 });
+  await reply(2, true);
+  expect(config.selectedDevices).toEqual({ micDevice: 'Built-in (input)', systemDevice: 'Desk (output)' });
+  expect(prefs.preferred_mic_device).toBe('Built-in (input)');
+  expect(prefs.preferred_system_device).toBe('Desk (output)');
+});
+
+test('Stop retires both the in-flight and queued microphone choices', async () => {
+  await mount();
+  await pick('USB', 'Microphone');
+  await pick('Headset', 'Microphone');
+  await emit({ stage: 'stopping_audio', session_id: 41 }, 'recording-shutdown-progress');
+  await reply(0, true);
+  expect(requests).toHaveLength(1);
+  expect(persist).not.toHaveBeenCalled();
+  expect(config.selectedDevices.micDevice).toBeNull();
+});
+
 test('recovery reads the current attempt; a missing device leaves that pending output observable', async () => {
   snapshot.last_request_id = 4;
   snapshot.output_switch = change(3, 'pending');
@@ -342,6 +388,17 @@ test('a rejected device request cannot warn after native Stop takes the session 
   await reply(0, false);
   expect(error).not.toHaveBeenCalled();
   expect(config.selectedDevices.systemDevice).toBe('Old (output)');
+});
+
+test('a rejection after native Stop also retires the waiting mic before the shutdown event', async () => {
+  await mount();
+  await pick('USB', 'Microphone');
+  await pick('Headset', 'Microphone');
+  snapshot.session_id = null;
+  await reply(0, false);
+  expect(requests).toHaveLength(1);
+  expect(error).not.toHaveBeenCalled();
+  expect(config.selectedDevices.micDevice).toBeNull();
 });
 
 test('Stop, a new session and a delayed old Stop ignore stale switches, replies and warnings', async () => {

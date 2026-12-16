@@ -130,7 +130,8 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
     const rejected = async (lane: Lane, request: number, error: unknown) => {
       // Native Stop can take the manager before its progress event arrives.
       const snapshot = await invoke<Snapshot>('get_reconnection_status').catch(() => null);
-      if (retired || latest[lane] !== request || (snapshot && snapshot.session_id !== session)) return;
+      if (retired || latest[lane] !== request) return;
+      if (snapshot && snapshot.session_id !== session) return retire();
       toast.error(lane === 'Microphone' ? 'Could not switch microphone' : 'Could not switch system audio',
         { description: String(error) });
       // Discovery can reject a new choice without retiring a pending output.
@@ -141,7 +142,7 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
       if (deferred?.attempt_id === latest.SystemAudio) observe(deferred);
     };
 
-    const select = async (lane: Lane, value: string) => {
+    const switchOne = async (lane: Lane, value: string) => {
       await ready;
       if (retired) return;
       if (!session) {
@@ -166,6 +167,29 @@ export function useLiveDeviceSwitch(live: boolean, setDevices: Dispatch<SetState
       } catch (error) {
         if (retired || latest[lane] !== request) return;
         await rejected(lane, request, error);
+      }
+    };
+    // Mic success is a boolean, with no later effective-device event. Commit
+    // B before opening C: a missing C or successful rollback leaves B active.
+    // Keep just the newest waiting choice and let output proceed independently.
+    let switchingMic = false;
+    let queuedMic: string | undefined;
+    const select = async (lane: Lane, value: string) => {
+      if (lane !== 'Microphone') return switchOne(lane, value);
+      if (switchingMic) {
+        queuedMic = value;
+        return;
+      }
+      switchingMic = true;
+      try {
+        let target: string | undefined = value;
+        while (!retired && target !== undefined) {
+          queuedMic = undefined;
+          await switchOne(lane, target);
+          target = queuedMic;
+        }
+      } finally {
+        switchingMic = false;
       }
     };
     owner.current = { select, retire };
