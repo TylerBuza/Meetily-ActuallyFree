@@ -29,11 +29,28 @@ and retrying recovered only the mix (`partial`).
   Source counts must still agree with the mix. A mixed failure returns `failed`
   and cannot authorize cleanup through stale source markers; a failed source
   returns `partial` with its own checkpoints retained.
-- `audio/recording_saver.rs` drains the accumulation task before finalization.
-  If the required mixed track fails, it now tries to checkpoint the pending
-  microphone and system tails independently before returning that error. They
-  keep their original track names and order for a retry. The transcript and
-  recording clocks are not rewritten.
+- `audio/recording_saver.rs` persists the final transcript after the ASR drain,
+  before waiting for the audio task. Once audio drains, it attempts all three
+  pending checkpoints **before** the first mux. The microphone and system
+  tails keep their original track names and order for a retry.
+
+## Stop persistence follow-up
+
+At `0daec06`, the transcript listener still wrote drained updates to the
+detached accumulator after Stop took the recording manager. A blocked mixed
+destination left `transcripts.json` at “early” despite the accumulator's
+“late” revision. `RecordingSaver::persist_stop` now saves “late” and returns
+the media error. A failed transcript write likewise cannot skip the audio
+attempt. Failed promotion of a complete final transcript retains the staged
+`.transcripts-*.json` in the same meeting folder and reports its path. If
+both fail, the error includes both causes. A failed save does not publish
+completed metadata or emit `recording-saved`. Disk or encoder failures can
+still prevent writing a backup; the backup file is for manual recovery.
+
+The isolated Windows saver filter passed six in-tree tests and two extra
+Stop replays with generated input. They exercise a revised and an appended
+late segment, blocked transcript and audio destinations alone and together,
+a transcript-only save, all three saved tracks and successful metadata.
 
 ## Local qualification
 
