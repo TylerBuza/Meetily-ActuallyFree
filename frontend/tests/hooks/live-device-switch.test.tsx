@@ -17,7 +17,7 @@ let readSnapshot: () => Promise<any>;
 let readPreferences: () => Promise<any>;
 let live = true;
 let platform = 'windows';
-const change = (attempt_id: number, status: string, device_name = 'New', restoring = false) =>
+const change = (attempt_id: number, status: NonNullable<typeof config.outputSwitch>['status'], device_name = 'New', restoring = false) =>
   ({ session_id: snapshot.session_id, attempt_id, device_name, restoring, status });
 const emit = (payload: unknown, name = 'recording-output-changed') =>
   act(async () => { events.get(name)?.forEach(fn => fn({ payload })); });
