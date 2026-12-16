@@ -1,7 +1,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use anyhow::{Result, anyhow};
-use log::{info, warn, error};
+use log::{info, warn};
+use sha2::{Digest, Sha256};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use super::encode::encode_single_audio;
 use super::recording_state::AudioChunk;
 use serde::{Serialize, Deserialize};
@@ -11,6 +14,23 @@ use super::ffmpeg::find_ffmpeg_path;
 fn ffconcat_file_line(path: &Path) -> String {
     let escaped = path.to_string_lossy().replace('\'', "'\\''");
     format!("file '{}'\n", escaped)
+}
+
+fn stage_checkpoint(destination: &Path, encode: impl FnOnce(&PathBuf) -> Result<()>) -> Result<()> {
+    // FFmpeg expects a nonexistent path. A failed encode must neither look
+    // recoverable nor block the next flush of the same buffered samples.
+    let pending = destination.with_file_name(format!(".{}.encoding", uuid::Uuid::new_v4()));
+    let staged = tempfile::TempPath::try_from_path(pending.clone())?;
+    encode(&pending)?;
+    let file = std::fs::OpenOptions::new().write(true).open(&pending)?;
+    if file.metadata()?.len() == 0 {
+        return Err(anyhow!("Empty audio checkpoint for {}", destination.display()));
+    }
+    file.sync_all()?;
+    drop(file);
+    staged.persist_noclobber(destination)
+        .map_err(|e| anyhow!("Failed to publish {}: {e}", destination.display()))?;
+    Ok(())
 }
 
 /// Audio data for one track
@@ -112,13 +132,9 @@ impl IncrementalAudioSaver {
         let checkpoint_path = self.checkpoints_dir
             .join(format!("{}_chunk_{:03}.mp4", self.track, self.checkpoint_count));
 
-        // Encode and save checkpoint
-        encode_single_audio(
-            bytemuck::cast_slice(&audio_data),
-            self.sample_rate,
-            1,  // mono
-            &checkpoint_path
-        )?;
+        stage_checkpoint(&checkpoint_path, |pending| {
+            encode_single_audio(bytemuck::cast_slice(&audio_data), self.sample_rate, 1, pending)
+        })?;
 
         let duration_seconds = audio_data.len() as f32 / self.sample_rate as f32;
         self.checkpoint_count += 1;
@@ -168,17 +184,20 @@ impl IncrementalAudioSaver {
                 self.checkpoints_dir.join(format!("{}_chunk_{i:03}.mp4", self.track))
             })
             .collect();
-        merge_checkpoints(&checkpoints, &final_audio_path)?;
+        let staged = merge_checkpoints(&checkpoints, &final_audio_path)?;
+        promote(staged, &final_audio_path)?;
 
         // Clean up this track's checkpoints directory
         info!(
             "Cleaning up {} {} checkpoint files",
             self.checkpoint_count, self.track
         );
-        if let Err(e) = std::fs::remove_dir_all(&self.checkpoints_dir) {
-            warn!("Failed to clean up checkpoints directory: {}", e);
-            // Non-fatal - user can manually delete
+        for path in &checkpoints {
+            if let Err(e) = std::fs::remove_file(path) {
+                warn!("Failed to clean up {}: {e}", path.display());
+            }
         }
+        let _ = std::fs::remove_dir(&self.checkpoints_dir);
         // Removes only when all sibling tracks have also finished.
         if let Some(parent) = self.checkpoints_dir.parent() {
             let _ = std::fs::remove_dir(parent);
@@ -202,7 +221,7 @@ impl IncrementalAudioSaver {
 
 /// Both Stop and recovery must verify a fresh mux before replacing the previous
 /// recording or authorizing checkpoint cleanup. Never reuse a prior attempt's files.
-fn merge_checkpoints(checkpoints: &[PathBuf], destination: &Path) -> Result<()> {
+fn merge_checkpoints(checkpoints: &[PathBuf], destination: &Path) -> Result<tempfile::NamedTempFile> {
     let folder = destination
         .parent()
         .ok_or_else(|| anyhow!("Invalid track path"))?;
@@ -249,6 +268,10 @@ fn merge_checkpoints(checkpoints: &[PathBuf], destination: &Path) -> Result<()> 
         return Err(anyhow!("FFmpeg produced no audio for {}", destination.display()));
     }
     staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+fn promote(staged: tempfile::NamedTempFile, destination: &Path) -> Result<()> {
     staged
         .persist(destination)
         .map_err(|e| anyhow!("Failed to promote {}: {e}", destination.display()))?;
@@ -263,6 +286,7 @@ pub struct AudioRecoveryStatus {
     pub estimated_duration_seconds: f64,
     pub audio_file_path: Option<String>,
     pub message: String,
+    pub cleanup_token: Option<String>,
 }
 
 fn numbered_checkpoints(dir: &Path, track: &str) -> Result<Vec<(u32, PathBuf)>, String> {
@@ -298,164 +322,225 @@ fn checkpoint_sequence(dir: &Path, track: &str) -> Result<Vec<PathBuf>, String> 
     Ok(paths)
 }
 
-fn recover_checkpoint_track(
-    checkpoints_dir: &Path,
-    output_path: &Path,
-    expected_count: Option<u32>,
-) -> Result<u32, String> {
-    let marker = checkpoints_dir.join(".recovered");
-    // A failed retry must not inherit cleanup permission from an older attempt.
-    match std::fs::remove_file(&marker) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("Failed to reset {}: {e}", marker.display())),
-        _ => {}
+const RECOVERY_BUSY: &str = "Recording state changed or is busy. Check for interrupted meetings again.";
+
+pub(super) static RECOVERY: CheckpointRecovery =
+    CheckpointRecovery::new(super::recording_commands::recording_busy);
+
+pub(super) struct CheckpointRecovery {
+    // Start owns the write side until native state is published or startup fails.
+    // During recording and Stop the authoritative flags cover the detached manager.
+    epoch: RwLock<u64>,
+    busy: fn() -> bool,
+    // Only recovery workers take this mutex. Never queue capture behind FFmpeg.
+    receipts: Mutex<Vec<CleanupReceipt>>,
+}
+
+struct CleanupReceipt {
+    token: String,
+    folder: PathBuf,
+    epoch: u64,
+    tracks: Vec<RecoveredTrack>,
+}
+
+struct RecoveredTrack {
+    name: &'static str,
+    files: Vec<PathBuf>,
+    inputs: Vec<[u8; 32]>,
+    output: [u8; 32],
+}
+
+fn fingerprint(path: &Path) -> Result<[u8; 32]> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(anyhow!("Expected a regular file at {}", path.display()));
     }
-    let track = output_path.file_stem().and_then(|n| n.to_str()).ok_or("Invalid track name")?;
-    let checkpoint_files = checkpoint_sequence(checkpoints_dir, track)?;
-    if checkpoint_files.is_empty() {
-        return Err(format!("No checkpoints found in {}", checkpoints_dir.display()));
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+fn track_files(folder: &Path, name: &str) -> Result<Option<Vec<PathBuf>>> {
+    let root = folder.join(".checkpoints");
+    if !root.try_exists()? {
+        return Ok(None);
     }
-    if let Some(expected) = expected_count {
-        if checkpoint_files.len() != expected as usize {
-            return Err(format!(
-                "{} has {} checkpoints; expected {expected} to match mixed audio; retaining source checkpoints",
-                checkpoints_dir.display(),
-                checkpoint_files.len()
-            ));
+    let mut dir = root.join(name);
+    if !dir.try_exists()? {
+        if name != "audio" {
+            return Ok(None);
         }
+        dir = root.clone(); // Legacy mixed tracks are flat.
+    }
+    if !root.symlink_metadata()?.is_dir() || !dir.symlink_metadata()?.is_dir() {
+        return Err(anyhow!("Invalid checkpoint directory {}", dir.display()));
+    }
+    checkpoint_sequence(&dir, name).map(Some).map_err(anyhow::Error::msg)
+}
+
+impl CheckpointRecovery {
+    const fn new(busy: fn() -> bool) -> Self {
+        Self { epoch: RwLock::const_new(0), busy, receipts: Mutex::new(Vec::new()) }
     }
 
-    merge_checkpoints(&checkpoint_files, output_path).map_err(|e| e.to_string())?;
-    std::fs::write(marker, b"ok")
-        .map_err(|e| format!("Failed to mark recovered track: {e}"))?;
-    Ok(checkpoint_files.len() as u32)
+    pub(super) async fn starting(&self) -> RwLockWriteGuard<'_, u64> {
+        let mut guard = self.epoch.write().await;
+        *guard += 1;
+        guard
+    }
+
+    pub(super) fn idle_epoch(&self) -> Option<u64> {
+        let epoch = self.epoch.try_read().ok()?;
+        (!(self.busy)()).then_some(*epoch)
+    }
+
+    fn idle(&self, expected: u64) -> Result<RwLockReadGuard<'_, u64>, String> {
+        self.epoch.try_read().ok()
+            .filter(|epoch| **epoch == expected && !(self.busy)())
+            .ok_or_else(|| RECOVERY_BUSY.to_string())
+    }
+
+    fn recover_track(
+        &self, folder: &Path, epoch: u64, name: &'static str, expected: Option<usize>,
+    ) -> Result<Option<RecoveredTrack>> {
+        drop(self.idle(epoch).map_err(anyhow::Error::msg)?);
+        let Some(files) = track_files(folder, name)? else { return Ok(None) };
+        if let Some(count) = expected {
+            if files.len() != count {
+                return Err(anyhow!("Found {} checkpoints; expected {count} to match mixed audio", files.len()));
+            }
+        } else if files.is_empty() {
+            return Ok(None);
+        }
+        let inputs = files.iter().map(|p| fingerprint(p)).collect::<Result<Vec<_>>>()?;
+        let destination = folder.join(format!("{name}.mp4"));
+        let staged = merge_checkpoints(&files, &destination)?;
+        let output = fingerprint(staged.path())?;
+        self.publish(epoch, staged, &destination)?;
+        Ok(Some(RecoveredTrack { name, files, inputs, output }))
+    }
+
+    fn publish(&self, epoch: u64, staged: tempfile::NamedTempFile, destination: &Path) -> Result<()> {
+        // Only the final rename competes with Start. If a whole recording ran
+        // during the mux, the old epoch is still invalid even though we're idle.
+        let _idle = self.idle(epoch).map_err(anyhow::Error::msg)?;
+        promote(staged, destination)
+    }
+
+    fn recover(&self, folder: PathBuf, epoch: u64) -> Result<AudioRecoveryStatus, String> {
+        let mut receipts = self.receipts.lock().map_err(|_| "Recovery worker failed")?;
+        drop(self.idle(epoch)?);
+        // Never trust a legacy .recovered marker, even if it's locked. Revoke
+        // the previous permission before *any* fallible step of the next attempt.
+        receipts.retain(|r| r.folder != folder && r.epoch == epoch);
+        let mixed = self.recover_track(&folder, epoch, "audio", None);
+        drop(self.idle(epoch)?);
+        let mixed = match mixed {
+            Ok(Some(track)) => track,
+            other => {
+                let (status, message) = match other {
+                    Err(error) => ("failed", error.to_string()),
+                    _ => ("none", "No audio checkpoints found".to_string()),
+                };
+                return Ok(AudioRecoveryStatus {
+                    status: status.to_string(),
+                    chunk_count: 0,
+                    estimated_duration_seconds: 0.0,
+                    audio_file_path: None,
+                    message,
+                    cleanup_token: None,
+                });
+            }
+        };
+        let count = mixed.files.len();
+        let mut tracks = vec![mixed];
+        let mut failures = Vec::new();
+        for name in ["mic", "system"] {
+            match self.recover_track(&folder, epoch, name, Some(count)) {
+                Ok(Some(source)) => tracks.push(source),
+                Ok(None) => {}
+                Err(error) => failures.push(format!("{name}: {error}")),
+            }
+        }
+        drop(self.idle(epoch)?);
+        let audio_file_path = Some(folder.join("audio.mp4").to_string_lossy().into_owned());
+        let (status, message, cleanup_token) = if failures.is_empty() {
+            let token = uuid::Uuid::new_v4().to_string();
+            // Bound receipts abandoned by a WebView reload. Eviction can only
+            // leave checkpoints on disk, never authorize another attempt.
+            if receipts.len() == 16 {
+                receipts.remove(0);
+            }
+            receipts.push(CleanupReceipt { token: token.clone(), folder, epoch, tracks });
+            ("success", format!("Recovered {count} audio chunks and available source tracks"), Some(token))
+        } else {
+            ("partial", format!("Recovered mixed audio; retained checkpoints ({})", failures.join("; ")), None)
+        };
+        Ok(AudioRecoveryStatus {
+            status: status.to_string(),
+            chunk_count: count as u32,
+            estimated_duration_seconds: count as f64 * 30.0,
+            audio_file_path,
+            message,
+            cleanup_token,
+        })
+    }
+
+    fn cleanup(&self, folder: &Path, token: &str) -> Result<(), String> {
+        let mut receipts = self.receipts.lock().map_err(|_| "Recovery worker failed")?;
+        let index = receipts.iter().position(|r| r.folder == folder && r.token == token)
+            .ok_or("Missing or expired recovery receipt")?;
+        let receipt = receipts.remove(index);
+        drop(self.idle(receipt.epoch)?);
+        // Verify the whole set before deleting even one mixed checkpoint.
+        for name in ["audio", "mic", "system"] {
+            let current = track_files(folder, name).map_err(|e| e.to_string())?;
+            let recovered = receipt.tracks.iter().find(|track| track.name == name);
+            if current.as_ref() != recovered.map(|t| &t.files) {
+                return Err(format!("The {name} checkpoint set changed; retaining checkpoints"));
+            }
+            if let Some(track) = recovered {
+                let output = folder.join(format!("{name}.mp4"));
+                if fingerprint(&output).map_err(|e| e.to_string())? != track.output {
+                    return Err(format!("{} changed; retaining checkpoints", output.display()));
+                }
+                for (path, hash) in track.files.iter().zip(&track.inputs) {
+                    if fingerprint(path).map_err(|e| e.to_string())? != *hash {
+                        return Err(format!("{} changed; retaining checkpoints", path.display()));
+                    }
+                }
+            }
+        }
+        // A new recording can interrupt cleanup between files. Never recursively
+        // remove a directory: a later or unrecognized file is not in the receipt.
+        for track in receipt.tracks.iter().rev() {
+            for path in &track.files {
+                let _idle = self.idle(receipt.epoch)?;
+                std::fs::remove_file(path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
+            }
+            let _idle = self.idle(receipt.epoch)?;
+            let _ = std::fs::remove_dir(folder.join(".checkpoints").join(track.name));
+        }
+        let _idle = self.idle(receipt.epoch)?;
+        let _ = std::fs::remove_dir(folder.join(".checkpoints"));
+        Ok(())
+    }
 }
 
 #[tauri::command]
 pub async fn recover_audio_from_checkpoints(
     meeting_folder: String,
-    _sample_rate: u32
+    recovery_epoch: u64,
 ) -> Result<AudioRecoveryStatus, String> {
-    info!("Starting audio recovery for folder: {}", meeting_folder);
-
-    let folder_path = PathBuf::from(&meeting_folder);
-    let checkpoints_root = folder_path.join(".checkpoints");
-    // New format stores each track in its own subfolder. Recover mixed playback
-    // exactly as legacy recovery did; mic/system remain optional diagnostics.
-    let checkpoints_dir = if checkpoints_root.join("audio").is_dir() {
-        checkpoints_root.join("audio")
-    } else {
-        checkpoints_root.clone()
-    };
-
-    if !checkpoints_dir.exists() {
-        info!("No checkpoints directory found at: {}", checkpoints_dir.display());
-        return Ok(AudioRecoveryStatus {
-            status: "none".to_string(),
-            chunk_count: 0,
-            estimated_duration_seconds: 0.0,
-            audio_file_path: None,
-            message: "No audio checkpoints found".to_string(),
-        });
-    }
-
-    let output_path = folder_path.join("audio.mp4");
-    let chunk_count = match recover_checkpoint_track(&checkpoints_dir, &output_path, None) {
-        Ok(count) => count,
-        Err(error) if error.starts_with("No checkpoints") => {
-            return Ok(AudioRecoveryStatus {
-                status: "none".to_string(),
-                chunk_count: 0,
-                estimated_duration_seconds: 0.0,
-                audio_file_path: None,
-                message: error,
-            });
-        }
-        Err(error) => {
-            error!("Mixed audio recovery failed: {error}");
-            return Ok(AudioRecoveryStatus {
-                status: "failed".to_string(),
-                chunk_count: 0,
-                estimated_duration_seconds: 0.0,
-                audio_file_path: None,
-                message: error,
-            });
-        }
-    };
-
-    let mut source_failures = Vec::new();
-    for track in ["mic", "system"] {
-        let track_dir = checkpoints_root.join(track);
-        if track_dir.is_dir() {
-            if let Err(error) = recover_checkpoint_track(
-                &track_dir,
-                &folder_path.join(format!("{track}.mp4")),
-                Some(chunk_count),
-            ) {
-                warn!("Could not recover {track} track: {error}");
-                source_failures.push(format!("{track}: {error}"));
-            }
-        }
-    }
-
-    let status = if source_failures.is_empty() { "success" } else { "partial" };
-    let message = if source_failures.is_empty() {
-        format!("Successfully recovered {chunk_count} audio chunks and available source tracks")
-    } else {
-        format!("Recovered mixed audio; source-track recovery failed ({})", source_failures.join("; "))
-    };
-    Ok(AudioRecoveryStatus {
-        status: status.to_string(),
-        chunk_count,
-        estimated_duration_seconds: chunk_count as f64 * 30.0,
-        audio_file_path: Some(output_path.to_string_lossy().into_owned()),
-        message,
-    })
+    drop(RECOVERY.idle(recovery_epoch)?);
+    tokio::task::spawn_blocking(move || RECOVERY.recover(meeting_folder.into(), recovery_epoch))
+        .await.map_err(|e| format!("Audio recovery worker failed: {e}"))?
 }
 
-/// Clean up checkpoint files after successful recording or recovery
-/// This command is called by the frontend after successful save to clean up checkpoint files
 #[tauri::command]
-pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
-    info!("Cleaning up checkpoints for folder: {}", meeting_folder);
-
-    let folder_path = PathBuf::from(&meeting_folder);
-    let checkpoints_root = folder_path.join(".checkpoints");
-
-    if checkpoints_root.exists() {
-        if checkpoints_root.join("audio").is_dir() {
-            // A failed mixed retry never visits the sources. Their markers may
-            // still describe an older attempt, even if their inputs changed.
-            if !checkpoints_root.join("audio/.recovered").is_file()
-                || !folder_path.join("audio.mp4").is_file()
-            {
-                return Ok(());
-            }
-            for track in ["audio", "mic", "system"] {
-                let track_dir = checkpoints_root.join(track);
-                if folder_path.join(format!("{track}.mp4")).is_file()
-                    && track_dir.join(".recovered").is_file()
-                {
-                    std::fs::remove_dir_all(&track_dir)
-                        .map_err(|e| format!("Failed to remove {}: {e}", track_dir.display()))?;
-                }
-            }
-            let _ = std::fs::remove_dir(&checkpoints_root);
-        } else if folder_path.join("audio.mp4").is_file() && checkpoints_root.join(".recovered").is_file() {
-            // A missing audio/ subfolder also occurs after a partial cleanup.
-            // A legacy flat-track marker authorizes only the mixed checkpoints,
-            // never recursive deletion of unrecovered mic/ or system/ data.
-            for (_, path) in numbered_checkpoints(&checkpoints_root, "audio")? {
-                std::fs::remove_file(&path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
-            }
-            std::fs::remove_file(checkpoints_root.join(".recovered")).map_err(|e| e.to_string())?;
-            let _ = std::fs::remove_dir(&checkpoints_root);
-        }
-        info!("Cleaned checkpoints for successfully recovered tracks");
-    } else {
-        info!("No checkpoints directory to clean up");
-    }
-
-    Ok(())
+pub async fn cleanup_checkpoints(meeting_folder: String, cleanup_token: String) -> Result<(), String> {
+    RECOVERY.idle_epoch().ok_or(RECOVERY_BUSY)?;
+    tokio::task::spawn_blocking(move || RECOVERY.cleanup(Path::new(&meeting_folder), &cleanup_token))
+        .await.map_err(|e| format!("Checkpoint cleanup worker failed: {e}"))?
 }
 
 /// Check if a meeting folder has audio checkpoint files
@@ -511,6 +596,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_encoder_does_not_publish_or_poison_the_next_numbered_checkpoint() {
+        let dir = tempdir().unwrap();
+        let mut saver = IncrementalAudioSaver::new(dir.path().to_owned(), 48000).unwrap();
+        let destination = saver.checkpoints_dir.join("audio_chunk_000.mp4");
+        let failed = stage_checkpoint(&destination, |pending| {
+            fs::write(pending, b"incomplete")?;
+            Err(anyhow!("encoder stopped"))
+        });
+        assert!(failed.is_err());
+        assert!(!destination.exists());
+        assert!(!has_audio_checkpoints(dir.path().to_str().unwrap().to_owned()).await.unwrap());
+        saver.add_chunk(AudioChunk {
+            data: vec![0.1; 4800],
+            sample_rate: 48000,
+            timestamp: 0.0,
+            chunk_id: 0,
+            device_type: DeviceType::Mixed,
+        }).unwrap();
+        saver.flush_pending_checkpoint().unwrap();
+        let original = fs::read(&destination).unwrap();
+        assert_eq!(&original[4..8], b"ftyp");
+        assert!(stage_checkpoint(&destination, |p| Ok(fs::write(p, b"later")?)).is_err());
+        assert_eq!(fs::read(destination).unwrap(), original);
+        assert!(saver.finalize().await.unwrap().is_file());
+    }
+
+    #[tokio::test]
     async fn failed_concat_keeps_the_final_file_and_checkpoints_for_retry() {
         let dir = tempdir().unwrap();
         let mut saver = three_checkpoints(dir.path());
@@ -544,8 +656,16 @@ mod tests {
         for (i, path) in chunks.iter().enumerate() {
             fs::copy(path, mic.join(format!("mic_chunk_{i:03}.mp4"))).unwrap();
         }
-        let recover = || recover_audio_from_checkpoints(folder.clone(), 48000);
-        assert_eq!(recover().await.unwrap().status, "success");
+        let recover = || recover_audio_from_checkpoints(folder.clone(), RECOVERY.idle_epoch().unwrap());
+        let first = recover().await.unwrap();
+        assert_eq!(first.status, "success");
+        let marker = saver.checkpoints_dir.join(".recovered");
+        fs::write(&marker, b"ok").unwrap();
+        #[cfg(windows)]
+        let locked = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(1).open(&marker).unwrap()
+        };
         let output = dir.path().join("audio.mp4");
         let previous = fs::read(&output).unwrap();
         let middle = fs::read(&chunks[1]).unwrap();
@@ -555,10 +675,14 @@ mod tests {
         assert_eq!(status.status, "failed", "{}", status.message);
         assert_eq!(status.chunk_count, 0);
         assert!(status.audio_file_path.is_none());
-        // Transcript recovery requests cleanup even when audio recovery failed.
-        cleanup_checkpoints(folder.clone()).await.unwrap();
+        assert!(status.cleanup_token.is_none());
+        #[cfg(windows)]
+        drop(locked);
+        assert!(marker.exists());
+        fs::write(&chunks[1], &middle).unwrap();
+        // Even restoring byte-identical inputs cannot revive an earlier success.
+        assert!(cleanup_checkpoints(folder.clone(), first.cleanup_token.unwrap()).await.is_err());
         assert_eq!(fs::read(&output).unwrap(), previous);
-        assert!(!saver.checkpoints_dir.join(".recovered").exists());
         assert!(chunks.iter().all(|path| path.is_file()));
         assert!(mic.join("mic_chunk_002.mp4").is_file());
 
@@ -573,8 +697,10 @@ mod tests {
         assert_eq!(status.status, "success", "{}", status.message);
         assert_eq!(status.chunk_count, 3);
         assert_eq!(fs::read(output).unwrap(), previous);
-        cleanup_checkpoints(folder).await.unwrap();
-        assert!(!dir.path().join(".checkpoints").exists());
+        cleanup_checkpoints(folder, status.cleanup_token.unwrap()).await.unwrap();
+        assert!(chunks.iter().all(|path| !path.exists()));
+        assert!(!mic.exists());
+        assert!(marker.is_file());
     }
 
     #[tokio::test]
@@ -590,12 +716,104 @@ mod tests {
         fs::copy(&chunks[2], mic.join("mic_chunk_002.mp4")).unwrap();
         let tail = fs::read(&chunks[2]).unwrap();
 
-        let status = recover_audio_from_checkpoints(folder.clone(), 48000).await.unwrap();
+        let recover = || recover_audio_from_checkpoints(folder.clone(), RECOVERY.idle_epoch().unwrap());
+        let status = recover().await.unwrap();
         assert_eq!(status.status, "partial", "{}", status.message);
         assert!(dir.path().join("audio.mp4").is_file());
         assert!(!dir.path().join("mic.mp4").exists());
-        cleanup_checkpoints(folder).await.unwrap();
+        assert!(status.cleanup_token.is_none());
+        assert!(cleanup_checkpoints(folder.clone(), "ok".into()).await.is_err());
         assert_eq!(fs::read(mic.join("mic_chunk_002.mp4")).unwrap(), tail);
+        assert!(chunks.iter().all(|p| p.is_file()));
+        fs::copy(&chunks[1], mic.join("mic_chunk_001.mp4")).unwrap();
+        let status = recover().await.unwrap();
+        assert_eq!(status.status, "success");
+        assert!(dir.path().join("mic.mp4").is_file());
+        cleanup_checkpoints(folder, status.cleanup_token.unwrap()).await.unwrap();
+        assert!(!dir.path().join(".checkpoints").exists());
+    }
+
+    #[test]
+    fn cleanup_requires_one_success_for_the_unchanged_folder_inputs_and_outputs() {
+        let recovery = CheckpointRecovery::new(|| false);
+        let dir = tempdir().unwrap();
+        let folder = dir.path();
+        let epoch = recovery.idle_epoch().unwrap();
+        let recover = || recovery.recover(folder.to_owned(), epoch).unwrap();
+        let empty = recover();
+        assert_eq!(empty.status, "none");
+        assert!(empty.cleanup_token.is_none());
+        let saver = three_checkpoints(folder);
+        let files = checkpoint_sequence(&saver.checkpoints_dir, "audio").unwrap();
+        let token = || recover().cleanup_token.unwrap();
+        let first = token();
+        let second = token();
+        assert!(recovery.cleanup(folder, &first).is_err());
+        assert!(recovery.cleanup(saver.checkpoints_dir.as_path(), &second).is_err());
+        let later = saver.checkpoints_dir.join("audio_chunk_003.mp4");
+        fs::copy(&files[0], &later).unwrap();
+        assert!(recovery.cleanup(folder, &second).is_err());
+        assert!(later.exists());
+        fs::remove_file(later).unwrap();
+        assert!(recovery.cleanup(folder, &second).is_err());
+
+        for path in [&files[2], &folder.join("audio.mp4")] {
+            let receipt = token();
+            let original = fs::read(path).unwrap();
+            let mut changed = original.clone();
+            changed[0] ^= 1;
+            fs::write(path, changed).unwrap();
+            assert!(recovery.cleanup(folder, &receipt).is_err());
+            assert!(files.iter().all(|p| p.is_file()));
+            fs::write(path, original).unwrap();
+        }
+        let receipt = token();
+        let unrelated = saver.checkpoints_dir.join("unrecognized.mp4");
+        fs::write(&unrelated, b"later work").unwrap();
+        recovery.cleanup(folder, &receipt).unwrap();
+        assert!(files.iter().all(|p| !p.exists()));
+        assert_eq!(fs::read(unrelated).unwrap(), b"later work");
+        assert!(recovery.cleanup(folder, &receipt).is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_retires_staged_publication_and_cleanup_even_after_returning_idle() {
+        let recovery = CheckpointRecovery::new(|| false);
+        let dir = tempdir().unwrap();
+        let folder = dir.path();
+        let saver = three_checkpoints(folder);
+        let files = checkpoint_sequence(&saver.checkpoints_dir, "audio").unwrap();
+        let output = folder.join("audio.mp4");
+        let epoch = recovery.idle_epoch().unwrap();
+        let receipt = recovery.recover(folder.to_owned(), epoch).unwrap().cleanup_token.unwrap();
+        let staged = merge_checkpoints(&files, &output).unwrap();
+        let starting = recovery.starting().await;
+        assert_eq!(recovery.idle_epoch(), None);
+        assert!(recovery.recover(folder.to_owned(), epoch).is_err());
+        fs::write(&output, b"new session").unwrap();
+        drop(starting);
+        assert_ne!(recovery.idle_epoch(), Some(epoch));
+        assert!(recovery.publish(epoch, staged, &output).is_err());
+        assert_eq!(fs::read(output).unwrap(), b"new session");
+        assert!(recovery.cleanup(folder, &receipt).is_err());
+        assert!(files.iter().all(|p| p.is_file()));
+    }
+
+    #[test]
+    fn busy_native_owner_blocks_recovery_and_cleanup() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let recovery = CheckpointRecovery::new(|| BUSY.load(Ordering::SeqCst));
+        let dir = tempdir().unwrap();
+        let folder = dir.path();
+        let saver = three_checkpoints(folder);
+        let epoch = recovery.idle_epoch().unwrap();
+        let receipt = recovery.recover(folder.to_owned(), epoch).unwrap().cleanup_token.unwrap();
+        BUSY.store(true, Ordering::SeqCst);
+        assert_eq!(recovery.idle_epoch(), None);
+        assert_eq!(recovery.recover(folder.to_owned(), epoch).unwrap_err(), RECOVERY_BUSY);
+        assert_eq!(recovery.cleanup(folder, &receipt).unwrap_err(), RECOVERY_BUSY);
+        assert_eq!(checkpoint_sequence(&saver.checkpoints_dir, "audio").unwrap().len(), 3);
     }
 
     #[test]
@@ -624,17 +842,17 @@ mod tests {
             std::fs::copy(&checkpoint, root.join("system").join(name)).unwrap();
         }
         let folder = folder.to_str().unwrap().to_owned();
-        let status = recover_audio_from_checkpoints(folder.clone(), 48000).await.unwrap();
+        let status = recover_audio_from_checkpoints(folder.clone(), RECOVERY.idle_epoch().unwrap()).await.unwrap();
         assert_eq!(status.status, "partial", "{}", status.message);
         assert_eq!(status.chunk_count, 1);
         let bytes = std::fs::read(status.audio_file_path.unwrap()).unwrap();
         assert_eq!(&bytes[4..8], b"ftyp");
-        cleanup_checkpoints(folder.clone()).await.unwrap();
-        cleanup_checkpoints(folder).await.unwrap();
-        assert!(!checkpoint.exists());
+        assert!(status.cleanup_token.is_none());
+        assert!(cleanup_checkpoints(folder, "ok".into()).await.is_err());
+        assert!(checkpoint.exists());
         assert_eq!(std::fs::read(failed_source).unwrap(), b"incomplete checkpoint");
         assert!(root.join("system/system_chunk_001.mp4").is_file());
-        assert!(!root.join("system/.recovered").exists());
+        assert!(root.join("system/.recovered").exists());
     }
 
     #[test]

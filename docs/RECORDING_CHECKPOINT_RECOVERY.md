@@ -6,8 +6,8 @@ report a demux error but **exit zero**. The output was playable: 48 packets,
 1.021333 seconds, just the first checkpoint. `IncrementalAudioSaver::finalize`
 returned success and deleted all three inputs. `recover_audio_from_checkpoints`
 reported three recovered chunks and wrote `.recovered`; `cleanup_checkpoints`
-then deleted the intact tail. The frontend requests cleanup after saving the
-transcript even if audio recovery fails.
+then deleted the intact tail. The old frontend requested cleanup after saving
+the transcript even if audio recovery failed.
 
 There was a second loss on an actual mixed-track error. With a directory
 blocking `audio.mp4` during Stop, the mixed checkpoint survived, but dropping
@@ -23,16 +23,44 @@ and retrying recovered only the mix (`partial`).
   successful finalization and cleanup. The prior destination stays in place
   until promotion. `-xerror` also fails on normal AAC boundary timestamp
   warnings, so the check uses `-loglevel error -nostats` instead.
+- The encoder writes to an unnumbered `.encoding` sibling. Only a nonempty,
+  synced result can take the numbered name, without replacing an existing
+  chunk. A failed encode leaves the buffer available for the next flush;
+  crash debris is ignored. This adds a file sync per checkpoint on the saver.
 - Recovery accepts both legacy flat and per-track folders. A sequence must
   start at zero and have no missing or duplicate indices. Removing a damaged
   middle file and retrying would otherwise shift the remaining audio earlier.
   Source counts must still agree with the mix. A mixed failure returns `failed`
-  and cannot authorize cleanup through stale source markers; a failed source
-  returns `partial` with its own checkpoints retained.
+  and cannot authorize cleanup; a failed source returns `partial` with
+  **all** checkpoints retained, including the mix needed for the next attempt.
 - `audio/recording_saver.rs` persists the final transcript after the ASR drain,
   before waiting for the audio task. Once audio drains, it attempts all three
   pending checkpoints **before** the first mux. The microphone and system
   tails keep their original track names and order for a retry.
+
+## Native recovery authorization
+
+At `0daec06`, a locked `.recovered` prevented resetting the marker. Releasing
+the lock after a failed retry let cleanup delete a later numbered chunk.
+Markers are now ignored. A successful `recover_audio_from_checkpoints` returns
+a process-local `cleanup_token`; `cleanup_checkpoints` requires that token
+and the same folder. A retry revokes the previous receipt before reading files.
+Only the last 16 outstanding successes are retained. Cleanup consumes the
+receipt, checks the complete input list and SHA-256 hashes of inputs and
+published outputs, then removes only those numbered files and empty folders.
+Missing, stale, partial and failed results cannot request deletion. Receipt
+loss or a failed check leaves the originals on disk.
+
+Both Start paths in `audio/recording_commands.rs` advance and exclusively
+hold the recovery epoch through startup. `get_recording_state.recovery_epoch`
+is null during startup, recording (including pause) and Stop: `recording_busy`
+still covers the detached manager. Recovery requires the scan's `recoveryEpoch`
+instead of the old unused sample rate. Recovery and cleanup serialize on a
+blocking worker, independent of capture. Only a guarded rename or individual
+removal can briefly delay a Start. No hashing or FFmpeg work holds that guard.
+A Start, even one that has finished before the next check, rejects subsequent
+publication and deletion by older jobs. This protects against the native
+recorder and other recovery commands, not arbitrary external filesystem races.
 
 ## Stop persistence follow-up
 
@@ -63,13 +91,19 @@ failed retry, a missing index, source-only corruption, blocked promotion and
 recovery after the original inputs or destination were restored. The existing
 legacy, long-name ordering, two-checkpoint and empty-recording tests also ran.
 
-**15 passed**: 11 in-tree tests and four isolated replays. The original
+**25 passed**: 18 in-tree tests and seven isolated replays. The original
 three-chunk case and a half-truncated middle MP4 now fail without publishing
 a prefix. After restoring the fixture, FFprobe found 144 packets (3.021333
 seconds): every packet's SHA-256 matched its input in sequence, and PTS, DTS
 and duration matched the intact pre-change concat command. The blocked Stop
 still returned an error and emitted no success event. Removing the obstruction
 then recovered all three tracks, each matching its own distinct 48 packets.
+The follow-up also exercised the locked-marker reproduction, replacement and
+addition of inputs, output mutation, repaired-source retry, replayed receipts,
+encoder interruption and a Start between mux and publication. The harness
+extracted the native busy flags and `recording_busy` to check both commands
+during active capture, overlapping Stop and detached Stop. These were simulated
+state transitions, not hardware sessions or a full command-layer build.
 
 For the integrated native tests with the normal Windows build prerequisites
 and frontend export, use these filters from the repository root:
@@ -83,7 +117,9 @@ This is a mux and recovery check. It cannot reconstruct missing samples or
 infer a missing final chunk with no later index. FFmpeg stream copy is not a
 decode or bit-integrity check; damage that yields only warnings can pass.
 Checkpoint writes still require an available encoder and writable disk.
-The recovery command still needs mixed checkpoints, so retaining failed
-source files alone after partial cleanup does not give a source-only retry.
+Pre-mux flush protects source tails from a hung concat. The synchronous
+raw encoder can still stall before that point; there is no new child-process
+watchdog. Recovery adds sequential reads for hashing, and an interrupted
+cleanup can leave a subset of verified inputs beside the completed outputs.
 No physical capture, speech models, desktop WebView, installer or release was
 qualified in this isolated run.

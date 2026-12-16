@@ -351,6 +351,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
+    // Invalidate recovery before any startup work, including failed starts.
+    let _recovery = super::incremental_saver::RECOVERY.starting().await;
     // Drop before releasing the lifecycle lock, including validation failures.
     let _tray_start = crate::tray::recording_starting(&app);
     let runtime_diagnostic = Span::start(Stage::RuntimeCheck);
@@ -620,6 +622,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
+    let _recovery = super::incremental_saver::RECOVERY.starting().await;
     let _tray_start = crate::tray::recording_starting(&app);
     let runtime_diagnostic = Span::start(Stage::RuntimeCheck);
     let runtime_result = crate::onnx_runtime::ensure_available();
@@ -1233,10 +1236,7 @@ async fn stop_recording_impl<R: Runtime>(
                 None
             }
             Ok(Err(e)) => {
-                warn!(
-                    "âš ï¸ Error during recording cleanup (transcripts preserved): {}",
-                    e
-                );
+                warn!("Recording save failed: {e}");
                 Some(e.to_string())
             }
             Err(_) => {
@@ -1288,7 +1288,7 @@ async fn stop_recording_impl<R: Runtime>(
         serde_json::json!({
             "stage": "complete",
             "message": if audio_save_error.is_some() {
-                "Recording stopped, but audio finalization reported an error"
+                "Recording stopped, but saving reported an error"
             } else {
                 "Recording stopped successfully"
             },
@@ -1526,11 +1526,13 @@ pub async fn set_system_audio_muted<R: Runtime>(
 /// Get detailed recording state
 #[tauri::command]
 pub async fn get_recording_state() -> serde_json::Value {
+    let recovery_epoch = super::incremental_saver::RECOVERY.idle_epoch();
     let is_recording = IS_RECORDING.load(Ordering::SeqCst);
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 
     if let Some(manager) = manager_guard.as_ref() {
         serde_json::json!({
+            "recovery_epoch": recovery_epoch,
             "is_recording": is_recording,
             "is_paused": manager.is_paused(),
             "is_microphone_muted": manager.get_state().is_microphone_muted(),
@@ -1543,6 +1545,7 @@ pub async fn get_recording_state() -> serde_json::Value {
         })
     } else {
         serde_json::json!({
+            "recovery_epoch": recovery_epoch,
             "is_recording": is_recording,
             "is_paused": false,
             "is_microphone_muted": false,

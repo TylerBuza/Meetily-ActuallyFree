@@ -592,7 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_mixed_publication_preserves_pending_sources_for_recovery() {
-        use super::super::incremental_saver::recover_audio_from_checkpoints;
+        use super::super::incremental_saver::{recover_audio_from_checkpoints, RECOVERY};
         use super::super::recording_state::DeviceType;
         use std::fs;
 
@@ -646,7 +646,7 @@ mod tests {
         }
 
         fs::rename(destination, folder.join("obstruction")).unwrap();
-        let status = recover_audio_from_checkpoints(folder.to_str().unwrap().to_owned(), 48000)
+        let status = recover_audio_from_checkpoints(folder.to_str().unwrap().to_owned(), RECOVERY.idle_epoch().unwrap())
             .await
             .unwrap();
         assert_eq!(status.status, "success", "{}", status.message);
