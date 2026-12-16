@@ -61,6 +61,10 @@ async fn start_live_diarization<R: Runtime>(app: &AppHandle<R>) {
 static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 static IS_STOPPING: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn is_stopping() -> bool {
+    IS_STOPPING.load(Ordering::SeqCst)
+}
+
 struct StopGuard;
 
 impl Drop for StopGuard {
