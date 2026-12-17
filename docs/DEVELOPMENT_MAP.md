@@ -234,6 +234,23 @@ saves the **post-call** default; it must not replace the live Parakeet selection
 See [Whisper transcription language](WHISPER_LANGUAGE.md) for the shared Whisper
 preference, recording lock and startup synchronization.
 
+### Switching a resident transcription model
+
+Import and retranscription use `audio/common.rs`'s batch lease, but direct
+load commands also reach `whisper_engine/whisper_engine.rs` and
+`parakeet_engine/parakeet_engine.rs`. Each engine serializes load/unload
+independently. `load_model` snapshots the name before clearing the old model:
+holding a name read guard through the clear would deadlock its name write
+and block readiness behind the inference lock. A same-name hit requires
+a resident object. Clear and publication take the inference writer, then
+the name writer, before changing either field. A failed replacement leaves
+both empty; an unavailable catalog entry is rejected before clearing.
+
+Native test filter `model_switch_releases_` covers cancellation while waiting
+for inference, retry with a vanished temporary path, readiness, and stale-name
+retry in both engines. These tests seed names and hold inference guards; they
+do not initialize real models or qualify hardware or a reported freeze.
+
 ## 4. Optional download ownership and UI synchronization
 
 ### October integration interfaces

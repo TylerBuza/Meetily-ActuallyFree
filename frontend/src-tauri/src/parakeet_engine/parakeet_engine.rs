@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -123,6 +123,8 @@ impl From<std::io::Error> for ParakeetEngineError {
 
 pub struct ParakeetEngine {
     models_dir: PathBuf,
+    // Direct loads can bypass the batch lease. Serialize snapshot through publication.
+    model_transition: Mutex<()>,
     current_model: Arc<RwLock<Option<ParakeetModel>>>,
     current_model_name: Arc<RwLock<Option<String>>>,
     pub(crate) available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -206,6 +208,7 @@ impl ParakeetEngine {
 
         Ok(Self {
             models_dir,
+            model_transition: Mutex::new(()),
             current_model: Arc::new(RwLock::new(None)),
             current_model_name: Arc::new(RwLock::new(None)),
             available_models: Arc::new(RwLock::new(HashMap::new())),
@@ -400,6 +403,7 @@ impl ParakeetEngine {
 
     /// Load a Parakeet model
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
+        let _transition = self.model_transition.lock().await;
         let models = self.available_models.read().await;
         let model_info = models
             .get(model_name)
@@ -407,9 +411,10 @@ impl ParakeetEngine {
 
         match model_info.status {
             ModelStatus::Available => {
-                // Check if this model is already loaded
-                if let Some(current_model) = self.current_model_name.read().await.as_ref() {
-                    if current_model == model_name {
+                // Snapshot the name: clearing the model needs the same lock for writing.
+                let current = self.get_current_model().await;
+                if let Some(current_model) = current {
+                    if current_model == model_name && self.is_model_loaded().await {
                         log::info!(
                             "Parakeet model {} is already loaded, skipping reload",
                             model_name
@@ -423,19 +428,29 @@ impl ParakeetEngine {
                         current_model,
                         model_name
                     );
-                    self.unload_model().await;
+                    self.clear_model().await;
                 }
 
                 log::info!("Loading Parakeet model: {}", model_name);
+                if !model_info.path.is_dir() {
+                    return Err(anyhow!(
+                        "Failed to load Parakeet model {}: model directory unavailable",
+                        model_name
+                    ));
+                }
 
                 // Load model based on quantization type
                 let quantized = model_info.quantization == QuantizationType::Int8;
                 let model = ParakeetModel::new(&model_info.path, quantized)
                     .map_err(|e| anyhow!("Failed to load Parakeet model {}: {}", model_name, e))?;
 
-                // Update current model and model name
-                *self.current_model.write().await = Some(model);
-                *self.current_model_name.write().await = Some(model_name.to_string());
+                // Acquire both guards before mutating so cancellation cannot split the pair.
+                {
+                    let mut resident = self.current_model.write().await;
+                    let mut name = self.current_model_name.write().await;
+                    *resident = Some(model);
+                    *name = Some(model_name.to_string());
+                }
 
                 log::info!(
                     "Successfully loaded Parakeet model: {} ({})",
@@ -461,14 +476,19 @@ impl ParakeetEngine {
 
     /// Unload the current model
     pub async fn unload_model(&self) -> bool {
+        let _transition = self.model_transition.lock().await;
+        self.clear_model().await
+    }
+
+    // Caller owns model_transition. Wait for inference before dropping the model.
+    async fn clear_model(&self) -> bool {
         let mut model_guard = self.current_model.write().await;
+        let mut model_name_guard = self.current_model_name.write().await;
         let unloaded = model_guard.take().is_some();
+        model_name_guard.take();
         if unloaded {
             log::info!("Parakeet model unloaded");
         }
-
-        let mut model_name_guard = self.current_model_name.write().await;
-        model_name_guard.take();
 
         unloaded
     }
@@ -1024,6 +1044,41 @@ impl ParakeetEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_switch_releases_parakeet_before_failed_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ParakeetEngine::new_with_models_dir(Some(dir.path().into())).unwrap();
+        let target = engine.discover_models().await.unwrap().remove(0).name;
+        // Simulate a directory disappearing after discovery, without an ONNX session.
+        engine.available_models.write().await.get_mut(&target).unwrap().status =
+            ModelStatus::Available;
+        *engine.current_model_name.write().await = Some("resident".into());
+
+        timeout(Duration::from_secs(2), async {
+            let inference = engine.current_model.write().await;
+            // Poll once, then cancel the switch while it is waiting for inference.
+            tokio::select! {
+                biased;
+                result = engine.load_model(&target) => panic!("replaced during inference: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(inference);
+            assert_eq!(engine.get_current_model().await.as_deref(), Some("resident"));
+            let err = engine.load_model(&target).await.unwrap_err();
+            assert!(err.to_string().contains("model directory unavailable"), "{err}");
+            assert_eq!(engine.get_current_model().await, None);
+            assert!(!engine.is_model_loaded().await);
+
+            // A stale name alone must not satisfy a same-name retry.
+            *engine.current_model_name.write().await = Some(target.clone());
+            assert!(engine.load_model(&target).await.is_err());
+            assert_eq!(engine.get_current_model().await, None);
+            assert!(!engine.unload_model().await);
+        })
+        .await
+        .expect("Parakeet model switch or readiness stalled");
+    }
 
     #[tokio::test]
     async fn early_download_failure_releases_ownership() {
