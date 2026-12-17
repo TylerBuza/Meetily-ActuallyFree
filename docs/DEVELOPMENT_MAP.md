@@ -479,6 +479,16 @@ tests passed. The full native build hit MSBuild's path length limit in
 `whisper-rs-sys`; repeat in a short build path before release. This does not
 qualify real hardware, model inference, installed WebView or the reported exits.
 
+Follow-up: a Windows harness denied replacement of `session.json` after pending
+report creation, then exited the child without cleanup. Retrying now exports
+the identical diagnostics; a clean exit plus dismissal leaves no new report.
+`UpdateDialog` can prepare a restart during recording. A synthetic call to
+prepare and resume, followed by another live worker transition and abrupt
+exit, exported `speaker_lookup` on the new clock. Both retry and resume ZIPs
+lacked diagnostics before the fix. All 19 focused harness tests passed, using
+temporary paths and synthetic metadata, without installing an update. A hard
+exit while crash reporting is deliberately suspended remains undetected.
+
 ### Home meeting library
 
 `components/Sidebar/index.tsx` renders the text-only **Meetily · Actually Free**

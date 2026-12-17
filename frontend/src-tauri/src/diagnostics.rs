@@ -109,44 +109,81 @@ impl LiveState {
     }
 }
 
+// An update can suspend the journal without stopping ASR. Keep just the live
+// slot process-scoped; event queues and disk writers still belong to a session.
+struct LiveSlot {
+    started: Instant,
+    state: Option<LiveState>,
+}
+
+impl Default for LiveSlot {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            state: None,
+        }
+    }
+}
+
+impl LiveSlot {
+    fn resume(&mut self, started: Instant) {
+        self.started = started;
+        // A still-running phase was already present at the new clock origin.
+        // Never mix results from the old clock into the replacement journal.
+        self.state = self.state.and_then(|state| {
+            (!matches!(state.phase, LivePhase::Finished | LivePhase::Interrupted)).then_some(
+                LiveState {
+                    phase_since_ms: 0,
+                    last_success_ms: None,
+                    last_error: None,
+                    last_error_ms: None,
+                    ..state
+                },
+            )
+        });
+    }
+}
+
+fn live_slot() -> Arc<Mutex<LiveSlot>> {
+    static LIVE: OnceLock<Arc<Mutex<LiveSlot>>> = OnceLock::new();
+    LIVE.get_or_init(Default::default).clone()
+}
+
 // The serial live ASR worker publishes only its latest state. Sending spans per
 // turn would evict recording startup and cause an fsync for each transition.
 pub(crate) struct LiveWorker {
-    recorder: Option<Recorder>,
+    live: Arc<Mutex<LiveSlot>>,
     id: u64,
 }
 
 impl LiveWorker {
     pub(crate) fn start(engine: LiveEngine) -> Self {
-        Self::new(engine, current_recorder())
+        Self::new(engine, live_slot())
     }
 
-    fn new(engine: LiveEngine, recorder: Option<Recorder>) -> Self {
+    fn new(engine: LiveEngine, live: Arc<Mutex<LiveSlot>>) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if let Some(recorder) = &recorder {
-            if let Ok(mut slot) = recorder.live.lock() {
-                *slot = Some(LiveState {
-                    operation_id: id,
-                    engine,
-                    phase: LivePhase::ModelCheck,
-                    phase_since_ms: millis(recorder.started.elapsed()),
-                    last_success_ms: None,
-                    last_error: None,
-                    last_error_ms: None,
-                });
-            }
+        if let Ok(mut slot) = live.lock() {
+            slot.state = Some(LiveState {
+                operation_id: id,
+                engine,
+                phase: LivePhase::ModelCheck,
+                phase_since_ms: millis(slot.started.elapsed()),
+                last_success_ms: None,
+                last_error: None,
+                last_error_ms: None,
+            });
         }
-        Self { recorder, id }
+        Self { live, id }
     }
 
     fn update(&self, change: impl FnOnce(&mut LiveState, u64)) {
-        if let Some(recorder) = &self.recorder {
-            // Only fixed-size state is touched under this lock, never disk or
-            // capture. A late cancellation cannot overwrite a newer worker.
-            if let Ok(mut slot) = recorder.live.lock() {
-                if let Some(state) = slot.as_mut().filter(|s| s.operation_id == self.id) {
-                    change(state, millis(recorder.started.elapsed()));
-                }
+        // Only fixed-size state is touched under this lock, never disk or
+        // capture. A late cancellation cannot overwrite a newer worker.
+        if let Ok(mut slot) = self.live.lock() {
+            let now = millis(slot.started.elapsed());
+            if let Some(state) = slot.state.as_mut().filter(|s| s.operation_id == self.id) {
+                change(state, now);
             }
         }
     }
@@ -239,7 +276,6 @@ impl Snapshot {
 
 #[derive(Clone)]
 struct Recorder {
-    live: Arc<Mutex<Option<LiveState>>>,
     sender: mpsc::SyncSender<Event>,
     started: Instant,
     dropped: Arc<AtomicU64>,
@@ -341,7 +377,7 @@ fn path(root: &Path, session_id: &str) -> PathBuf {
 }
 
 pub(crate) fn start(root: &Path, session_id: &str) {
-    match new_recorder(root, session_id) {
+    match new_recorder(root, session_id, live_slot()) {
         Ok(recorder) => {
             if let Ok(mut holder) = RECORDER.get_or_init(|| Mutex::new(None)).lock() {
                 *holder = Some(recorder);
@@ -351,17 +387,22 @@ pub(crate) fn start(root: &Path, session_id: &str) {
     }
 }
 
-fn new_recorder(root: &Path, session_id: &str) -> std::io::Result<Recorder> {
+fn new_recorder(
+    root: &Path,
+    session_id: &str,
+    live: Arc<Mutex<LiveSlot>>,
+) -> std::io::Result<Recorder> {
     let (sender, receiver) = mpsc::sync_channel(LIMIT);
     let recorder = Recorder {
-        live: Default::default(),
         sender,
         started: Instant::now(),
         dropped: Arc::new(AtomicU64::new(0)),
         shutdown: Arc::new(AtomicBool::new(false)),
     };
     let started = recorder.started;
-    let live = recorder.live.clone();
+    if let Ok(mut slot) = live.lock() {
+        slot.resume(started);
+    }
     let dropped = recorder.dropped.clone();
     let shutdown = recorder.shutdown.clone();
     let destination = path(root, session_id);
@@ -376,7 +417,7 @@ fn new_recorder(root: &Path, session_id: &str) -> std::io::Result<Recorder> {
                     let _ = std::fs::remove_file(&destination);
                     break;
                 }
-                let sample = live.lock().ok().and_then(|slot| *slot);
+                let sample = live.lock().ok().and_then(|slot| slot.state);
                 match message {
                     Ok(event) => snapshot.accept(event),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -420,10 +461,6 @@ pub(crate) fn recover(root: &Path, session_id: &str) -> Option<Snapshot> {
     }
     let snapshot: Snapshot = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     (snapshot.events.len() <= LIMIT && snapshot.active.len() <= ACTIVE_LIMIT).then_some(snapshot)
-}
-
-pub(crate) fn remove(root: &Path, session_id: &str) {
-    let _ = std::fs::remove_file(path(root, session_id));
 }
 
 pub(crate) fn prune(root: &Path) {
@@ -497,7 +534,6 @@ mod tests {
     fn full_queue_does_not_block_and_counts_loss() {
         let (sender, _receiver) = mpsc::sync_channel(1);
         let recorder = Recorder {
-            live: Default::default(),
             sender,
             started: Instant::now(),
             dropped: Arc::new(AtomicU64::new(0)),
@@ -522,9 +558,10 @@ mod tests {
     #[test]
     fn live_state_is_sampled_without_filling_the_ring_or_crossing_workers() {
         let root = tempfile::tempdir().unwrap();
-        let recorder = new_recorder(root.path(), "live").unwrap();
-        let old = LiveWorker::new(LiveEngine::Whisper, Some(recorder.clone()));
-        let worker = LiveWorker::new(LiveEngine::Parakeet, Some(recorder.clone()));
+        let live = Arc::new(Mutex::new(LiveSlot::default()));
+        let recorder = new_recorder(root.path(), "live", live.clone()).unwrap();
+        let old = LiveWorker::new(LiveEngine::Whisper, live.clone());
+        let worker = LiveWorker::new(LiveEngine::Parakeet, live.clone());
         for _ in 0..500 {
             worker.enter(LivePhase::Transcribing);
             worker.result(Ok(()));
@@ -554,9 +591,9 @@ mod tests {
                     .is_some_and(|l| l.phase == LivePhase::Finished)
             })
         });
-        let cancelled = LiveWorker::new(LiveEngine::Whisper, Some(recorder.clone()));
+        let cancelled = LiveWorker::new(LiveEngine::Whisper, live.clone());
         drop(cancelled);
-        let state = recorder.live.lock().unwrap().unwrap();
+        let state = live.lock().unwrap().state.unwrap();
         assert_eq!(state.phase, LivePhase::Interrupted);
         assert_eq!(state.last_error, None);
         recorder.shutdown.store(true, Ordering::Release);
@@ -565,12 +602,63 @@ mod tests {
     }
 
     #[test]
+    fn resumed_journal_tracks_active_worker_only_and_resets_relative_times() {
+        let root = tempfile::tempdir().unwrap();
+        let live = Arc::new(Mutex::new(LiveSlot::default()));
+        let old = new_recorder(root.path(), "old", live.clone()).unwrap();
+        let worker = LiveWorker::new(LiveEngine::Whisper, live.clone());
+        worker.result(Err(LiveError::EngineFailed));
+        worker.result(Ok(()));
+        worker.enter(LivePhase::Transcribing);
+        old.shutdown.store(true, Ordering::Release);
+        old.send(event(1, Outcome::Completed, 0));
+        let resumed = new_recorder(root.path(), "resumed", live.clone()).unwrap();
+        // Even a stalled call with no further transitions is still observable.
+        until(|| {
+            recover(root.path(), "resumed").is_some_and(|s| {
+                s.live_transcription.is_some_and(|l| {
+                    l.phase == LivePhase::Transcribing
+                        && l.phase_since_ms == 0
+                        && l.last_success_ms.is_none()
+                        && l.last_error.is_none()
+                        && l.last_error_ms.is_none()
+                })
+            })
+        });
+        worker.result(Ok(()));
+        worker.enter(LivePhase::WaitingForInput);
+        until(|| {
+            recover(root.path(), "resumed").is_some_and(|s| {
+                s.live_transcription.is_some_and(|l| {
+                    l.phase == LivePhase::WaitingForInput
+                        && l.last_success_ms
+                            .is_some_and(|t| t > 0 && t <= s.elapsed_ms)
+                })
+            })
+        });
+        let next = LiveWorker::new(LiveEngine::Parakeet, live.clone());
+        worker.result(Err(LiveError::ModelNotLoaded));
+        drop(worker);
+        let state = live.lock().unwrap().state.unwrap();
+        assert_eq!(state.engine, LiveEngine::Parakeet);
+        assert_eq!(state.phase, LivePhase::ModelCheck);
+        assert!(state.last_error.is_none());
+        next.enter(LivePhase::Finished);
+        drop(next);
+        resumed.shutdown.store(true, Ordering::Release);
+        resumed.send(event(1, Outcome::Completed, 0));
+        until(|| !path(root.path(), "resumed").exists());
+        let _another = new_recorder(root.path(), "another", live.clone()).unwrap();
+        assert!(live.lock().unwrap().state.is_none());
+    }
+
+    #[test]
     fn worker_persists_unfinished_work_and_clean_stop_removes_only_its_session() {
         let root = tempfile::tempdir().unwrap();
-        let old = new_recorder(root.path(), "old").unwrap();
+        let old = new_recorder(root.path(), "old", Default::default()).unwrap();
         old.send(event(1, Outcome::Started, 0));
         until(|| recover(root.path(), "old").is_some_and(|s| s.active.len() == 1));
-        let current = new_recorder(root.path(), "current").unwrap();
+        let current = new_recorder(root.path(), "current", Default::default()).unwrap();
         current.send(event(2, Outcome::Started, 0));
         old.shutdown.store(true, Ordering::Release);
         old.send(event(1, Outcome::Completed, 20));
@@ -585,7 +673,6 @@ mod tests {
     fn span_outcomes_do_not_capture_result_payloads() {
         let (sender, receiver) = mpsc::sync_channel(8);
         let recorder = Recorder {
-            live: Default::default(),
             sender,
             started: Instant::now(),
             dropped: Arc::new(AtomicU64::new(0)),
