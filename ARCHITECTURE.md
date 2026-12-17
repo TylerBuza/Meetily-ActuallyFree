@@ -293,6 +293,18 @@ and old journals are pruned. Export uses that frozen report, never the next sess
 Legacy schema-1 pending reports remain readable. No frontend IPC payload, raw error,
 model filename or device label is accepted by the journal.
 
+Between Start and Stop, `audio/transcription/worker.rs` tracks engine acquisition
+as `live_transcription_init`. The serial worker publishes a single optional
+`diagnostics.liveTranscription` snapshot: worker operation ID, engine family,
+phase, phase start, last successful chunk call and last error time/category.
+`elapsedMs - phaseSinceMs` measures time in that phase at the last sample,
+not time to crash. All times use the same session-relative clock. The engine
+family is distinct from the selected app backend and does not prove GPU use.
+The journal copies the latest state at existing events and on its one-second
+tick, skipping unchanged idle/terminal states. No per-turn event stream or
+capture callback is involved. New workers replace old state; a late old
+worker cannot update its replacement. See [qualification and interpretation](docs/DEVELOPMENT_MAP.md#live-transcription-crash-evidence).
+
 Coverage: native tests exercise bounded retention/overflow, slow and unfinished
 operations, session isolation, stale-session ZIP recovery, schema-1 compatibility,
 and rejection of unknown stage strings. Persistence is best effort: abrupt exit

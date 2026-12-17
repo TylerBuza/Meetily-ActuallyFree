@@ -419,6 +419,45 @@ Live system-meter warnings are documented in
 See [PR39_INTEGRATION.md](PR39_INTEGRATION.md) for capture-readiness, setup
 gating, quiet-speech and meeting-scoped speaker-edit recovery corrections.
 
+### Live transcription crash evidence
+
+After an unexpected exit, reopen the app and choose **Save ZIP** in the
+crash dialog. Review `report.json` locally. **Send Report** saves the same ZIP
+and opens a public GitHub issue; attaching it manually uploads it. **Ignore**
+dismisses the report. If the prompt cannot open, the next native session
+stores the newest recovered report locally in `<data>/crash-reports/pending.json`.
+Another unclean exit can replace it. No ordinary log, dump or data directory is
+needed for this report.
+
+In schema 2, `diagnostics.liveTranscription` is optional. It describes the
+last serial live worker sampled, which may already have finished. Compare
+`phaseSinceMs`, `lastSuccessMs` and `lastErrorMs` to `diagnostics.elapsedMs`.
+Waiting for input can be normal. `transcribing` includes preparation and the
+engine call; success can include a silent skip, and `audio_too_short` can be
+expected. Errors are categories, not messages. The snapshot is best effort:
+fast transitions, queued events or failed writes can leave older or missing
+state. An incomplete phase is not a diagnosis. No native exit code is inferred
+from a stale marker. Startup-only, WebView and offline inference hangs can
+still fall outside this evidence.
+
+Run `cargo test -p meetily --lib -- diagnostics::tests crash_report::tests audio::transcription::worker::tests`
+with native prerequisites. Coverage includes bounded retention, worker
+replacement and cancellation, older journals, malformed categories and
+allowlist-only ZIP recovery.
+
+Local Windows qualification used an isolated offline Rust harness with the
+production worker, journal, rollover and ZIP writer, stubbed Tauri/DB/model
+dependencies and synthetic samples. A child completed 500 calls, hit a simulated
+engine error, entered another call that never returned and exited without
+cleanup. On `bf5fca09` the ZIP ended at completed recording start (4 ms).
+With the change it showed completed live engine init, success at 23 ms,
+`engine_failed` at 85 ms and `transcribing` since 321 ms at the 2,029 ms
+sample. No dropped or evicted events, no synthetic private strings in either
+ZIP, and no report after clean shutdown and a fresh launch. All 17 harness
+tests passed. The full native build hit MSBuild's path length limit in
+`whisper-rs-sys`; repeat in a short build path before release. This does not
+qualify real hardware, model inference, installed WebView or the reported exits.
+
 ### Home meeting library
 
 `components/Sidebar/index.tsx` renders the text-only **Meetily · Actually Free**

@@ -22,6 +22,7 @@ Included:\n\
 - Operating system family/version, architecture, bucketed CPU core count, and a rounded memory size\n\
 - Panic source and anonymous fingerprint when available\n\
 - Bounded lifecycle stages, outcomes, relative timings, and unfinished operations when available\n\
+- Last sampled live transcription engine, phase, success time and error category/time when available\n\
 \n\
 Not included:\n\
 - Recordings, audio checkpoints, transcripts, summaries, or meeting names\n\
@@ -565,6 +566,55 @@ mod tests {
         assert_eq!(exported["diagnostics"], journal);
         assert!(!json.contains("stale"));
         assert!(!json.contains("current"));
+    }
+
+    #[test]
+    fn live_snapshot_exports_only_known_fields_and_rejects_unknown_categories() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let mut journal = serde_json::json!({
+            "events": [], "active": [], "elapsedMs": 3200, "droppedEvents": 0, "evictedEvents": 0,
+            "liveTranscription": {
+                "operationId": 5, "engine": "whisper", "phase": "transcribing",
+                "phaseSinceMs": 2000, "lastSuccessMs": 500,
+                "lastError": "engine_failed", "lastErrorMs": 1000,
+                "message": "PRIVATE_SENTINEL"
+            }
+        });
+        let seed = |id: &str, value: &serde_json::Value| {
+            write_json_atomic(&session_path(root), &session(id)).unwrap();
+            let path = root.join(format!(
+                "diagnostics-{:x}.json",
+                Sha256::digest(id.as_bytes())
+            ));
+            write_json_atomic(&path, value).unwrap();
+            start_session_at(root, session("new")).unwrap();
+            read_json::<CrashReport>(&pending_path(root))
+                .unwrap()
+                .unwrap()
+        };
+        let report = seed("old", &journal);
+        let zip = root.join("live.zip");
+        write_report_zip(&zip, &report).unwrap();
+        let mut archive = ZipArchive::new(File::open(zip).unwrap()).unwrap();
+        let mut json = String::new();
+        archive
+            .by_name("report.json")
+            .unwrap()
+            .read_to_string(&mut json)
+            .unwrap();
+        assert!(!json.contains("PRIVATE_SENTINEL"));
+        let exported: serde_json::Value = serde_json::from_str(&json).unwrap();
+        journal["liveTranscription"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        assert_eq!(exported["diagnostics"], journal);
+
+        journal["liveTranscription"]["lastError"] = serde_json::json!("PRIVATE_SENTINEL");
+        let invalid = seed("bad", &journal);
+        assert!(invalid.diagnostics.is_none());
+        assert!(matches!(invalid.crash_type, CrashType::UnexpectedExit));
     }
 
     #[test]
