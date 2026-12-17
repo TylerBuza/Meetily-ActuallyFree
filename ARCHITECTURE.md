@@ -290,7 +290,11 @@ recording start paths, lifecycle-lock waits, device/model checks, live diarizati
 capture startup/shutdown, final transcription drain and audio save are instrumented.
 Snapshots are session-keyed and folded into pending.json before a new session starts.
 Only prune old journals after replacing the session marker: an interrupted launch
-can retry recovery from the same marker. Export uses the frozen report.
+can retry recovery from the same marker. A local-only SHA-256 digest of the
+random session ID in `pending.json` lets that retry reuse the frozen report
+even if `panic.pending.json` was already consumed. A different session or new
+panic supersedes it. Panic cleanup must succeed before marker replacement;
+the digest is excluded from the dialog and ZIP.
 Legacy schema-1 pending reports remain readable. No frontend IPC payload, raw error,
 model filename or device label is accepted by the journal.
 
