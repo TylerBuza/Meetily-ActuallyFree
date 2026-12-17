@@ -104,6 +104,28 @@ fatal Stop. `tests/lib/meeting-automation.test.ts` and
 language preparation. These fixtures do not run Next navigation, native
 meeting detection, OS notifications, hardware capture or model inference.
 
+### Consecutive saved recordings
+
+At `bf5fca0`, holding the first local analytics read through the next Stop
+left the recorder at `stopping` with only the first save dispatched. The
+350 ms navigation timer had enabled Start while the original Stop still
+owned the provider's guard. `useRecordingStop` now awaits the navigation
+delay after save and recovery marking, clears live state, then releases
+the guard before idle. `RecordingPostProcessingProvider` ignores a replay
+of the most recent unique native folder before writing session metadata.
+Without a folder, only concurrent completions can be deduplicated.
+
+The existing completion metrics are snapshotted as scalars. Local counter
+operations run serially outside Stop, with one active and one waiting job
+per WebView. Further metrics are dropped while both slots are occupied;
+non-cancellable store IPC cannot build a backlog. Page/discard events have
+their own equivalent bound. Reporting remains disabled in this fork.
+`tests/hooks/recording-start.test.tsx` controls save and navigation, replays
+completion events, delays then resolves or rejects the first read, rejects
+a page view, and checks ordered metrics and exactly one save per take even
+when the metrics queue fills. This is synthetic IPC, not a native crash
+reproduction or installed-app qualification.
+
 ## Saved capture choices
 
 At `5ff89c4`, a synthetic store with `auto_save: false`, chosen-app capture

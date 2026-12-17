@@ -9,6 +9,7 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
+import type { Transcript } from '@/types';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -26,6 +27,65 @@ interface UseRecordingStopReturn {
   isSavingTranscript: boolean;
   summaryStatus: SummaryStatus;
   setIsStopping: (value: boolean) => void;
+}
+
+// Store IPC isn't cancellable. Serialize its read/modify/write cycle and keep
+// only one waiting snapshot if it stalls, never a chain of pending promises.
+function stopAnalyticsQueue() {
+  let running = false;
+  let waiting: (() => Promise<void>) | undefined;
+  return async function enqueue(task: () => Promise<void>) {
+    if (running) {
+      waiting ??= task;
+      return;
+    }
+    running = true;
+    for (;;) {
+      try {
+        await task();
+      } catch (error) {
+        console.warn('Failed to track recording analytics:', error);
+      }
+      if (!waiting) break;
+      task = waiting;
+      waiting = undefined;
+    }
+    running = false;
+  };
+}
+
+const trackCompletion = stopAnalyticsQueue();
+const trackInteraction = stopAnalyticsQueue();
+
+// Only scalar metrics cross the async boundary, never the live transcript ref
+// or a callback that can change recording/UI state.
+function recordCompletion(meetingId: string, transcripts: Transcript[]) {
+  const last = transcripts[transcripts.length - 1];
+  const duration = transcripts[0]?.audio_start_time !== undefined
+    ? last.audio_end_time || last.audio_start_time || 0 : 0;
+  const words = transcripts.reduce((sum, t) => sum + t.text.split(/\s+/).length, 0);
+  const metrics = {
+    duration_seconds: duration,
+    transcript_segments: transcripts.length,
+    transcript_word_count: words,
+    words_per_minute: duration > 0 ? words / (duration / 60) : 0,
+  };
+  void trackCompletion(async () => {
+    const meetingsToday = await Analytics.getMeetingsCountToday();
+    await Analytics.trackMeetingCompleted(meetingId, { ...metrics, meetings_today: meetingsToday });
+    await Analytics.updateMeetingCount();
+
+    const { Store } = await import('@tauri-apps/plugin-store');
+    const store = await Store.load('analytics.json');
+    if (await store.get<number>('total_meetings') === 1) {
+      const daysSinceInstall = await Analytics.calculateDaysSince('first_launch_date');
+      await Analytics.track('user_activated', {
+        meetings_count: '1',
+        days_since_install: daysSinceInstall?.toString() || 'null',
+        first_meeting_duration_seconds: duration.toString(),
+      });
+    }
+  });
 }
 
 // A failed initial insert must never retry over a possibly edited meeting.
@@ -165,7 +225,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
         description: `That take was under ${MIN_MEETING_SECS} seconds, so nothing was saved.`,
         duration: 5000,
       });
-      Analytics.trackButtonClick('recording_discarded_too_short', 'home_page');
+      void trackInteraction(() => Analytics.trackButtonClick('recording_discarded_too_short', 'home_page'));
       stopInProgressRef.current = false;
       setStatus(RecordingStatus.IDLE);
       return;
@@ -402,64 +462,18 @@ export function useRecordingStop(): UseRecordingStopReturn {
           // Mark as completed
           setStatus(RecordingStatus.COMPLETED);
 
-          setTimeout(() => {
-            router.push(`/meeting-details?id=${meetingId}&source=recording`);
-            clearTranscripts()
-            Analytics.trackPageView('meeting_details');
-
-            // Reset to IDLE after navigation
-            setStatus(RecordingStatus.IDLE);
-          }, 350);
-          // Track meeting completion analytics
           try {
-            // Calculate meeting duration from transcript timestamps
-            let durationSeconds = 0;
-            if (freshTranscripts.length > 0 && freshTranscripts[0].audio_start_time !== undefined) {
-              // Use audio_end_time of last transcript if available
-              const lastTranscript = freshTranscripts[freshTranscripts.length - 1];
-              durationSeconds = lastTranscript.audio_end_time || lastTranscript.audio_start_time || 0;
-            }
-
-            // Calculate word count
-            const transcriptWordCount = freshTranscripts
-              .map(t => t.text.split(/\s+/).length)
-              .reduce((a, b) => a + b, 0);
-
-            // Calculate words per minute
-            const wordsPerMinute = durationSeconds > 0 ? transcriptWordCount / (durationSeconds / 60) : 0;
-
-            // Get meetings count today
-            const meetingsToday = await Analytics.getMeetingsCountToday();
-
-            // Track meeting completed
-            await Analytics.trackMeetingCompleted(meetingId, {
-              duration_seconds: durationSeconds,
-              transcript_segments: freshTranscripts.length,
-              transcript_word_count: transcriptWordCount,
-              words_per_minute: wordsPerMinute,
-              meetings_today: meetingsToday
-            });
-
-            // Update meeting count in analytics.json
-            await Analytics.updateMeetingCount();
-
-            // Check for activation (first meeting)
-            const { Store } = await import('@tauri-apps/plugin-store');
-            const store = await Store.load('analytics.json');
-            const totalMeetings = await store.get<number>('total_meetings');
-
-            if (totalMeetings === 1) {
-              const daysSinceInstall = await Analytics.calculateDaysSince('first_launch_date');
-              await Analytics.track('user_activated', {
-                meetings_count: '1',
-                days_since_install: daysSinceInstall?.toString() || 'null',
-                first_meeting_duration_seconds: durationSeconds.toString()
-              });
-            }
-          } catch (analyticsError) {
-            console.error('Failed to track meeting completion analytics:', analyticsError);
-            // Don't block user flow on analytics errors
+            recordCompletion(meetingId, freshTranscripts);
+          } catch (error) {
+            console.warn('Could not prepare recording metrics:', error);
           }
+
+          // Keep duplicate completions out through navigation. No pending
+          // analytics callback owns the guard or can clear a later take.
+          await new Promise(resolve => setTimeout(resolve, 350));
+          router.push(`/meeting-details?id=${meetingId}&source=recording`);
+          clearTranscripts();
+          void trackInteraction(() => Analytics.trackPageView('meeting_details'));
 
         } catch (saveError) {
           if (!meetingCommitted && liveNotes) offerCallNotes(liveNotes);
@@ -470,19 +484,18 @@ export function useRecordingStop(): UseRecordingStopReturn {
           });
           throw saveError;
         }
-      } else {
-        // No save needed, go back to IDLE
-        setStatus(RecordingStatus.IDLE);
       }
 
       setIsMeetingActive(false);
     } catch (error) {
       console.error('Error in handleRecordingStop:', error);
       setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Unknown error');
+      return;
     } finally {
       // Always reset the guard flag when done
       stopInProgressRef.current = false;
     }
+    setStatus(RecordingStatus.IDLE);
   }, [
     setStatus,
     transcriptsRef,
