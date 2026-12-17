@@ -1,0 +1,303 @@
+name: Apple Silicon 0.2.25 standalone build
+on:
+  push:
+    branches: ['candidate/macos-0.2.25']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: >-
+      github.repository == 'TylerBuza/Meetily-ActuallyFree' &&
+      github.ref == 'refs/heads/candidate/macos-0.2.25' &&
+      github.event.created && !github.event.deleted &&
+      github.run_attempt == '1'
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      SOURCE: 47a8494e91650ae9fb6947a0cd33b459af0588b8
+      VERSION: '0.2.25'
+      TARGET: aarch64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: '14.2'
+      NEXT_TELEMETRY_DISABLED: '1'
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Verify source and runner
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 26
+          echo "Source $SOURCE; workflow $GITHUB_WORKFLOW_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+        with:
+          version: 11.9.0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.97.1
+          targets: aarch64-apple-darwin
+          components: rustfmt
+      - name: Build Metal helper and DMG
+        run: |
+          set -euo pipefail
+          test "$(node -p "require('./frontend/src-tauri/tauri.conf.json').version")" = "$VERSION"
+          pnpm --dir frontend install --frozen-lockfile
+          bash frontend/scripts/build-macos-apple-silicon.sh
+          git diff --exit-code -- Cargo.lock frontend/pnpm-lock.yaml
+      - name: Native regressions (default fixture and hardware exclusions)
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/test-tools"
+          ln -s "$PWD/frontend/src-tauri/binaries/ffmpeg-$TARGET" "$RUNNER_TEMP/test-tools/ffmpeg"
+          export PATH="$RUNNER_TEMP/test-tools:$PATH"
+          cargo test --release --locked -p meetily --lib --target "$TARGET" -- --test-threads=1 | tee "$RUNNER_TEMP/native.log"
+      - name: Verify mounted Apple Silicon bundle and two launches
+        run: |
+          set -euo pipefail
+          assert_macos_compatible() {
+            local binary="$1"
+            local min_os
+            min_os=$(xcrun vtool -arch arm64 -show-build "$binary" 2>/dev/null \
+              | awk '$1 == "minos" { print $2; exit }' || true)
+            if [[ -z "$min_os" ]]; then
+              min_os=$(otool -arch arm64 -l "$binary" | awk '
+                $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { legacy = 1; next }
+                legacy && $1 == "version" { print $2; exit }
+              ')
+            fi
+            if [[ -z "$min_os" ]]; then
+              echo "Could not determine the Mach-O deployment target: $binary"
+              exit 1
+            fi
+            python3 - "$binary" "$min_os" <<'PY'
+          import sys
+
+          binary, version = sys.argv[1:]
+          parts = tuple(int(part) for part in version.split("."))
+          padded = (parts + (0, 0, 0))[:3]
+          if padded > (14, 2, 0):
+              raise SystemExit(f"{binary} requires macOS {version}, later than 14.2")
+          print(f"{binary}: Mach-O minimum macOS {version}")
+          PY
+          }
+
+          BUNDLE_DIR="target/$TARGET/release/bundle"
+          DMG_PATH=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" -type f -print -quit)
+
+          if [[ -z "$DMG_PATH" ]]; then
+            echo "The expected DMG was not produced."
+            exit 1
+          fi
+
+          hdiutil verify "$DMG_PATH"
+          MOUNT_POINT="$RUNNER_TEMP/meetily-dmg"
+          mkdir -p "$MOUNT_POINT"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_POINT"
+          trap 'hdiutil detach "$MOUNT_POINT" >/dev/null 2>&1 || true' EXIT
+
+          APP_PATH=$(find "$MOUNT_POINT" -maxdepth 1 -name "*.app" -type d -print -quit)
+          if [[ -z "$APP_PATH" ]]; then
+            echo "The DMG does not contain an app bundle."
+            exit 1
+          fi
+
+          APP_BINARY="$APP_PATH/Contents/MacOS/meetily"
+          if [[ ! -x "$APP_BINARY" ]]; then
+            echo "App executable not found: $APP_BINARY"
+            exit 1
+          fi
+          file "$APP_BINARY" | grep -q "arm64"
+          assert_macos_compatible "$APP_BINARY"
+
+          # Exercise the shipped helper entry point, not just the test harness.
+          # This checks a read-only permission query; it cannot grant capture.
+          python3 - "$APP_BINARY" <<'PY'
+          import subprocess, sys
+          result = subprocess.run([sys.argv[1], "--audio-capture-status"],
+                                  capture_output=True, text=True, timeout=5, check=True)
+          assert result.stdout.strip() in {"0", "1", "2"}, repr(result.stdout)
+          print("Packaged Audio Capture status helper returned:", result.stdout.strip())
+          PY
+
+          for sidecar in \
+            "$APP_PATH/Contents/MacOS/llama-helper" \
+            "$APP_PATH/Contents/MacOS/ffmpeg"; do
+            if [[ ! -x "$sidecar" ]]; then
+              echo "Missing executable sidecar: $sidecar"
+              exit 1
+            fi
+            file "$sidecar" | grep -q "arm64"
+            assert_macos_compatible "$sidecar"
+          done
+
+          "$APP_PATH/Contents/MacOS/ffmpeg" -version
+          FFMPEG_TEST="$RUNNER_TEMP/ffmpeg-smoke.m4a"
+          "$APP_PATH/Contents/MacOS/ffmpeg" \
+            -f lavfi -i "anullsrc=r=48000:cl=mono" \
+            -t 0.25 -c:a aac -y "$FFMPEG_TEST"
+          test -s "$FFMPEG_TEST"
+          FFMPEG_DECODED="$RUNNER_TEMP/ffmpeg-smoke.f32"
+          "$APP_PATH/Contents/MacOS/ffmpeg" \
+            -v error -i "$FFMPEG_TEST" \
+            -f f32le -acodec pcm_f32le -y "$FFMPEG_DECODED"
+          test -s "$FFMPEG_DECODED"
+
+          LLAMA_OUTPUT=$(printf '%s\n' '{"type":"ping"}' '{"type":"shutdown"}' \
+            | "$APP_PATH/Contents/MacOS/llama-helper")
+          echo "$LLAMA_OUTPUT"
+          grep -q '"type":"pong"' <<< "$LLAMA_OUTPUT"
+          grep -q '"type":"goodbye"' <<< "$LLAMA_OUTPUT"
+
+          test -f "$APP_PATH/Contents/Resources/icon.icns"
+          test -f "$APP_PATH/Contents/Resources/templates/standard_meeting.json"
+          test -f "$APP_PATH/Contents/Resources/resources/diarization/segmentation-3.0-fp16.onnx"
+          test -f "$APP_PATH/Contents/Resources/resources/diarization/wespeaker-resnet34-LM.onnx"
+          test -f "$APP_PATH/Contents/Resources/resources/diarization/xvec_transform.npz"
+
+          INFO_PLIST="$APP_PATH/Contents/Info.plist"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$INFO_PLIST")"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSAudioCaptureUsageDescription' "$INFO_PLIST")"
+          MINIMUM_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$INFO_PLIST")
+          test "$MINIMUM_VERSION" = "14.2"
+
+          ENTITLEMENTS_PATH="$RUNNER_TEMP/meetily-entitlements.plist"
+          codesign -d --entitlements :- "$APP_PATH" > "$ENTITLEMENTS_PATH"
+          python3 - "$ENTITLEMENTS_PATH" <<'PY'
+          import plistlib
+          import sys
+
+          with open(sys.argv[1], "rb") as entitlements_file:
+              actual = plistlib.load(entitlements_file)
+          expected = {"com.apple.security.device.audio-input": True}
+          if actual != expected:
+              raise SystemExit(f"Unexpected entitlements: {actual!r}")
+          PY
+
+          codesign --verify --deep --strict "$APP_PATH"
+          codesign -dv --verbose=4 "$APP_PATH" 2>&1 | grep '^Signature=adhoc$'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST")" = "$VERSION"
+
+          INSTALLED_APP="$RUNNER_TEMP/Applications/$(basename "$APP_PATH")"
+          mkdir -p "$RUNNER_TEMP/Applications"
+          ditto "$APP_PATH" "$INSTALLED_APP"
+
+          hdiutil detach "$MOUNT_POINT"
+          trap - EXIT
+
+          APP_BINARY="$INSTALLED_APP/Contents/MacOS/meetily"
+          LOG_PATH="$RUNNER_TEMP/meetily-launch.log"
+          RUST_BACKTRACE=1 RUST_LOG=info "$APP_BINARY" >"$LOG_PATH" 2>&1 &
+          APP_PID=$!
+
+          cleanup_app() {
+            if kill -0 "$APP_PID" >/dev/null 2>&1; then
+              kill -TERM "$APP_PID" >/dev/null 2>&1 || true
+              sleep 2
+              kill -KILL "$APP_PID" >/dev/null 2>&1 || true
+            fi
+            wait "$APP_PID" >/dev/null 2>&1 || true
+          }
+          trap cleanup_app EXIT
+
+          sleep 30
+          if ! kill -0 "$APP_PID" >/dev/null 2>&1; then
+            wait "$APP_PID" || STATUS=$?
+            :
+            echo "Meetily exited during startup with status ${STATUS:-0}."
+            exit 1
+          fi
+
+          for milestone in \
+            "Application setup complete" \
+            "Fresh database initialized successfully" \
+            "Successfully persisted onboarding status to disk" \
+            "Hardware acceleration support: enabled"; do
+            if ! grep -q "$milestone" "$LOG_PATH"; then
+              :
+              echo "Missing startup milestone: $milestone"
+              exit 1
+            fi
+          done
+
+          cleanup_app
+          trap - EXIT
+
+          DATA_ROOT="$HOME/Library/Application Support/Meetily"
+          test -f "$DATA_ROOT/meeting_minutes.sqlite"
+          test ! -e "$INSTALLED_APP/Contents/MacOS/data"
+          codesign --verify --deep --strict "$INSTALLED_APP"
+
+          SECOND_LOG="$RUNNER_TEMP/meetily-second-launch.log"
+          RUST_BACKTRACE=1 RUST_LOG=info "$APP_BINARY" >"$SECOND_LOG" 2>&1 &
+          SECOND_PID=$!
+          cleanup_second() {
+            if kill -0 "$SECOND_PID" >/dev/null 2>&1; then
+              kill -TERM "$SECOND_PID" >/dev/null 2>&1 || true
+              sleep 2
+              kill -KILL "$SECOND_PID" >/dev/null 2>&1 || true
+            fi
+            wait "$SECOND_PID" >/dev/null 2>&1 || true
+          }
+          trap cleanup_second EXIT
+          sleep 15
+          if ! kill -0 "$SECOND_PID" >/dev/null 2>&1; then
+            wait "$SECOND_PID" || STATUS=$?
+            :
+            echo "Meetily exited during second launch with status ${STATUS:-0}."
+            exit 1
+          fi
+          if grep -Eiq \
+            "thread .* panicked|fatal runtime error|dyld: Library not loaded|Abort trap|Segmentation fault" \
+            "$SECOND_LOG"; then
+            :
+            echo "Meetily logged a fatal error during second launch."
+            exit 1
+          fi
+          grep -q "Application setup complete" "$SECOND_LOG"
+          grep -q "Database initialized successfully" "$SECOND_LOG"
+          cleanup_second
+          trap - EXIT
+          codesign --verify --deep --strict "$INSTALLED_APP"
+
+          mkdir dist
+          OUTPUT_DMG="dist/Meetily-Actually-Free_${VERSION}_aarch64.dmg"
+          cp "$DMG_PATH" "$OUTPUT_DMG"
+          (cd dist && shasum -a 256 "$(basename "$OUTPUT_DMG")" > SHA256SUMS-macos.txt)
+          cat dist/SHA256SUMS-macos.txt
+          # Export fixed milestones, never raw application output.
+          grep -E '^test result: ok\. [0-9]+ passed; 0 failed; [0-9]+ ignored; [0-9]+ measured; 0 filtered out;' "$RUNNER_TEMP/native.log" > dist/native.log
+          grep -oE 'Application setup complete|Fresh database initialized successfully|Successfully persisted onboarding status to disk|Hardware acceleration support: enabled' "$LOG_PATH" > dist/first-launch.log
+          grep -oE 'Application setup complete|Database initialized successfully' "$SECOND_LOG" > dist/second-launch.log
+          jq -n --arg version "$VERSION" --arg source "$SOURCE" \
+            --arg workflow "$GITHUB_WORKFLOW_SHA" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" --arg os "$(sw_vers -productVersion)" \
+            --arg sha "$(awk '{print $1}' dist/SHA256SUMS-macos.txt)" \
+            --arg bytes "$(stat -f %z "$OUTPUT_DMG")" \
+            '{version:$version, source_sha:$source, workflow_sha:$workflow, run_id:$run,
+              run_attempt:$attempt, macos:$os, target:"aarch64-apple-darwin", minimum:"14.2",
+              dmg_sha256:$sha, bytes:($bytes|tonumber), signing:"ad-hoc", notarized:false}' \
+            > dist/macos-build-metadata.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: meetily-actually-free-0.2.25-macos-aarch64
+          path: |
+            dist/Meetily-Actually-Free_0.2.25_aarch64.dmg
+            dist/SHA256SUMS-macos.txt
+            dist/macos-build-metadata.json
+            dist/native.log
+            dist/first-launch.log
+            dist/second-launch.log
+          retention-days: 1
+          if-no-files-found: error
