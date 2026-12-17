@@ -126,6 +126,26 @@ a page view, and checks ordered metrics and exactly one save per take even
 when the metrics queue fills. This is synthetic IPC, not a native crash
 reproduction or installed-app qualification.
 
+### Native Stop and transcript availability
+
+At `0a15824`, rejection of `get_transcription_status` after a successful
+Stop returned the UI to idle with no SQLite insert. The command registered
+in `src-tauri/src/lib.rs` always returns an empty queue; there is no native
+`transcription-complete` event. `audio/recording_commands.rs` already owns
+the worker wait, then sends `recording-stop-complete` to the main window.
+`useRecordingStop` now uses its `call_api` instruction directly. A save
+still allows 4 s for late WebView events, flushes the buffer and allows
+500 ms for state updates. A no-save/error callback does not insert or
+mark the recovery record saved.
+
+The handoff authorizes saving available text, not a claim of complete
+speech recognition. `RecordingPostProcessingProvider` warns separately on
+the worker's `transcript-chunk-loss-detected` event. A native join failure
+or ten-minute abort can still end shutdown without that event; the handoff
+does not report those outcomes. `recording-start.test.tsx` exercises UI
+Stop with unavailable status IPC and a buffered final line, explicit no-save
+recovery retention, and a simulated chunk-loss warning with one insert.
+
 ## Saved capture choices
 
 At `5ff89c4`, a synthetic store with `auto_save: false`, chosen-app capture
