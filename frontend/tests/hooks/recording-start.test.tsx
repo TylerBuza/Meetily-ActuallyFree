@@ -15,7 +15,11 @@ const message = mock(noop);
 const discard = mock(async (_folderPath: string) => {});
 const flush = mock(noop);
 const saves: string[] = [];
-const transcriptsRef = { current: [] };
+const transcriptsRef = { current: [] as { text: string; audio_start_time: number; audio_end_time: number }[] };
+const meetingsToday = mock(async () => 0);
+const completed = mock(async (_id: string, _metrics: unknown) => {});
+const pageView = mock(async () => {});
+let meetingSaveReady: Promise<void> | undefined;
 const recover = async () => {};
 const devices = { micDevice: null as string | null, systemDevice: null as string | null };
 let failStart = false;
@@ -76,7 +80,8 @@ mock.module('@tauri-apps/api/core', () => ({
         return { is_processing: false, chunks_in_queue: 0 };
       case 'api_save_transcript':
         saves.push(args.folderPath);
-        return { meeting_id: 'saved' };
+        await meetingSaveReady;
+        return { meeting_id: `saved-${args.folderPath}` };
       case 'get_recording_state': {
         // Hold subsequent polls: the first live render must come from Start.
         const snapshot = initialState;
@@ -161,8 +166,8 @@ mock.module('@/lib/live-session', () => ({
   finalLiveTitle: () => 'fixture', readLiveNotes: noop, writeLiveTitle: noop,
 }));
 mock.module('@/lib/analytics', () => ({ default: {
-  trackButtonClick: noop, trackPageView: noop, trackBackendConnection: noop, trackTranscriptionError: noop,
-  trackTranscriptionSuccess: noop, getMeetingsCountToday: noop, trackMeetingCompleted: noop, updateMeetingCount: noop,
+  trackButtonClick: noop, trackPageView: pageView, trackBackendConnection: noop, trackTranscriptionError: noop,
+  trackTranscriptionSuccess: noop, getMeetingsCountToday: meetingsToday, trackMeetingCompleted: completed, updateMeetingCount: noop,
 } }));
 mock.module('@/hooks/usePendingGroup', () => ({ usePendingGroup: () => [null, noop] }));
 mock.module('@/hooks/usePlatform', () => ({ usePlatform: () => 'windows' }));
@@ -227,9 +232,13 @@ const arrive = (href: string) => act(async () => {
 const nextRoute = () => router.push.mock.calls.at(-1)![0];
 // Drain the real stop hook's late-transcript, buffer and navigation waits
 // without sleeping or inventing any status transitions in the fixture.
-async function drainStop(run: () => void) {
+async function drainStop(run: () => void, holdNavigation?: (navigate: () => void) => void) {
   const timeout = globalThis.setTimeout;
   globalThis.setTimeout = ((fn: () => void, ms: number) => {
+    if (ms === 350 && holdNavigation) {
+      holdNavigation(fn);
+      return 0;
+    }
     if ([4000, 500, 350].includes(ms)) {
       queueMicrotask(fn);
       return 0;
@@ -267,6 +276,11 @@ beforeEach(() => {
   error.mockClear();
   message.mockClear();
   flush.mockClear();
+  transcriptsRef.current = [];
+  meetingSaveReady = undefined;
+  meetingsToday.mockClear();
+  completed.mockClear();
+  pageView.mockClear();
   discard.mockClear();
   failStart = false;
   rejectModel = false;
@@ -462,7 +476,78 @@ test('native fatal Stop still reports the error and finalizes exactly once', asy
   expect(error).toHaveBeenCalledWith('fixture capture failed', { duration: 10000 });
   expect(flush).toHaveBeenCalledTimes(1);
   expect(saves).toEqual(['fixture-folder']);
-  expect(nextRoute()).toBe('/meeting-details?id=saved&source=recording');
+  expect(nextRoute()).toBe('/meeting-details?id=saved-fixture-folder&source=recording');
+});
+
+for (const reject of [false, true]) {
+  test(`second Stop saves while first analytics is pending, then ${reject ? 'rejects' : 'resolves'}`, async () => {
+    await mount();
+    let settle!: () => void;
+    meetingsToday.mockImplementationOnce(() => new Promise<number>((resolve, fail) => {
+      settle = () => reject ? fail(new Error('fixture analytics')) : resolve(3);
+    }));
+    await click('Start recording');
+    setSystemTime(Date.now() + 20_000);
+    transcriptsRef.current = [{ text: 'first take', audio_start_time: 0, audio_end_time: 15 }];
+    let commit!: () => void;
+    meetingSaveReady = new Promise(resolve => { commit = resolve; });
+    await drainStop(() => nativeStop('one'));
+    expect(state.status).toBe(RecordingStatus.SAVING);
+    expect(state.canStart).toBe(false);
+    expect(meetingsToday).not.toHaveBeenCalled();
+    let navigate!: () => void;
+    await drainStop(commit, fn => { navigate = fn; });
+    expect(state.status).toBe(RecordingStatus.COMPLETED);
+    expect(state.canStart).toBe(false);
+    if (reject) pageView.mockRejectedValueOnce(new Error('fixture page view'));
+    // Without a folder key only the in-progress guard can reject this replay.
+    await act(async () => emit('recording-stop-complete', { call_api: true }));
+    expect(state.status).toBe(RecordingStatus.COMPLETED);
+    await act(async () => navigate());
+    expect(state.canStart).toBe(true);
+    expect(meetingsToday).toHaveBeenCalledTimes(1);
+    await arrive(nextRoute());
+    await arrive('/');
+    await click('Start recording');
+    expect(starts).toHaveLength(2);
+    setSystemTime(Date.now() + 20_000);
+    transcriptsRef.current = [{ text: 'second', audio_start_time: 0, audio_end_time: 12 }];
+    await act(async () => emit('recording-stop-complete', { folder_path: 'one', call_api: true }));
+    expect(state.status).toBe(RecordingStatus.RECORDING);
+    expect(session.has('last_recording_folder_path')).toBe(false);
+    await drainStop(() => {
+      nativeStop('two');
+      emit('recording-stop-complete', { folder_path: 'two', call_api: true });
+    });
+    const beforeRelease = { status: state.status, canStart: state.canStart, saves: [...saves] };
+    await act(async () => settle());
+    const expected = { status: RecordingStatus.IDLE, canStart: true, saves: ['one', 'two'] };
+    expect([beforeRelease, { status: state.status, canStart: state.canStart, saves }]).toEqual([expected, expected]);
+    expect(nextRoute()).toBe('/meeting-details?id=saved-two&source=recording');
+    expect(flush).toHaveBeenCalledTimes(2);
+    expect(error).not.toHaveBeenCalled();
+    const first: [string, unknown] = ['saved-one', { duration_seconds: 15, transcript_segments: 1, transcript_word_count: 2,
+      words_per_minute: 8, meetings_today: 3 }];
+    const second: [string, unknown] = ['saved-two', { duration_seconds: 12, transcript_segments: 1, transcript_word_count: 1,
+      words_per_minute: 5, meetings_today: 0 }];
+    expect(completed.mock.calls).toEqual(reject ? [second] : [first, second]);
+  });
+}
+
+test('a stalled analytics store retains at most one waiting completion without limiting saves', async () => {
+  await mount();
+  let release!: () => void;
+  meetingsToday.mockImplementationOnce(() => new Promise<number>(resolve => { release = () => resolve(0); }));
+  for (const folder of ['a', 'b', 'c']) {
+    await click('Start recording');
+    setSystemTime(Date.now() + 20_000);
+    await drainStop(() => nativeStop(folder));
+    expect(state.canStart).toBe(true);
+  }
+  expect(saves).toEqual(['a', 'b', 'c']);
+  expect(meetingsToday).toHaveBeenCalledTimes(1);
+  await act(async () => release());
+  expect(completed.mock.calls.map(([id]) => id)).toEqual(['saved-a', 'saved-b']);
 });
 
 test('tray start locks both idle lanes during model load and preserves output mute from the start event', async () => {

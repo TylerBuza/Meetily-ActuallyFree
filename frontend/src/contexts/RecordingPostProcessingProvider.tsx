@@ -22,6 +22,7 @@ import { PostCallJobsProvider } from './PostCallJobsContext';
 export function RecordingPostProcessingProvider({ children }: { children: React.ReactNode }) {
   const { handleRecordingStop } = useRecordingStop();
   const handleRecordingStopRef = useRef(handleRecordingStop);
+  const lastCompletionFolder = useRef<string | null>(null);
 
   // Keep the native listener mounted for the provider's full lifetime. The stop
   // handler closes over live recording state and can change every render, but a
@@ -46,6 +47,11 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
           console.log('[RecordingPostProcessing] Received recording-stop-complete event:', event.payload);
 
           const { call_api, folder_path, meeting_name, audio_save_error } = event.payload;
+          // Native allocates a unique folder per take. Ignore a replay even
+          // after returning to idle, before it can restore consumed metadata.
+          // A missing folder cannot identify a take; still allow its save.
+          if (folder_path && folder_path === lastCompletionFolder.current) return;
+          if (folder_path) lastCompletionFolder.current = folder_path;
           if (audio_save_error) {
             toast.error('Some or all meeting audio could not be saved. The transcript will still be kept.', {
               description: audio_save_error,
