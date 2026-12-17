@@ -30,6 +30,7 @@ pub enum Stage {
     ModelValidation,
     DeviceResolution,
     LiveDiarization,
+    LiveTranscriptionInit,
     CaptureStart,
     RecordingStop,
     CaptureStop,
@@ -57,9 +58,137 @@ struct Event {
     elapsed_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LiveEngine {
+    Whisper,
+    Parakeet,
+    Provider,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LivePhase {
+    ModelCheck,
+    WaitingForInput,
+    SpeakerAssignment,
+    Transcribing,
+    SpeakerLookup,
+    HandlingResult,
+    Finished,
+    Interrupted,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LiveError {
+    ModelNotLoaded,
+    AudioTooShort,
+    EngineFailed,
+    UnsupportedLanguage,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct LiveState {
+    operation_id: u64,
+    engine: LiveEngine,
+    phase: LivePhase,
+    phase_since_ms: u64,
+    last_success_ms: Option<u64>,
+    last_error: Option<LiveError>,
+    last_error_ms: Option<u64>,
+}
+
+impl LiveState {
+    fn busy(self) -> bool {
+        !matches!(
+            self.phase,
+            LivePhase::WaitingForInput | LivePhase::Finished | LivePhase::Interrupted
+        )
+    }
+}
+
+// The serial live ASR worker publishes only its latest state. Sending spans per
+// turn would evict recording startup and cause an fsync for each transition.
+pub(crate) struct LiveWorker {
+    recorder: Option<Recorder>,
+    id: u64,
+}
+
+impl LiveWorker {
+    pub(crate) fn start(engine: LiveEngine) -> Self {
+        Self::new(engine, current_recorder())
+    }
+
+    fn new(engine: LiveEngine, recorder: Option<Recorder>) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(recorder) = &recorder {
+            if let Ok(mut slot) = recorder.live.lock() {
+                *slot = Some(LiveState {
+                    operation_id: id,
+                    engine,
+                    phase: LivePhase::ModelCheck,
+                    phase_since_ms: millis(recorder.started.elapsed()),
+                    last_success_ms: None,
+                    last_error: None,
+                    last_error_ms: None,
+                });
+            }
+        }
+        Self { recorder, id }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut LiveState, u64)) {
+        if let Some(recorder) = &self.recorder {
+            // Only fixed-size state is touched under this lock, never disk or
+            // capture. A late cancellation cannot overwrite a newer worker.
+            if let Ok(mut slot) = recorder.live.lock() {
+                if let Some(state) = slot.as_mut().filter(|s| s.operation_id == self.id) {
+                    change(state, millis(recorder.started.elapsed()));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn enter(&self, phase: LivePhase) {
+        self.update(|state, now| {
+            state.phase = phase;
+            state.phase_since_ms = now;
+        });
+    }
+
+    pub(crate) fn result(&self, result: Result<(), LiveError>) {
+        self.update(|state, now| {
+            state.phase = LivePhase::HandlingResult;
+            state.phase_since_ms = now;
+            match result {
+                Ok(()) => state.last_success_ms = Some(now),
+                Err(error) => {
+                    state.last_error = Some(error);
+                    state.last_error_ms = Some(now);
+                }
+            }
+        });
+    }
+}
+
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        self.update(|state, now| {
+            if state.phase != LivePhase::Finished {
+                state.phase = LivePhase::Interrupted;
+                state.phase_since_ms = now;
+            }
+        });
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_transcription: Option<LiveState>,
     events: VecDeque<Event>,
     active: Vec<Event>,
     elapsed_ms: u64,
@@ -110,10 +239,17 @@ impl Snapshot {
 
 #[derive(Clone)]
 struct Recorder {
+    live: Arc<Mutex<Option<LiveState>>>,
     sender: mpsc::SyncSender<Event>,
     started: Instant,
     dropped: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
+}
+
+fn current_recorder() -> Option<Recorder> {
+    RECORDER
+        .get()
+        .and_then(|holder| holder.lock().ok()?.clone())
 }
 
 impl Recorder {
@@ -134,9 +270,7 @@ pub struct Span {
 
 impl Span {
     pub fn start(stage: Stage) -> Self {
-        let recorder = RECORDER
-            .get()
-            .and_then(|holder| holder.lock().ok()?.clone());
+        let recorder = current_recorder();
         let span = Self {
             recorder,
             stage,
@@ -220,12 +354,14 @@ pub(crate) fn start(root: &Path, session_id: &str) {
 fn new_recorder(root: &Path, session_id: &str) -> std::io::Result<Recorder> {
     let (sender, receiver) = mpsc::sync_channel(LIMIT);
     let recorder = Recorder {
+        live: Default::default(),
         sender,
         started: Instant::now(),
         dropped: Arc::new(AtomicU64::new(0)),
         shutdown: Arc::new(AtomicBool::new(false)),
     };
     let started = recorder.started;
+    let live = recorder.live.clone();
     let dropped = recorder.dropped.clone();
     let shutdown = recorder.shutdown.clone();
     let destination = path(root, session_id);
@@ -233,22 +369,33 @@ fn new_recorder(root: &Path, session_id: &str) -> std::io::Result<Recorder> {
         .name("diagnostic-journal".into())
         .spawn(move || {
             let mut snapshot = Snapshot::default();
+            let mut retry = false;
             loop {
                 let message = receiver.recv_timeout(Duration::from_secs(1));
                 if shutdown.load(Ordering::Acquire) {
                     let _ = std::fs::remove_file(&destination);
                     break;
                 }
+                let sample = live.lock().ok().and_then(|slot| *slot);
                 match message {
                     Ok(event) => snapshot.accept(event),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) if snapshot.active.is_empty() => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                        if snapshot.active.is_empty()
+                            && !retry
+                            && sample == snapshot.live_transcription
+                            && !sample.is_some_and(LiveState::busy) =>
+                    {
+                        continue
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
+                snapshot.live_transcription = sample;
                 snapshot.dropped_events += dropped.swap(0, Ordering::Relaxed);
                 snapshot.tick(millis(started.elapsed()));
-                // Failed writes never affect recording. Retry on the next event/tick.
-                let _ = crate::crash_report::write_json_atomic(&destination, &snapshot);
+                // Give idle transitions one retry without spinning on a bad disk.
+                retry = crate::crash_report::write_json_atomic(&destination, &snapshot).is_err()
+                    && !retry;
             }
         })?;
     Ok(recorder)
@@ -350,6 +497,7 @@ mod tests {
     fn full_queue_does_not_block_and_counts_loss() {
         let (sender, _receiver) = mpsc::sync_channel(1);
         let recorder = Recorder {
+            live: Default::default(),
             sender,
             started: Instant::now(),
             dropped: Arc::new(AtomicU64::new(0)),
@@ -369,6 +517,51 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn live_state_is_sampled_without_filling_the_ring_or_crossing_workers() {
+        let root = tempfile::tempdir().unwrap();
+        let recorder = new_recorder(root.path(), "live").unwrap();
+        let old = LiveWorker::new(LiveEngine::Whisper, Some(recorder.clone()));
+        let worker = LiveWorker::new(LiveEngine::Parakeet, Some(recorder.clone()));
+        for _ in 0..500 {
+            worker.enter(LivePhase::Transcribing);
+            worker.result(Ok(()));
+        }
+        worker.result(Err(LiveError::EngineFailed));
+        worker.enter(LivePhase::Transcribing);
+        drop(old);
+        until(|| {
+            recover(root.path(), "live").is_some_and(|s| {
+                s.events.is_empty()
+                    && s.dropped_events == 0
+                    && s.evicted_events == 0
+                    && s.live_transcription.is_some_and(|l| {
+                        l.phase == LivePhase::Transcribing
+                            && l.engine == LiveEngine::Parakeet
+                            && l.last_error == Some(LiveError::EngineFailed)
+                            && l.last_success_ms.is_some()
+                            && s.elapsed_ms > l.phase_since_ms
+                    })
+            })
+        });
+        worker.enter(LivePhase::Finished);
+        drop(worker);
+        until(|| {
+            recover(root.path(), "live").is_some_and(|s| {
+                s.live_transcription
+                    .is_some_and(|l| l.phase == LivePhase::Finished)
+            })
+        });
+        let cancelled = LiveWorker::new(LiveEngine::Whisper, Some(recorder.clone()));
+        drop(cancelled);
+        let state = recorder.live.lock().unwrap().unwrap();
+        assert_eq!(state.phase, LivePhase::Interrupted);
+        assert_eq!(state.last_error, None);
+        recorder.shutdown.store(true, Ordering::Release);
+        recorder.send(event(1, Outcome::Completed, 1));
+        until(|| !path(root.path(), "live").exists());
     }
 
     #[test]
@@ -392,6 +585,7 @@ mod tests {
     fn span_outcomes_do_not_capture_result_payloads() {
         let (sender, receiver) = mpsc::sync_channel(8);
         let recorder = Recorder {
+            live: Default::default(),
             sender,
             started: Instant::now(),
             dropped: Arc::new(AtomicU64::new(0)),

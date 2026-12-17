@@ -25,6 +25,7 @@ use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
 use crate::database::repositories::vocabulary::VocabularyRepository;
+use crate::diagnostics::{track, LiveEngine, LiveError, LivePhase, LiveWorker, Stage};
 use crate::state::AppState;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,10 @@ pub fn start_transcription_task<R: Runtime>(
         };
 
         // Initialize transcription engine (Whisper or Parakeet based on config)
-        let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await {
+        let transcription_engine = match track(
+            Stage::LiveTranscriptionInit,
+            super::engine::get_or_init_transcription_engine(&app),
+        ).await {
             Ok(engine) => engine,
             Err(e) => {
                 error!("Failed to initialize transcription engine: {}", e);
@@ -132,6 +136,11 @@ pub fn start_transcription_task<R: Runtime>(
             let chunks_queued_clone = chunks_queued.clone();
 
             let worker_handle = tokio::spawn(async move {
+                let live = LiveWorker::start(match &engine_clone {
+                    TranscriptionEngine::Whisper(_) => LiveEngine::Whisper,
+                    TranscriptionEngine::Parakeet(_) => LiveEngine::Parakeet,
+                    TranscriptionEngine::Provider(_) => LiveEngine::Provider,
+                });
                 info!("👷 Worker {} started", worker_id);
 
                 // PRE-VALIDATE model state to avoid repeated async calls per chunk
@@ -153,6 +162,7 @@ pub fn start_transcription_task<R: Runtime>(
                 }
 
                 loop {
+                    live.enter(LivePhase::WaitingForInput);
                     // Try to get a chunk to process
                     let chunk = {
                         let mut receiver = work_receiver_clone.lock().await;
@@ -175,7 +185,9 @@ pub fn start_transcription_task<R: Runtime>(
                             }
 
                             // Check if model is still loaded before processing
+                            live.enter(LivePhase::ModelCheck);
                             if !engine_clone.is_model_loaded().await {
+                                live.result(Err(LiveError::ModelNotLoaded));
                                 warn!("⚠️ Worker {}: Model unloaded, but continuing to preserve chunk {}", worker_id, chunk.chunk_id);
                                 // Still count as completed even if we can't process
                                 chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
@@ -193,6 +205,7 @@ pub fn start_transcription_task<R: Runtime>(
                             // display name). System audio is remote parties →
                             // diarize into Speaker N when models are available.
                             crate::audio::common::mark_stt_activity();
+                            live.enter(LivePhase::SpeakerAssignment);
                         let nemotron_remote = matches!(chunk.device_type, crate::audio::recording_state::DeviceType::System)
                             && crate::diarization::live_nemotron::active();
                         let profile_samples = nemotron_remote.then(|| chunk.data.clone());
@@ -227,15 +240,23 @@ pub fn start_transcription_task<R: Runtime>(
                             };
 
                             // Transcribe with provider-agnostic approach
-                            match transcribe_chunk_with_provider(
+                            live.enter(LivePhase::Transcribing);
+                            let result = transcribe_chunk_with_provider(
                                 &engine_clone,
                                 chunk,
-                            vocabulary_clone.as_deref(),
-                            )
-                            .await
-                            {
+                                vocabulary_clone.as_deref(),
+                            ).await;
+                            live.result(match &result {
+                                Ok(_) => Ok(()),
+                                Err(TranscriptionError::AudioTooShort { .. }) => Err(LiveError::AudioTooShort),
+                                Err(TranscriptionError::ModelNotLoaded) => Err(LiveError::ModelNotLoaded),
+                                Err(TranscriptionError::EngineFailed(_)) => Err(LiveError::EngineFailed),
+                                Err(TranscriptionError::UnsupportedLanguage(_)) => Err(LiveError::UnsupportedLanguage),
+                            });
+                            match result {
                             Ok((transcript, confidence_opt, is_partial)) => {
                                 if nemotron_remote {
+                                    live.enter(LivePhase::SpeakerLookup);
                                     // Inference runs concurrently with ASR. Wait only for bounded
                                     // lookahead here, never on the capture or Tokio worker thread.
                                     chunk_source = tokio::task::spawn_blocking(move || {
@@ -244,6 +265,7 @@ pub fn start_transcription_task<R: Runtime>(
                                             .and_then(|samples| crate::diarization::voice_profiles::name_live_nemotron_turn(&label, samples));
                                         Some(name.unwrap_or(label))
                                     }).await.ok().flatten().unwrap_or_else(|| "Guest".into());
+                                    live.enter(LivePhase::HandlingResult);
                                 }
                                     let confidence_str = match confidence_opt {
                                         Some(c) => format!("{:.2}", c),
@@ -398,6 +420,7 @@ pub fn start_transcription_task<R: Runtime>(
                     }
                 }
 
+                live.enter(LivePhase::Finished);
                 info!("👷 Worker {} completed", worker_id);
             });
 
