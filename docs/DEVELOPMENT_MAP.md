@@ -362,6 +362,14 @@ verifier requires `notes` to be a string. This was caught during v0.2.18 draft
 preparation; the manifest/checksums were regenerated and reverified without
 changing the signed executable payloads.
 
+`frontend/src/components/UpdateDialog.tsx` is shared by `UpdateCheckProvider`
+and About. Radix portals the dialog to `body`, where it inherits the theme
+set on `html` by `lib/app-theme.ts`. Keep updater colors and focus overrides
+on the dialog itself. A Chrome check with mocked update events switched
+Midnight, Charcoal and Vanilla while open, covering available, preparing,
+17% downloaded, installing, error and keyboard focus. This checks rendered
+contrast, not the installed WebView or native update flow.
+
 ## 6. Tests, qualification, and historical notes
 
 Crash diagnostics are mapped in [ARCHITECTURE.md](../ARCHITECTURE.md#crash-reports).
