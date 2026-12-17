@@ -7,6 +7,7 @@
 #include <string>
 
 #include "progress_files.h"
+#include "UpdatePage.h"
 
 struct stack_t {
   stack_t* next;
@@ -25,6 +26,7 @@ struct extra_parameters {
 namespace {
 
 constexpr UINT kOverallProgressMessage = WM_APP + 0x4D1;
+constexpr UINT kCompactMessage = WM_APP + 0x4D2;
 constexpr int kExtractionStart = 12;
 constexpr int kExtractionEnd = 72;
 
@@ -35,6 +37,7 @@ HWND g_stock_progress = nullptr;
 HWND g_overall_progress = nullptr;
 int g_displayed_percent = 0;
 std::wstring g_current_file;
+UpdatePage g_page;
 
 std::wstring NormalizePath(std::wstring value) {
   std::replace(value.begin(), value.end(), L'/', L'\\');
@@ -46,8 +49,12 @@ std::wstring NormalizePath(std::wstring value) {
 
 void SetOverallProgress(int percent) {
   percent = std::clamp(percent, 0, 100);
-  if (percent < g_displayed_percent) return;
+  if (percent <= g_displayed_percent) return;
   g_displayed_percent = percent;
+  if (g_page.active()) {
+    g_page.update(percent);
+    return;
+  }
 
   if (g_overall_progress && IsWindow(g_overall_progress)) {
     SendMessageW(g_overall_progress, PBM_SETPOS, percent * 100, 0);
@@ -123,6 +130,29 @@ LRESULT CALLBACK OuterSubclass(HWND window, UINT message, WPARAM w_param, LPARAM
     SetOverallProgress(static_cast<int>(w_param));
     return 0;
   }
+  if (message == kCompactMessage) {
+    if (w_param && g_status) {
+      g_page.start(window, GetParent(g_status), l_param != 0);
+      if (g_page.active()) g_page.update(g_displayed_percent);
+    } else if (g_page.active()) {
+      SendMessageW(g_overall_progress, PBM_SETPOS, g_displayed_percent * 100, 0);
+      g_page.close(true);
+    }
+    return 0;
+  }
+  if (g_page.active()) {
+    if (message == WM_CTLCOLORSTATIC) {
+      if (auto brush = g_page.labelBrush(reinterpret_cast<HWND>(l_param), reinterpret_cast<HDC>(w_param)))
+        return reinterpret_cast<LRESULT>(brush);
+    }
+    if (message == WM_NOTIFY && g_page.drawButton(reinterpret_cast<NMCUSTOMDRAW*>(l_param)))
+      return CDRF_SKIPDEFAULT;
+    if (message == WM_DPICHANGED) {
+      auto result = DefSubclassProc(window, message, w_param, l_param);
+      g_page.layout(HIWORD(w_param));
+      return result;
+    }
+  }
   if (message == WM_NCDESTROY) {
     RemoveWindowSubclass(window, OuterSubclass, 1);
     g_outer = nullptr;
@@ -131,6 +161,7 @@ LRESULT CALLBACK OuterSubclass(HWND window, UINT message, WPARAM w_param, LPARAM
 }
 
 void Cleanup() {
+  g_page.close(false);
   if (g_status && IsWindow(g_status)) RemoveWindowSubclass(g_status, StatusSubclass, 1);
   if (g_outer && IsWindow(g_outer)) RemoveWindowSubclass(g_outer, OuterSubclass, 1);
   g_status = nullptr;
@@ -155,9 +186,8 @@ extern "C" __declspec(dllexport) void Start(
   (void)stacktop;
   Cleanup();
 
-  // The update extraction phase begins at the matching NSIS milestone. Avoid
-  // reading the NSIS stack so this tiny UI plugin has no SDK/runtime dependency.
-  g_displayed_percent = kExtractionStart;
+  // InstFiles SHOW precedes even the 1% preflight milestone.
+  g_displayed_percent = -1;
   g_outer = hwnd_parent;
 
   HWND inner = FindWindowExW(g_outer, nullptr, L"#32770", nullptr);
@@ -183,7 +213,7 @@ extern "C" __declspec(dllexport) void Start(
   SetWindowSubclass(g_status, StatusSubclass, 1, 0);
   SetWindowSubclass(g_outer, OuterSubclass, 1, 0);
   extra->RegisterPluginCallback(g_instance, PluginCallback);
-  SetOverallProgress(g_displayed_percent);
+  SetOverallProgress(0);
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {

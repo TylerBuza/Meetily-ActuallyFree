@@ -370,6 +370,10 @@ Midnight, Charcoal and Vanilla while open, covering available, preparing,
 17% downloaded, installing, error and keyboard focus. This checks rendered
 contrast, not the installed WebView or native update flow.
 
+After download, the signed Windows `universal-updater.exe` is the NSIS engine,
+not the separate setup bootstrapper. See [native update progress](WINDOWS_UPDATE_PROGRESS.md)
+for the passive dialog, progress ownership and isolated fixture checks.
+
 ## 6. Tests, qualification, and historical notes
 
 Crash diagnostics are mapped in [ARCHITECTURE.md](../ARCHITECTURE.md#crash-reports).

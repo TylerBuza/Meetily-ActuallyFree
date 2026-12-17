@@ -73,7 +73,7 @@ $dll = Join-Path $build "MeetilyProgress.dll"
 $object = Join-Path $build "MeetilyProgress.obj"
 $cpp = Join-Path $source "MeetilyProgress.cpp"
 $def = Join-Path $source "MeetilyProgress.def"
-$command = "call `"$vcvars`" >nul && cl.exe /nologo /O2 /MT /W4 /EHsc /std:c++17 /DUNICODE /D_UNICODE /I`"$build`" /Fo`"$object`" `"$cpp`" comctl32.lib uxtheme.lib user32.lib /link /DEF:`"$def`" /OUT:`"$dll`""
+$command = "call `"$vcvars`" >nul && cl.exe /nologo /O2 /MT /W4 /EHsc /std:c++17 /DUNICODE /D_UNICODE /I`"$build`" /Fo`"$object`" `"$cpp`" comctl32.lib uxtheme.lib user32.lib gdi32.lib gdiplus.lib /link /DEF:`"$def`" /OUT:`"$dll`""
 cmd /c $command
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dll)) {
   throw "NSIS overall-progress plugin build failed"

@@ -32,6 +32,7 @@ ${StrCase}
 ${StrLoc}
 
 !define MEETILY_PROGRESS_MESSAGE 0x84D1
+!define MEETILY_COMPACT_MESSAGE 0x84D2
 
 ; The frameless bootstrapper passes a unique token and polls this per-user key.
 ; The native NSIS progress control supplies continuous progress when available;
@@ -461,12 +462,30 @@ Function MeetilyDarkenInstFiles
   IntCmp $R1 0 +2 0 0
     ShowWindow $R1 ${SW_HIDE}
 
+  ; Hide navigation before the passive page saves the controls to restore on abort.
+  GetDlgItem $R1 $HWNDPARENT 1
+  IntCmp $R1 0 +2 0 0
+    ShowWindow $R1 ${SW_HIDE}
+  GetDlgItem $R1 $HWNDPARENT 3
+  IntCmp $R1 0 +2 0 0
+    ShowWindow $R1 ${SW_HIDE}
+
   ${If} $UpdateMode = 1
     ; The install thread blocks inside large File opcodes. This native UI-thread
     ; observer converts each current-file extraction percentage into byte-
-    ; weighted overall progress and leaves status control 1006 unchanged.
+    ; weighted overall progress. Only passive updates have no subsequent wizard
+    ; pages. Keep the original controls/log available if installation aborts.
     !ifdef MEETILY_HAS_PROGRESS_PLUGIN
       MeetilyProgress::Start
+      ${If} $PassiveMode = 1
+        ${GetOptions} $CMDLINE "/R" $R1
+        ${If} ${Errors}
+          ClearErrors
+          SendMessage $HWNDPARENT ${MEETILY_COMPACT_MESSAGE} 1 0
+        ${Else}
+          SendMessage $HWNDPARENT ${MEETILY_COMPACT_MESSAGE} 1 1
+        ${EndIf}
+      ${EndIf}
     !else
       StrCpy $MeetilyDisplayedProgress 0
       Call MeetilyRefreshInstallProgress
@@ -477,15 +496,6 @@ Function MeetilyDarkenInstFiles
     Call MeetilyRefreshInstallProgress
     nsDialogs::CreateTimer MeetilyRefreshInstallProgress 150
   ${EndIf}
-
-  ; There is nowhere to navigate while files are being installed. Keep only
-  ; Cancel visible, then reveal Next once .onInstSuccess runs.
-  GetDlgItem $R1 $HWNDPARENT 1
-  IntCmp $R1 0 +2 0 0
-    ShowWindow $R1 ${SW_HIDE}
-  GetDlgItem $R1 $HWNDPARENT 3
-  IntCmp $R1 0 +2 0 0
-    ShowWindow $R1 ${SW_HIDE}
 
   Pop $R1
   Pop $R0
@@ -902,8 +912,17 @@ Var AppStartMenuFolder
 !endif
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
-; 7. Installation page (details + teal progress)
+Function MeetilyInstFilesLeave
+  ${If} $UpdateMode = 1
+  ${AndIf} $PassiveMode = 1
+  ${AndIf} ${Abort}
+    SendMessage $HWNDPARENT ${MEETILY_COMPACT_MESSAGE} 0 0
+  ${EndIf}
+FunctionEnd
+
+; 7. Installation page
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW MeetilyDarkenInstFiles
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE MeetilyInstFilesLeave
 !define MUI_PAGE_HEADER_TEXT "Installing Meetily"
 !define MUI_PAGE_HEADER_SUBTEXT "Copying files and setting up local runtimes…"
 !insertmacro MUI_PAGE_INSTFILES
