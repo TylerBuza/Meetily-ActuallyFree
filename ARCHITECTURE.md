@@ -288,8 +288,9 @@ active in the last persisted snapshot. Completed/failed outcomes reflect Results
 Native runtime checks, Parakeet/Whisper init/load, STT memory preparation, both
 recording start paths, lifecycle-lock waits, device/model checks, live diarization,
 capture startup/shutdown, final transcription drain and audio save are instrumented.
-Snapshots are session-keyed, folded into pending.json before a new session starts,
-and old journals are pruned. Export uses that frozen report, never the next session.
+Snapshots are session-keyed and folded into pending.json before a new session starts.
+Only prune old journals after replacing the session marker: an interrupted launch
+can retry recovery from the same marker. Export uses the frozen report.
 Legacy schema-1 pending reports remain readable. No frontend IPC payload, raw error,
 model filename or device label is accepted by the journal.
 
@@ -303,7 +304,11 @@ family is distinct from the selected app backend and does not prove GPU use.
 The journal copies the latest state at existing events and on its one-second
 tick, skipping unchanged idle/terminal states. No per-turn event stream or
 capture callback is involved. New workers replace old state; a late old
-worker cannot update its replacement. See [qualification and interpretation](docs/DEVELOPMENT_MAP.md#live-transcription-crash-evidence).
+worker cannot update its replacement. The in-memory slot follows the worker
+across a failed update's `prepare_for_app_restart` / `resume_crash_session`.
+Only a still-active phase carries forward, starting at zero on the replacement
+clock; prior results and terminal workers are discarded. No session marker
+exists while suspended. See [qualification and interpretation](docs/DEVELOPMENT_MAP.md#live-transcription-crash-evidence).
 
 Coverage: native tests exercise bounded retention/overflow, slow and unfinished
 operations, session isolation, stale-session ZIP recovery, schema-1 compatibility,

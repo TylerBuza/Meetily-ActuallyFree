@@ -237,8 +237,7 @@ fn start_session_at(root: &Path, session: SessionRecord) -> io::Result<()> {
 
     // Keep the newest failure actionable instead of silently discarding it
     // behind a report that the user has not resolved yet.
-    if stale_session.is_some() {
-        let metadata = stale_session.as_ref().unwrap_or(&session);
+    if let Some(metadata) = stale_session {
         let report = CrashReport {
             schema_version: REPORT_SCHEMA_VERSION,
             report_id: Uuid::new_v4().to_string(),
@@ -262,12 +261,14 @@ fn start_session_at(root: &Path, session: SessionRecord) -> io::Result<()> {
             diagnostics: crate::diagnostics::recover(root, &metadata.session_id),
         };
         write_json_atomic(&pending_path(root), &report)?;
-        crate::diagnostics::remove(root, &metadata.session_id);
     }
 
     remove_if_exists(&root.join("panic.pending.json"))?;
+    // Until replacement commits, a failed/interrupted launch will recover
+    // this same marker again. Keep its journal available for that retry.
+    write_json_atomic(&session_path(root), &session)?;
     crate::diagnostics::prune(root);
-    write_json_atomic(&session_path(root), &session)
+    Ok(())
 }
 
 fn finish_session_at(root: &Path, session_id: &str) -> io::Result<()> {
@@ -566,6 +567,41 @@ mod tests {
         assert_eq!(exported["diagnostics"], journal);
         assert!(!json.contains("stale"));
         assert!(!json.contains("current"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn blocked_marker_replacement_keeps_journal_until_successful_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        start_session_at(root, session("old")).unwrap();
+        let path = root.join(format!("diagnostics-{:x}.json", Sha256::digest(b"old")));
+        let journal = serde_json::json!({
+            "events": [], "active": [], "elapsedMs": 1234, "droppedEvents": 0, "evictedEvents": 0
+        });
+        write_json_atomic(&path, &journal).unwrap();
+        // Allow reads/writes but deny DELETE, including atomic replacement.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(session_path(root))
+            .unwrap();
+        assert!(start_session_at(root, session("blocked")).is_err());
+        assert!(pending_path(root).exists());
+        assert!(path.exists());
+        drop(held);
+        start_session_at(root, session("retry")).unwrap();
+        assert!(!path.exists());
+        let report: serde_json::Value = read_json(&pending_path(root)).unwrap().unwrap();
+        assert_eq!(report["diagnostics"], journal);
+        remove_if_exists(&pending_path(root)).unwrap();
+        finish_session_at(root, "retry").unwrap();
+        start_session_at(root, session("clean")).unwrap();
+        assert!(!pending_path(root).exists());
+        start_session_at(root, session("another")).unwrap();
+        let report: CrashReport = read_json(&pending_path(root)).unwrap().unwrap();
+        assert!(report.diagnostics.is_none());
     }
 
     #[test]
