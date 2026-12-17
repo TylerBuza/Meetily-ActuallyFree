@@ -14,7 +14,10 @@ const error = mock(noop);
 const message = mock(noop);
 const discard = mock(async (_folderPath: string) => {});
 const flush = mock(noop);
+const markedSaved = mock(noop);
+const statusRead = mock(async () => { throw new Error('fixture status IPC rejected'); });
 const saves: string[] = [];
+const savedText: string[][] = [];
 const transcriptsRef = { current: [] as { text: string; audio_start_time: number; audio_end_time: number }[] };
 const meetingsToday = mock(async () => 0);
 const completed = mock(async (_id: string, _metrics: unknown) => {});
@@ -26,7 +29,6 @@ let failStart = false;
 let rejectModel = false;
 let dropStartEvent = false;
 let startResponse: Promise<void> | undefined;
-let transcriptionReady: Promise<void> | undefined;
 let runtimeReady: Promise<void> | undefined;
 let modelReady: Promise<boolean>;
 let initialState: Promise<{ is_recording: boolean }>;
@@ -75,11 +77,10 @@ mock.module('@tauri-apps/api/core', () => ({
         return true;
       case 'discard_recording_folder': return discard(args.folderPath);
       case 'api_get_meetings': return [];
-      case 'get_transcription_status':
-        await transcriptionReady;
-        return { is_processing: false, chunks_in_queue: 0 };
+      case 'get_transcription_status': return statusRead();
       case 'api_save_transcript':
         saves.push(args.folderPath);
+        savedText.push(args.transcripts.map((t: { text: string }) => t.text));
         await meetingSaveReady;
         return { meeting_id: `saved-${args.folderPath}` };
       case 'get_recording_state': {
@@ -159,7 +160,7 @@ mock.module('@/lib/meeting-actions', () => ({ deleteMeetings: noop, moveMeetings
 mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedDevices: devices, retireDeviceSwitches: noop }) }));
 mock.module('@/services/configService', () => ({ configService: { getTranscriptConfig: async () => null } }));
 mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({
-  clearTranscripts: noop, setMeetingTitle: noop, transcriptsRef, flushBuffer: flush, markMeetingAsSaved: noop,
+  clearTranscripts: noop, setMeetingTitle: noop, transcriptsRef, flushBuffer: flush, markMeetingAsSaved: markedSaved,
 }) }));
 mock.module('@/lib/live-session', () => ({
   automaticTitle: (_at: Date, group: string | undefined) => group || 'fixture', beginLiveSession: noop, endLiveSession: noop,
@@ -276,6 +277,9 @@ beforeEach(() => {
   error.mockClear();
   message.mockClear();
   flush.mockClear();
+  markedSaved.mockClear();
+  statusRead.mockClear();
+  savedText.length = 0;
   transcriptsRef.current = [];
   meetingSaveReady = undefined;
   meetingsToday.mockClear();
@@ -285,7 +289,7 @@ beforeEach(() => {
   failStart = false;
   rejectModel = false;
   dropStartEvent = false;
-  startResponse = transcriptionReady = runtimeReady = undefined;
+  startResponse = runtimeReady = undefined;
   trayRequest = false;
   trayResponse = undefined;
   stopCalls = 0;
@@ -445,8 +449,6 @@ test('a mount read recovering a live native session invalidates a concurrent Sta
 
 test('a rejected native model preflight cannot run a delayed Stop over the retry', async () => {
   await mount();
-  let finish!: () => void;
-  transcriptionReady = new Promise(resolve => { finish = resolve; });
   rejectModel = true;
   await click('Start recording');
   expect(error).toHaveBeenCalledWith('', { description: validationError.userMessage, duration: 5000 });
@@ -457,12 +459,61 @@ test('a rejected native model preflight cannot run a delayed Stop over the retry
   await drainStop(() => {
     // Tauri may deliver a validation toast even later than its IPC rejection.
     emit('transcription-error', validationError);
-    finish();
   });
   expect({ status: state.status, flushed: flush.mock.calls.length }).toEqual({
     status: RecordingStatus.RECORDING, flushed: 0,
   });
   expect(starts).toHaveLength(2);
+});
+
+test('UI Stop saves the flushed tail once even when status IPC is unavailable', async () => {
+  await mount();
+  await click('Start recording');
+  setSystemTime(Date.now() + 20_000);
+  flush.mockImplementationOnce(() => {
+    transcriptsRef.current.push({ text: 'last line', audio_start_time: 17, audio_end_time: 19 });
+  });
+  await drainStop(() => button('Stop recording').onClick());
+  expect(stopCalls).toBe(1);
+  expect({ saves, status: state.status, canStart: state.canStart }).toEqual({
+    saves: ['fixture-folder'], status: RecordingStatus.IDLE, canStart: true,
+  });
+  expect(savedText).toEqual([['last line']]);
+  expect(markedSaved).toHaveBeenCalledTimes(1);
+  expect(statusRead).not.toHaveBeenCalled();
+  expect(events.has('transcription-complete')).toBe(false);
+  expect(nextRoute()).toBe('/meeting-details?id=saved-fixture-folder&source=recording');
+});
+
+test('a no-save stop leaves recovery unmarked and does not insert a meeting', async () => {
+  await mount();
+  await click('Start recording');
+  setSystemTime(Date.now() + 20_000);
+  session.set('indexeddb_current_meeting_id', 'pending');
+  await drainStop(() => {
+    emit('recording-stopped');
+    emit('recording-stop-complete', { call_api: false });
+  });
+  expect(saves).toEqual([]);
+  expect(markedSaved).not.toHaveBeenCalled();
+  expect(session.get('indexeddb_current_meeting_id')).toBe('pending');
+  expect(router.push).not.toHaveBeenCalled();
+});
+
+test('reported native chunk loss warns without discarding the available transcript', async () => {
+  await mount();
+  await click('Start recording');
+  setSystemTime(Date.now() + 20_000);
+  transcriptsRef.current = [{ text: 'available', audio_start_time: 0, audio_end_time: 5 }];
+  await drainStop(() => {
+    emit('transcript-chunk-loss-detected', { chunks_queued: 2, chunks_completed: 1, chunks_lost: 1 });
+    nativeStop();
+  });
+  expect(error).toHaveBeenCalledWith('The transcript may be incomplete', {
+    description: 'Some speech could not be processed. Review the recording if audio is available.',
+    duration: 10000,
+  });
+  expect(savedText).toEqual([['available']]);
 });
 
 test('native fatal Stop still reports the error and finalizes exactly once', async () => {
