@@ -48,7 +48,7 @@ struct SessionRecord {
     backend: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct PanicRecord {
     occurred_at: String,
@@ -83,6 +83,16 @@ struct CrashReport {
     panic: Option<PanicRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diagnostics: Option<crate::diagnostics::Snapshot>,
+}
+
+// Local rollover receipt only. The dialog and ZIP deserialize CrashReport,
+// which deliberately has no session linkage.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredReport {
+    recovered_session: [u8; 32],
+    #[serde(flatten)]
+    report: CrashReport,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -230,6 +240,20 @@ fn pending_path(root: &Path) -> PathBuf {
     root.join("pending.json")
 }
 
+fn already_recovered(root: &Path, session: [u8; 32], panic: Option<&PanicRecord>) -> bool {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(pending_path(root)) else {
+        return false;
+    };
+    // Bound the startup read even if a pending file is corrupt. Older reports
+    // lack the receipt and still export through the ordinary CrashReport path.
+    let reader = io::BufReader::new(file.take(256 * 1024));
+    serde_json::from_reader::<_, StoredReport>(reader).is_ok_and(|stored| {
+        stored.recovered_session == session
+            && (panic.is_none() || stored.report.panic.as_ref() == panic)
+    })
+}
+
 fn start_session_at(root: &Path, session: SessionRecord) -> io::Result<()> {
     fs::create_dir_all(root)?;
     let stale_session = read_json::<SessionRecord>(&session_path(root))?;
@@ -238,31 +262,43 @@ fn start_session_at(root: &Path, session: SessionRecord) -> io::Result<()> {
     // Keep the newest failure actionable instead of silently discarding it
     // behind a report that the user has not resolved yet.
     if let Some(metadata) = stale_session {
-        let report = CrashReport {
-            schema_version: REPORT_SCHEMA_VERSION,
-            report_id: Uuid::new_v4().to_string(),
-            detected_at: panic
-                .as_ref()
-                .map(|value| value.occurred_at.clone())
-                .unwrap_or_else(|| Utc::now().to_rfc3339()),
-            crash_type: if panic.is_some() {
-                CrashType::Panic
-            } else {
-                CrashType::UnexpectedExit
-            },
-            app_version: metadata.app_version.clone(),
-            operating_system: metadata.operating_system.clone(),
-            os_version: metadata.os_version.clone(),
-            architecture: metadata.architecture.clone(),
-            cpu_core_bucket: metadata.cpu_core_bucket,
-            memory_gib_bucket: metadata.memory_gib_bucket,
-            backend: metadata.backend.clone(),
-            panic,
-            diagnostics: crate::diagnostics::recover(root, &metadata.session_id),
-        };
-        write_json_atomic(&pending_path(root), &report)?;
+        let recovered_session = Sha256::digest(metadata.session_id.as_bytes()).into();
+        // The first attempt may have consumed panic.pending.json before the
+        // marker replacement failed. Preserve that exact report on retry.
+        if !already_recovered(root, recovered_session, panic.as_ref()) {
+            let report = CrashReport {
+                schema_version: REPORT_SCHEMA_VERSION,
+                report_id: Uuid::new_v4().to_string(),
+                detected_at: panic
+                    .as_ref()
+                    .map(|value| value.occurred_at.clone())
+                    .unwrap_or_else(|| Utc::now().to_rfc3339()),
+                crash_type: if panic.is_some() {
+                    CrashType::Panic
+                } else {
+                    CrashType::UnexpectedExit
+                },
+                app_version: metadata.app_version.clone(),
+                operating_system: metadata.operating_system.clone(),
+                os_version: metadata.os_version.clone(),
+                architecture: metadata.architecture.clone(),
+                cpu_core_bucket: metadata.cpu_core_bucket,
+                memory_gib_bucket: metadata.memory_gib_bucket,
+                backend: metadata.backend.clone(),
+                panic,
+                diagnostics: crate::diagnostics::recover(root, &metadata.session_id),
+            };
+            write_json_atomic(
+                &pending_path(root),
+                &StoredReport {
+                    recovered_session,
+                    report,
+                },
+            )?;
+        }
     }
 
+    // Never commit a new marker while an unscoped old panic can survive.
     remove_if_exists(&root.join("panic.pending.json"))?;
     // Until replacement commits, a failed/interrupted launch will recover
     // this same marker again. Keep its journal available for that retry.
@@ -602,6 +638,68 @@ mod tests {
         start_session_at(root, session("another")).unwrap();
         let report: CrashReport = read_json(&pending_path(root)).unwrap().unwrap();
         assert!(report.diagnostics.is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn panic_retry_keeps_one_report_and_does_not_taint_next_session() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        start_session_at(root, session("old")).unwrap();
+        let panic_path = root.join("panic.pending.json");
+        write_json_atomic(
+            &panic_path,
+            &serde_json::json!({
+                "occurredAt": "2026-08-25T12:01:00Z", "appVersion": "0.2.7",
+                "source": "src/test.rs", "line": 5, "column": 4, "fingerprint": "test",
+                "message": "PRIVATE_SENTINEL"
+            }),
+        )
+        .unwrap();
+        let deny_delete = |path| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(path)
+                .unwrap()
+        };
+        let cleanup_lock = deny_delete(panic_path.clone());
+        assert!(start_session_at(root, session("blocked-cleanup")).is_err());
+        assert_eq!(
+            read_json::<SessionRecord>(&session_path(root))
+                .unwrap()
+                .unwrap()
+                .session_id,
+            "old"
+        );
+        let first = fs::read(pending_path(root)).unwrap();
+        drop(cleanup_lock);
+        let marker_lock = deny_delete(session_path(root));
+        assert!(start_session_at(root, session("blocked-marker")).is_err());
+        assert!(!panic_path.exists());
+        drop(marker_lock);
+        start_session_at(root, session("retry")).unwrap();
+        assert_eq!(fs::read(pending_path(root)).unwrap(), first);
+        let report: CrashReport = read_json(&pending_path(root)).unwrap().unwrap();
+        assert!(matches!(report.crash_type, CrashType::Panic));
+        let exported = serde_json::to_string(&report).unwrap();
+        assert!(!exported.contains("recoveredSession"));
+        assert!(!exported.contains("PRIVATE_SENTINEL"));
+        start_session_at(root, session("later")).unwrap();
+        let later: CrashReport = read_json(&pending_path(root)).unwrap().unwrap();
+        assert_ne!(later.report_id, report.report_id);
+        assert!(matches!(later.crash_type, CrashType::UnexpectedExit));
+        assert!(later.panic.is_none());
+        finish_session_at(root, "later").unwrap();
+        start_session_at(root, session("clean")).unwrap();
+        assert_eq!(
+            read_json::<CrashReport>(&pending_path(root))
+                .unwrap()
+                .unwrap()
+                .report_id,
+            later.report_id
+        );
     }
 
     #[test]
