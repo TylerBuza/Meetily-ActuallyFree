@@ -3,7 +3,7 @@
 use std::path::{PathBuf};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperToken, FullParams, SamplingStrategy};
 use serde::{Serialize, Deserialize};
 use anyhow::{Result, anyhow};
@@ -37,6 +37,8 @@ pub struct ModelInfo {
 
 pub struct WhisperEngine {
     models_dir: PathBuf,
+    // Direct loads can bypass the batch lease. Serialize snapshot through publication.
+    model_transition: Mutex<()>,
     current_context: Arc<RwLock<Option<WhisperContext>>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
@@ -49,6 +51,47 @@ pub struct WhisperEngine {
     cancel_download_flag: Arc<RwLock<Option<String>>>, // Model name being cancelled
     // Active downloads tracking to prevent concurrent downloads
     active_downloads: Arc<RwLock<HashSet<String>>>, // Set of models currently being downloaded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn model_switch_releases_whisper_before_failed_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = WhisperEngine::new_with_models_dir(Some(dir.path().into())).unwrap();
+        let target = engine.discover_models().await.unwrap().remove(0).name;
+        // Simulate a file disappearing after discovery, without a native context.
+        engine.available_models.write().await.get_mut(&target).unwrap().status =
+            ModelStatus::Available;
+        *engine.current_model.write().await = Some("resident".into());
+
+        timeout(Duration::from_secs(2), async {
+            let inference = engine.current_context.read().await;
+            // Poll once, then cancel the switch while it is waiting for inference.
+            tokio::select! {
+                biased;
+                result = engine.load_model(&target) => panic!("replaced during inference: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(inference);
+            assert_eq!(engine.get_current_model().await.as_deref(), Some("resident"));
+            let err = engine.load_model(&target).await.unwrap_err();
+            assert!(err.to_string().contains("model file unavailable"), "{err}");
+            assert_eq!(engine.get_current_model().await, None);
+            assert!(!engine.is_model_loaded().await);
+
+            // A stale name alone must not satisfy a same-name retry.
+            *engine.current_model.write().await = Some(target.clone());
+            assert!(engine.load_model(&target).await.is_err());
+            assert_eq!(engine.get_current_model().await, None);
+            assert!(!engine.unload_model().await);
+        })
+        .await
+        .expect("Whisper model switch or readiness stalled");
+    }
 }
 
 impl WhisperEngine {
@@ -169,6 +212,7 @@ impl WhisperEngine {
         
         let engine = Self {
             models_dir,
+            model_transition: Mutex::new(()),
             current_context: Arc::new(RwLock::new(None)),
             current_model: Arc::new(RwLock::new(None)),
             available_models: Arc::new(RwLock::new(HashMap::new())),
@@ -277,25 +321,29 @@ impl WhisperEngine {
     }
     
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
+        let _transition = self.model_transition.lock().await;
         let models = self.available_models.read().await;
         let model_info = models.get(model_name)
             .ok_or_else(|| anyhow!("Model {} not found", model_name))?;
 
         match model_info.status {
             ModelStatus::Available => {
-                // FIX 5: Check if this model is already loaded
-                if let Some(current_model) = self.current_model.read().await.as_ref() {
-                    if current_model == model_name {
+                // Snapshot the name: clearing the context needs the same lock for writing.
+                let current = self.get_current_model().await;
+                if let Some(current_model) = current {
+                    if current_model == model_name && self.is_model_loaded().await {
                         log::info!("Model {} is already loaded, skipping reload", model_name);
                         return Ok(());
                     }
 
-                    // FIX 5: Unload current model before loading new one
                     log::info!("Unloading current model '{}' before loading '{}'", current_model, model_name);
-                    self.unload_model().await;
+                    self.clear_model().await;
                 }
 
                 log::info!("Loading model: {}", model_name);
+                if !model_info.path.is_file() {
+                    return Err(anyhow!("Failed to load model {}: model file unavailable", model_name));
+                }
 
                 // PERFORMANCE OPTIMIZATION: Use comprehensive hardware profile for optimal GPU configuration
                 let hardware_profile = crate::audio::HardwareProfile::detect();
@@ -333,9 +381,13 @@ impl WhisperEngine {
                     // Suppressor dropped here, stderr restored
                 };
 
-                // Update current context and model
-                *self.current_context.write().await = Some(ctx);
-                *self.current_model.write().await = Some(model_name.to_string());
+                // Acquire both guards before mutating so cancellation cannot split the pair.
+                {
+                    let mut context = self.current_context.write().await;
+                    let mut name = self.current_model.write().await;
+                    *context = Some(ctx);
+                    *name = Some(model_name.to_string());
+                }
 
                 // Enhanced acceleration status reporting
                 let acceleration_status = acceleration.status_label();
@@ -360,15 +412,20 @@ impl WhisperEngine {
         }
     }
 
-    pub async fn unload_model(&self) -> bool  {
+    pub async fn unload_model(&self) -> bool {
+        let _transition = self.model_transition.lock().await;
+        self.clear_model().await
+    }
+
+    // Caller owns model_transition. Wait for inference before dropping the context.
+    async fn clear_model(&self) -> bool {
         let mut ctx_guard = self.current_context.write().await;
+        let mut model_name_guard = self.current_model.write().await;
         let unloaded = ctx_guard.take().is_some();
+        model_name_guard.take();
         if unloaded {
             log::info!("📉Whisper model unloaded");
         }
-
-        let mut model_name_guard = self.current_model.write().await;
-        model_name_guard.take();
 
         unloaded
     }
