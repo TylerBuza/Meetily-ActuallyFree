@@ -8,9 +8,17 @@ function localFormat(options: Intl.DateTimeFormatOptions) {
   let formatter: Intl.DateTimeFormat | undefined;
   return (date: Date): string => {
     // Date.toLocale* returns "Invalid Date" here, whereas Intl.format throws.
-    if (Number.isNaN(date.getTime())) return date.toString();
-    formatter ??= new Intl.DateTimeFormat(undefined, options);
-    return formatter.format(date);
+    const instant = date.getTime();
+    if (Number.isNaN(instant)) return date.toString();
+    // A default-zone formatter remembers the zone at construction. Format
+    // local clock fields in a fixed zone so independently warmed shapes
+    // agree after a system zone change. Use this instant's offset for DST;
+    // a reused Date can itself cache its former local fields in JavaScriptCore.
+    const localTime = instant - new Date(instant).getTimezoneOffset() * 60_000;
+    // The offset can push a valid date beyond Date's ±100 million day range.
+    if (Math.abs(localTime) > 100_000_000 * DAY_MS) return date.toLocaleString(undefined, options);
+    formatter ??= new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' });
+    return formatter.format(localTime);
   };
 }
 

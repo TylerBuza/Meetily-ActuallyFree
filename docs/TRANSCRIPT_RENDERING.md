@@ -8,8 +8,18 @@ each of eight fixed formats. No meeting, formatted string or date is retained.
 `now` on every call. Library rows and automatic meeting titles always omit
 the year. The meeting header includes it for older years. Invalid dates keep
 the former `Date.toLocale*` result; `parseDate` still gives the library a
-separate **Undated** section. The default locale and time zone are those of
-the WebView when each formatter is created; reload after a system change.
+separate **Undated** section. The fixed formats contain no time-zone names.
+Each formats local clock fields in UTC using the current zone's offset at
+the meeting instant. This keeps separately cached days and times consistent
+across zone changes and daylight saving boundaries. Locale changes still
+require a reload; a zone change alone does not force mounted rows to render.
+
+`tests/lib/meeting-titles.test.ts` warms the clock in UTC before switching
+to Los Angeles, Kathmandu and back. It checks automatic, group and legacy
+titles, calendar boundaries, both US daylight saving transitions and invalid
+dates against native locale output. In Chrome 159, switching to Pacific time
+after warming the clock used to yield “Wed, Dec 31 · 2:30 AM” for
+`2026-01-01T02:30:00Z`; the title now reads “Wed, Dec 31 · 6:30 PM”.
 
 `app/meetings/page.tsx` appends rows to each section in order and gives
 `LibraryRow` stable callbacks. A filter can retain an unchanged row, including
