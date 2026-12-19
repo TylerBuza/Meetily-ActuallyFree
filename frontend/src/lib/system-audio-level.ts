@@ -24,5 +24,3 @@ export class SystemAudioLevelMonitor {
     return now - this.quietSince >= 5000;
   }
 }
-
-export const LOW_SYSTEM_AUDIO_MESSAGE = 'System audio is very quiet. If someone is speaking, raise the call/playback volume or System volume in the recorder’s Output settings. Stop increasing it if the meter warns that audio is too loud.';
