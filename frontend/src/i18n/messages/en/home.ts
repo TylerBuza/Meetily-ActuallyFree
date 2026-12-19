@@ -94,6 +94,7 @@ const home = {
   meetingExported: 'Meeting exported',
   meetingsExported: '{count} meetings exported',
   exportFailed: 'Export failed',
+  exportReadFailed: 'Could not read “{section}” for “{title}”. No file was saved. Please try again.',
   preparingProgress: 'Preparing {done} of {total}…',
 
   // Home screen backdrop.

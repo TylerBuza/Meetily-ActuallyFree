@@ -12,8 +12,7 @@ afterEach(() => {
 })
 
 /** Simulate the language changing in another window while a dialog has focus. */
-export function renderLocalized(children: React.ReactNode, initial: Locale = 'en') {
-  const view = installWindow()
+export function renderLocalized(children: React.ReactNode, initial: Locale = 'en', view = installWindow()) {
   view.values.set(LOCALE_STORAGE_KEY, initial)
   act(() => { root = create(<I18nProvider>{children}</I18nProvider>) })
   const renderer = root!

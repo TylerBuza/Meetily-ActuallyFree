@@ -95,6 +95,7 @@ const home: Messages['home'] = {
   meetingExported: '会议已导出',
   meetingsExported: '已导出 {count} 个会议',
   exportFailed: '导出失败',
+  exportReadFailed: '无法读取会议“{title}”的“{section}”。未保存任何文件，请重试。',
   preparingProgress: '正在准备 {done} / {total}…',
 
   // 首页背景。

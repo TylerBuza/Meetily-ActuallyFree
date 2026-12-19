@@ -5,6 +5,8 @@
  * single meeting's export.
  */
 import { invoke } from '@tauri-apps/api/core';
+import type { MessageKey } from '@/i18n';
+import { tNow } from '@/i18n/translate';
 import { exportSummaryAs, type ExportFormat } from '@/lib/exportSummary';
 import { blocksForExport, readExportTranscripts, summaryForExport } from '@/lib/meeting-export-content';
 import type { SummarySnapshot } from '@/lib/summary-watch';
@@ -14,11 +16,13 @@ import { formatDuration, formatWhen, parseDate } from '@/lib/dates';
 
 export type ExportPart = 'notes' | 'actions' | 'summary' | 'transcript';
 
-export const EXPORT_PARTS: Array<{ id: ExportPart; label: string }> = [
-  { id: 'notes', label: 'Your notes' },
-  { id: 'actions', label: 'Action items' },
-  { id: 'summary', label: 'AI summary' },
-  { id: 'transcript', label: 'Transcript' },
+// A language change can arrive between reads. Keep document headings stable;
+// only the picker and its failure notice use the current interface labels.
+export const EXPORT_PARTS: Array<{ id: ExportPart; label: string; labelKey: MessageKey }> = [
+  { id: 'notes', label: 'Your notes', labelKey: 'home.exportPartNotes' },
+  { id: 'actions', label: 'Action items', labelKey: 'home.exportPartActions' },
+  { id: 'summary', label: 'AI summary', labelKey: 'home.exportPartSummary' },
+  { id: 'transcript', label: 'Transcript', labelKey: 'home.exportPartTranscript' },
 ];
 
 export interface ExportableMeeting {
@@ -103,13 +107,13 @@ export async function meetingMarkdown(meeting: ExportableMeeting, parts: Set<Exp
 
   // The batch has one destination. A failed read must stop it before the
   // picker opens, even if earlier meetings were prepared successfully.
-  for (const { id, label } of EXPORT_PARTS) {
+  for (const { id, label, labelKey } of EXPORT_PARTS) {
     if (!parts.has(id)) continue;
     try {
       const body = await readSection(meeting.id, id);
       if (body) sections.push(`## ${label}\n\n${body}`);
     } catch (cause) {
-      throw new Error(`Could not read “${label}” for “${title}”. No file was saved. Please try again.`, { cause });
+      throw new Error(tNow('home.exportReadFailed', { section: tNow(labelKey), title }), { cause });
     }
   }
   return sections.join('\n\n');

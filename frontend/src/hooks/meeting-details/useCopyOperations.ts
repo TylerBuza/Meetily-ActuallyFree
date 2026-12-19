@@ -5,6 +5,7 @@
  */
 import { useCallback } from 'react';
 import { toast } from 'sonner';
+import { tNow } from '@/i18n/translate';
 import Analytics from '@/lib/analytics';
 import { exportSummaryAs, type ExportFormat } from '@/lib/exportSummary';
 import { readExportTranscripts, summaryForExport } from '@/lib/meeting-export-content';
@@ -73,14 +74,14 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
     try {
       const body = await transcriptBody();
       if (!body) {
-        toast.error('There is no transcript to copy yet');
+        toast.error(tNow('feedback.noTranscriptToCopy'));
         return;
       }
       await navigator.clipboard.writeText(document([['Transcript', body]]));
-      toast.success('Transcript copied');
+      toast.success(tNow('feedback.transcriptCopied'));
       await Analytics.trackCopy('transcript', { meeting_id: meeting.id }).catch(() => undefined);
     } catch (error) {
-      toast.error('Could not copy the transcript', { description: message(error) });
+      toast.error(tNow('feedback.couldNotCopyTranscript'), { description: message(error) });
     }
   }, [transcriptBody, document, meeting.id]);
 
@@ -88,14 +89,14 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
     try {
       const body = summaryBody();
       if (!body) {
-        toast.error('There is no summary to copy yet');
+        toast.error(tNow('feedback.noSummaryToCopy'));
         return;
       }
       await navigator.clipboard.writeText(document([['Summary', body]]));
-      toast.success('Summary copied');
+      toast.success(tNow('feedback.summaryCopied'));
       await Analytics.trackCopy('summary', { meeting_id: meeting.id }).catch(() => undefined);
     } catch (error) {
-      toast.error('Could not copy the summary', { description: message(error) });
+      toast.error(tNow('feedback.couldNotCopySummary'), { description: message(error) });
     }
   }, [summaryBody, document, meeting.id]);
 
@@ -109,7 +110,7 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
         if (content !== 'transcript') {
           const body = summaryBody();
           if (!body) {
-            toast.error('There is no summary to export yet');
+            toast.error(tNow('feedback.noSummaryToExport'));
             return false;
           }
           sections.push(['Summary', body.replace(/^(#{1,5})(\s)/gm, '#$1$2')]);
@@ -117,7 +118,7 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
         if (content !== 'summary') {
           const body = await transcriptBody(format === 'markdown' ? linkStyle : undefined, rows);
           if (!body) {
-            toast.error('There is no transcript to export yet');
+            toast.error(tNow('feedback.noTranscriptToExport'));
             return false;
           }
           sections.push(['Transcript', body]);
@@ -130,16 +131,22 @@ export function useCopyOperations({ meeting, meetingTitle, aiSummary }: UseCopyO
         }
         if (format === 'clipboard') {
           await navigator.clipboard.writeText(markdown);
-          toast.success(content === 'both' ? 'Transcript and summary copied' : `${content === 'summary' ? 'Summary' : 'Transcript'} copied`);
+          toast.success(
+            content === 'both'
+              ? tNow('feedback.transcriptAndSummaryCopied')
+              : content === 'summary'
+                ? tNow('feedback.summaryCopied')
+                : tNow('feedback.transcriptCopied'),
+          );
         } else {
           const saved = await exportSummaryAs(format, markdown, `${title} ${content === 'both' ? '' : content}`.trim());
           if (!saved) return false;
-          toast.success(`Exported as ${format === 'markdown' ? 'Markdown' : format.toUpperCase()}`);
+          toast.success(tNow('feedback.exportedAs', { format: format === 'markdown' ? 'Markdown' : format.toUpperCase() }));
         }
         await Analytics.trackFeatureUsed(`export_meeting_${content}_${format}`).catch(() => undefined);
         return true;
       } catch (error) {
-        toast.error('Export failed', { description: message(error) });
+        toast.error(tNow('feedback.exportFailed'), { description: message(error) });
         return false;
       }
     },
