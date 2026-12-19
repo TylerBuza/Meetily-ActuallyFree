@@ -47,6 +47,7 @@ pub mod transcription;
 
 // Shared utilities for import and retranscription
 pub(crate) mod common;
+mod batch;
 
 // Shared constants
 pub mod constants;

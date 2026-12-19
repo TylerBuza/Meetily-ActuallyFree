@@ -3,11 +3,12 @@
 // formats Symphonia can't handle (MKV, WebM, WMA)
 
 use anyhow::{anyhow, Result};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -25,6 +26,10 @@ const FFMPEG_ONLY_EXTENSIONS: &[&str] = &["mkv", "webm", "wma", "ogg"];
 /// Progress callback for long-running operations
 /// Returns current progress (0-100) and a message
 pub type ProgressCallback = Box<dyn Fn(u32, &str) + Send>;
+
+// Check even during whole-buffer transforms. In particular normalization uses
+// one peak across the recording, so pause must preserve both passes' cursors.
+const BLOCK: usize = 256 * 1024;
 
 /// Decoded audio data from a file
 #[derive(Debug, Clone)]
@@ -51,21 +56,28 @@ impl DecodedAudio {
 
     /// Convert decoded audio to Whisper format with optional progress callback
     pub fn to_whisper_format_with_progress(&self, progress_callback: Option<ProgressCallback>) -> Vec<f32> {
-        // Step 1: Convert to mono if needed
-        let mono_samples = if self.channels > 1 {
-            info!(
-                "Converting {} channels to mono ({} samples)",
-                self.channels,
-                self.samples.len()
-            );
-            audio_to_mono(&self.samples, self.channels)
-        } else {
-            self.samples.clone()
-        };
+        self.convert(progress_callback, None).expect("uncontrolled conversion cannot be interrupted")
+    }
+
+    pub(super) fn convert(
+        &self,
+        progress_callback: Option<ProgressCallback>,
+        checkpoint: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<Vec<f32>> {
+        let channels = self.channels.max(1) as usize;
+        let mut mono_samples = Vec::with_capacity(self.samples.len() / channels);
+        for frames in self.samples.chunks(BLOCK * channels) {
+            if let Some(check) = checkpoint { check()?; }
+            if channels == 1 {
+                mono_samples.extend_from_slice(frames);
+            } else {
+                mono_samples.extend(audio_to_mono(frames, self.channels));
+            }
+        }
 
         // Step 1.5: Normalize samples to valid range (-1.0 to 1.0)
         // Some audio files may have samples slightly outside this range
-        let mono_samples = normalize_audio_samples(mono_samples);
+        normalize_checked(&mut mono_samples, checkpoint)?;
 
         // Step 2: Resample to 16kHz if needed
         const WHISPER_SAMPLE_RATE: u32 = 16000;
@@ -77,14 +89,15 @@ impl DecodedAudio {
             // miss ~99% of speech in long recordings.
             const LARGE_FILE_THRESHOLD: usize = 14_400_000;
 
-            let mut resampled = if mono_samples.len() > LARGE_FILE_THRESHOLD {
+            let mut resampled = if mono_samples.len() > LARGE_FILE_THRESHOLD
+                || (checkpoint.is_some() && mono_samples.len() > self.sample_rate as usize * 60) {
                 info!(
                     "Chunked sinc resampling {} samples from {}Hz to {}Hz (large file mode)",
                     mono_samples.len(),
                     self.sample_rate,
                     WHISPER_SAMPLE_RATE
                 );
-                chunked_resample_with_progress(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE, progress_callback)
+                chunked_resample(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE, progress_callback, checkpoint)?
             } else {
                 info!(
                     "Resampling {} samples from {}Hz to {}Hz",
@@ -92,18 +105,28 @@ impl DecodedAudio {
                     self.sample_rate,
                     WHISPER_SAMPLE_RATE
                 );
-                resample_audio(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE)
+                if let Some(check) = checkpoint {
+                    check()?;
+                    // A failed conversion must not feed source-rate samples to
+                    // the 16 kHz batch clock and replace a correctly timed meeting.
+                    resample(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE)?
+                } else {
+                    resample_audio(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE)
+                }
             };
 
             // Clamp after resampling: the sinc resampler can overshoot
             // slightly beyond [-1.0, 1.0] (Gibbs phenomenon), which causes
             // VAD to reject samples with "Float sample must be in the range -1.0 to 1.0"
-            for s in &mut resampled {
-                *s = s.clamp(-1.0, 1.0);
+            for block in resampled.chunks_mut(BLOCK) {
+                if let Some(check) = checkpoint { check()?; }
+                for s in block {
+                    *s = s.clamp(-1.0, 1.0);
+                }
             }
-            resampled
+            Ok(resampled)
         } else {
-            mono_samples
+            Ok(mono_samples)
         }
     }
 }
@@ -123,14 +146,26 @@ impl DecodedAudio {
 /// CPU-bound, making this ideal for data parallelism.
 ///
 /// Falls back to [`resample_audio`] (single-pass sinc) if any chunk fails.
+#[cfg(test)]
 fn chunked_resample_with_progress(
     input: &[f32],
     from_rate: u32,
     to_rate: u32,
     progress_callback: Option<ProgressCallback>,
 ) -> Vec<f32> {
+    chunked_resample(input, from_rate, to_rate, progress_callback, None).unwrap()
+}
+
+pub(super) fn chunked_resample(
+    input: &[f32],
+    from_rate: u32,
+    to_rate: u32,
+    progress_callback: Option<ProgressCallback>,
+    checkpoint: Option<&dyn Fn() -> Result<()>>,
+) -> Result<Vec<f32>> {
+    anyhow::ensure!(from_rate > 0 && to_rate > 0, "Invalid sample rate");
     if input.is_empty() || from_rate == to_rate {
-        return input.to_vec();
+        return Ok(input.to_vec());
     }
 
     // 60 seconds of audio at the source sample rate per chunk
@@ -152,23 +187,26 @@ fn chunked_resample_with_progress(
 
     let total_chunks = chunk_ranges.len();
     info!(
-        "Parallel chunked sinc resampling: {} chunks of ~60s each with 100ms cross-fade ({} total samples)",
+        "Chunked sinc resampling: {} chunks of ~60s each with 100ms cross-fade ({} total samples)",
         total_chunks,
         input.len()
     );
 
-    // Resample all chunks in parallel — each is independent and CPU-bound
-    let resampled_chunks: Vec<Result<Vec<f32>>> = chunk_ranges
-        .par_iter()
-        .map(|&(chunk_start, chunk_end)| {
-            let chunk = &input[chunk_start..chunk_end];
-            resample(chunk, from_rate, to_rate)
-        })
-        .collect();
+    // Background batches use one chunk at a time. Parking the global Rayon
+    // pool for a recording would also park unrelated work submitted there.
+    let mut parallel = checkpoint.is_none().then(|| chunk_ranges.par_iter()
+        .map(|&(start, end)| resample(&input[start..end], from_rate, to_rate))
+        .collect::<Vec<_>>().into_iter());
 
     // Merge sequentially with cross-fade (order-dependent, must be serial)
     let mut output = Vec::with_capacity(estimated_output);
-    for (chunk_idx, result) in resampled_chunks.into_iter().enumerate() {
+    for (chunk_idx, (start, end)) in chunk_ranges.into_iter().enumerate() {
+        let result = if let Some(check) = checkpoint {
+            check()?;
+            resample(&input[start..end], from_rate, to_rate)
+        } else {
+            parallel.as_mut().unwrap().next().unwrap()
+        };
         match result {
             Ok(resampled) => {
                 if chunk_idx == 0 {
@@ -192,13 +230,16 @@ fn chunked_resample_with_progress(
                 }
             }
             Err(e) => {
+                if checkpoint.is_some() {
+                    return Err(e);
+                }
                 warn!(
                     "Resampling failed on chunk {}/{}: {}, falling back to single-pass sinc resampler",
                     chunk_idx + 1,
                     total_chunks,
                     e
                 );
-                return resample_audio(input, from_rate, to_rate);
+                return Ok(resample_audio(input, from_rate, to_rate));
             }
         }
 
@@ -220,45 +261,34 @@ fn chunked_resample_with_progress(
     }
 
     info!(
-        "Parallel chunked sinc resampling complete: {} -> {} samples",
+        "Chunked sinc resampling complete: {} -> {} samples",
         input.len(),
         output.len()
     );
-    output
+    Ok(output)
 }
 
-/// Normalize audio samples to the valid range (-1.0 to 1.0)
-/// This handles audio files that may have samples slightly outside the expected range
+#[cfg(test)]
 fn normalize_audio_samples(mut samples: Vec<f32>) -> Vec<f32> {
-    // First, find the maximum absolute value
-    let max_abs = samples
-        .iter()
-        .filter(|s| s.is_finite())
-        .map(|s| s.abs())
-        .fold(0.0f32, |a, b| a.max(b));
-
-    if max_abs > 1.0 {
-        // Audio exceeds valid range - normalize by scaling
-        info!(
-            "Audio samples exceed valid range (max: {:.3}), normalizing...",
-            max_abs
-        );
-        let scale = 1.0 / max_abs;
-        for sample in &mut samples {
-            *sample *= scale;
-        }
-    }
-
-    // Also clamp any remaining edge cases (NaN, infinity, etc.)
-    for sample in &mut samples {
-        if !sample.is_finite() {
-            *sample = 0.0;
-        } else {
-            *sample = sample.clamp(-1.0, 1.0);
-        }
-    }
-
+    normalize_checked(&mut samples, None).unwrap();
     samples
+}
+
+fn normalize_checked(samples: &mut [f32], checkpoint: Option<&dyn Fn() -> Result<()>>) -> Result<()> {
+    let mut peak = 1.0_f32;
+    for block in samples.chunks(BLOCK) {
+        if let Some(check) = checkpoint { check()?; }
+        peak = block.iter().filter(|s| s.is_finite())
+            .fold(peak, |max, sample| max.max(sample.abs()));
+    }
+    let scale = 1.0 / peak;
+    for block in samples.chunks_mut(BLOCK) {
+        if let Some(check) = checkpoint { check()?; }
+        for sample in block {
+            *sample = if sample.is_finite() { (*sample * scale).clamp(-1.0, 1.0) } else { 0.0 };
+        }
+    }
+    Ok(())
 }
 
 /// Check if a file extension requires ffmpeg pre-conversion
@@ -269,14 +299,16 @@ fn needs_ffmpeg_conversion(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Convert an audio file to WAV using ffmpeg for formats Symphonia can't decode.
-///
-/// Returns a `TempPath` that auto-deletes the temporary WAV file when dropped.
-/// The caller must keep the `TempPath` alive until decoding of the WAV is complete.
-fn convert_to_wav_with_ffmpeg(
+/// FFmpeg's stdout is a bounded pipe. When a job parks, the decoder fills the
+/// pipe and stops until the very same worker resumes reading. No restarting at
+/// a guessed timestamp, background conversion during a call or orphan on cancel.
+pub(crate) fn ffmpeg_wav(
     input_path: &Path,
-    progress_callback: Option<&ProgressCallback>,
+    mono_16k: bool,
+    strict: bool,
+    checkpoint: impl Fn() -> Result<()>,
 ) -> Result<tempfile::TempPath> {
+    checkpoint()?;
     let ffmpeg_path = find_ffmpeg_path().ok_or_else(|| {
         anyhow!(
             "FFmpeg not found. FFmpeg is required to decode .{} files. \
@@ -289,47 +321,26 @@ fn convert_to_wav_with_ffmpeg(
     })?;
 
     // Imported media may live in a read-only directory; conversion needs no rename.
-    let temp_file = tempfile::Builder::new()
+    let mut temp_file = tempfile::Builder::new()
         .prefix(".meetily_decode_")
         .suffix(".wav")
         .tempfile()
         .map_err(|e| anyhow!("Failed to create temporary WAV file: {}", e))?;
 
-    let temp_path = temp_file.into_temp_path();
-
-    info!(
-        "Converting .{} to temporary WAV via ffmpeg: {} -> {}",
-        input_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("unknown"),
-        input_path.display(),
-        temp_path.display()
-    );
-
-    if let Some(cb) = progress_callback {
-        cb(0, "Converting audio format with FFmpeg...");
-    }
-
-    let input_str = input_path
-        .to_str()
-        .ok_or_else(|| anyhow!("Invalid input path (non-UTF8)"))?;
-    let output_str = temp_path
-        .to_str()
-        .ok_or_else(|| anyhow!("Invalid temp path (non-UTF8)"))?;
-
     let mut command = Command::new(&ffmpeg_path);
+    command.args(["-nostdin", "-loglevel", "error"]);
+    if strict {
+        command.arg("-xerror");
+    }
+    command.arg("-i").arg(input_path).arg("-vn");
+    if mono_16k {
+        command.args(["-ac", "1", "-ar", "16000"]);
+    }
     command
-        .args([
-            "-i", input_str,
-            "-vn",                  // Strip video tracks
-            "-acodec", "pcm_s16le", // Output PCM WAV (Symphonia handles natively)
-            "-y",                   // Overwrite without prompt
-            output_str,
-        ])
+        .args(["-c:a", "pcm_s16le", "-f", "wav", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
 
     // Hide console window on Windows
     #[cfg(target_os = "windows")]
@@ -339,52 +350,88 @@ fn convert_to_wav_with_ffmpeg(
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    debug!("FFmpeg conversion command: {:?}", command);
-
-    #[allow(clippy::zombie_processes)]
     let child = command
         .spawn()
         .map_err(|e| anyhow!("Failed to spawn ffmpeg process: {}", e))?;
+    copy_ffmpeg_output(child, &mut temp_file, checkpoint)?;
+    finish_wave_header(temp_file.as_file_mut())?;
+    Ok(temp_file.into_temp_path())
+}
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow!("Failed to wait for ffmpeg process: {}", e))?;
+// ChildStdout::read can block for the entire probe, or while FFmpeg is waiting
+// on a slow source. Keep checkpoints on the owner's thread (including its
+// scoped speaker state), even before the first audio packet is available.
+fn copy_ffmpeg_output(
+    child: Child,
+    output: &mut impl Write,
+    checkpoint: impl Fn() -> Result<()>,
+) -> Result<()> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    use std::time::Duration;
 
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    debug!("FFmpeg stderr: {}", stderr_text);
-
-    if !output.status.success() {
-        error!(
-            "FFmpeg conversion failed (exit code: {}): {}",
-            output.status, stderr_text
-        );
-        return Err(anyhow!(
-            "FFmpeg conversion failed with exit code: {}. \
-             The file may be corrupted or in an unsupported format.",
-            output.status
-        ));
+    struct Converter(Child);
+    impl Drop for Converter {
+        fn drop(&mut self) {
+            // Child::kill is a no-op after a successful wait. On cancellation
+            // or unwind, close the pipe *before* the scope joins the reader.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
-    // Verify output file exists and has content
-    let output_meta = std::fs::metadata(&temp_path)
-        .map_err(|e| anyhow!("FFmpeg output file not found: {}", e))?;
+    std::thread::scope(|scope| {
+        let mut converter = Converter(child);
+        let mut input = converter.0.stdout.take().ok_or_else(|| anyhow!("FFmpeg output unavailable"))?;
+        let (sender, receiver) = sync_channel(1);
+        let reader = std::thread::Builder::new()
+            .name("ffmpeg-output".into())
+            .spawn_scoped(scope, move || -> std::io::Result<()> {
+                let mut block = vec![0; 64 * 1024];
+                loop {
+                    let size = input.read(&mut block)?;
+                    if size == 0 || sender.send(block[..size].to_vec()).is_err() {
+                        return Ok(());
+                    }
+                }
+            })?;
+        loop {
+            checkpoint()?;
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(bytes) => output.write_all(&bytes)?,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        reader.join().map_err(|_| anyhow!("FFmpeg output reader stopped unexpectedly"))??;
+        let status = converter.0.wait()?;
+        anyhow::ensure!(status.success(), "FFmpeg failed to decode the recording ({status}).");
+        Ok(())
+    })
+}
 
-    if output_meta.len() == 0 {
-        return Err(anyhow!(
-            "FFmpeg produced an empty output file. The input may contain no audio."
-        ));
+// Non-seekable WAV writers leave both lengths as 0xffffffff. Repair them
+// after streaming so the existing WAV readers see the actual duration.
+fn finish_wave_header(file: &mut std::fs::File) -> Result<()> {
+    let size = file.metadata()?.len();
+    anyhow::ensure!(size >= 44 && size - 8 <= u32::MAX as u64, "Invalid FFmpeg WAV size");
+    file.seek(SeekFrom::Start(4))?;
+    file.write_all(&((size - 8) as u32).to_le_bytes())?;
+    let mut pos = 12;
+    while pos + 8 <= size {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header)?;
+        if &header[..4] == b"data" {
+            let len = size - pos - 8;
+            anyhow::ensure!(len > 0, "FFmpeg produced empty audio");
+            file.seek(SeekFrom::Start(pos + 4))?;
+            file.write_all(&(len as u32).to_le_bytes())?;
+            return Ok(());
+        }
+        let len = u32::from_le_bytes(header[4..].try_into()?) as u64;
+        pos += 8 + len + (len & 1);
     }
-
-    if let Some(cb) = progress_callback {
-        cb(100, "FFmpeg conversion complete");
-    }
-
-    info!(
-        "FFmpeg conversion complete: {} bytes output",
-        output_meta.len()
-    );
-
-    Ok(temp_path)
+    Err(anyhow!("FFmpeg produced an invalid WAV file"))
 }
 
 /// Decode an audio file (MP4, M4A, WAV, etc.) to raw samples
@@ -397,6 +444,16 @@ pub fn decode_audio_file_with_progress(
     path: &Path,
     progress_callback: Option<ProgressCallback>,
 ) -> Result<DecodedAudio> {
+    decode_checked(path, progress_callback, None, false)
+}
+
+pub(super) fn decode_checked(
+    path: &Path,
+    progress_callback: Option<ProgressCallback>,
+    checkpoint: Option<&dyn Fn() -> Result<()>>,
+    replacing_transcript: bool,
+) -> Result<DecodedAudio> {
+    if let Some(check) = checkpoint { check()?; }
     info!("Decoding audio file: {}", path.display());
 
     // OGG can contain Opus, which Symphonia cannot decode. FFmpeg handles both
@@ -413,7 +470,10 @@ pub fn decode_audio_file_with_progress(
                     .and_then(|e| e.to_str())
                     .unwrap_or("unknown")
             );
-            let temp_path = convert_to_wav_with_ffmpeg(path, progress_callback.as_ref())?;
+            if let Some(cb) = &progress_callback { cb(0, "Converting audio format with FFmpeg..."); }
+            let temp_path = ffmpeg_wav(path, false, replacing_transcript, || {
+                checkpoint.map_or(Ok(()), |check| check())
+            })?;
             let wav_path = temp_path.to_path_buf();
             (Some(temp_path), Cow::Owned(wav_path))
         } else {
@@ -458,6 +518,7 @@ pub fn decode_audio_file_with_progress(
         .codec_params
         .sample_rate
         .ok_or_else(|| anyhow!("Unknown sample rate"))?;
+    anyhow::ensure!(sample_rate > 0, "Invalid sample rate");
 
     let mut channels = track
         .codec_params
@@ -479,25 +540,41 @@ pub fn decode_audio_file_with_progress(
     let mut all_samples: Vec<f32> = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
-    // Calculate expected samples for progress tracking
-    let expected_duration = track.codec_params.n_frames
-        .map(|frames| frames as f64 / sample_rate as f64);
+    // n_frames uses the container time base. In particular, an HE-AAC
+    // decoder may return a different sample rate from the track header.
+    let expected_duration = track.codec_params.n_frames.map(|frames| {
+        if let Some(base) = track.codec_params.time_base {
+            let time = base.calc_time(frames);
+            time.seconds as f64 + time.frac
+        } else {
+            frames as f64 / sample_rate as f64
+        }
+    });
     let expected_samples = expected_duration
         .map(|dur| (dur * sample_rate as f64 * channels as f64) as usize);
 
     let mut last_progress = 0u32;
+    let mut packets = 0usize;
 
     loop {
+        if packets % 128 == 0 {
+            if let Some(check) = checkpoint { check()?; }
+        }
+        packets += 1;
         // Get the next packet
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(symphonia::core::errors::Error::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                // End of file
+                // Also returned when a file ends in the middle of a packet.
+                // Check declared track duration before replacing saved text.
                 break;
             }
             Err(e) => {
+                if replacing_transcript {
+                    return Err(anyhow!("Audio packet read failed: {e}"));
+                }
                 warn!("Error reading packet: {}", e);
                 break;
             }
@@ -523,6 +600,7 @@ pub fn decode_audio_file_with_progress(
                     }
                     // Detect actual channel count from decoded audio (metadata may be wrong/missing)
                     let actual_channels = spec.channels.count() as u16;
+                    anyhow::ensure!(sample_rate > 0 && actual_channels > 0, "Invalid audio format");
                     if actual_channels != channels {
                         info!(
                             "Channel count corrected: metadata={} actual={} (using actual)",
@@ -549,6 +627,9 @@ pub fn decode_audio_file_with_progress(
                 }
             }
             Err(e) => {
+                if replacing_transcript {
+                    return Err(anyhow!("Audio packet decode failed: {e}"));
+                }
                 warn!("Error decoding packet: {}", e);
                 continue;
             }
@@ -566,6 +647,24 @@ pub fn decode_audio_file_with_progress(
 
     let total_frames = all_samples.len() / channels as usize;
     let duration_seconds = total_frames as f64 / sample_rate as f64;
+    if replacing_transcript {
+        // WAV/FLAC carry sample counts; MP4 may include encoder padding.
+        // Raw AAC/MP3 durations can be bitrate estimates, so don't use those
+        // to reject a valid file. Imports keep their existing best-effort path.
+        let extension = decode_path.extension().and_then(|v| v.to_str())
+            .unwrap_or_default().to_ascii_lowercase();
+        let tolerance = match extension.as_str() {
+            "wav" | "flac" => Some(0.5 / sample_rate as f64),
+            "mp4" | "m4a" => Some(0.25),
+            _ => None,
+        };
+        if let (Some(expected), Some(tolerance)) = (expected_duration, tolerance) {
+            anyhow::ensure!(
+                duration_seconds + tolerance >= expected,
+                "Recording ended early ({duration_seconds:.2}s decoded, {expected:.2}s expected)."
+            );
+        }
+    }
 
     info!(
         "Decoded {} samples ({:.2}s) at {}Hz, {} channels",
@@ -588,6 +687,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retranscription_queue_can_cancel_while_ffmpeg_is_still_waiting_for_input() {
+        use std::time::Duration;
+        // Keep stdin open without writing any audio. If cancellation ever
+        // waits for a stdout read, the safety timeout closes it and fails.
+        let mut child = Command::new(find_ffmpeg_path().expect("FFmpeg required"))
+            .args(["-loglevel", "error", "-f", "s16le", "-ar", "16000", "-i", "pipe:0",
+                   "-f", "wav", "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let (closed, stop) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let result = stop.recv_timeout(Duration::from_secs(5));
+            drop(input);
+            result
+        });
+        let checks = std::cell::Cell::new(0);
+        let result = copy_ffmpeg_output(child, &mut std::io::sink(), || {
+            checks.set(checks.get() + 1);
+            anyhow::ensure!(checks.get() < 3, "cancelled during probe");
+            Ok(())
+        });
+        closed.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "cancelled during probe");
+    }
+
+    #[test]
+    fn retranscription_queue_rejects_a_zero_rate_before_building_chunk_ranges() {
+        assert!(chunked_resample(&[0.1], 0, 16_000, None, Some(&|| Ok(()))).is_err());
+    }
+
+    #[test]
+    fn retranscription_queue_rejects_partial_eof_without_changing_import_decoding() {
+        let ffmpeg = find_ffmpeg_path().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        for (name, options) in [
+            ("audio.wav", &["-c:a", "pcm_s16le"][..]),
+            ("audio.mp4", &["-c:a", "aac", "-movflags", "+faststart"][..]),
+        ] {
+            let input = directory.path().join(name);
+            let output = Command::new(&ffmpeg)
+                .args(["-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=4"])
+                .args(options)
+                .arg(&input)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let complete = decode_checked(&input, None, Some(&|| Ok(())), true).unwrap();
+            assert!(complete.duration_seconds >= 3.99);
+            let mut bytes = std::fs::read(&input).unwrap();
+            bytes.truncate(bytes.len() / 2);
+            if name.ends_with(".mp4") {
+                // Keep a readable outer atom with a truncated sample table
+                // payload. Otherwise probing fails before packet decoding.
+                let at = bytes.windows(4).position(|window| window == b"mdat").unwrap() - 4;
+                let size = (bytes.len() - at) as u32;
+                bytes[at..at + 4].copy_from_slice(&size.to_be_bytes());
+            }
+            std::fs::write(&input, bytes).unwrap();
+            assert!(decode_audio_file(&input).unwrap().duration_seconds < 3.0);
+            let err = decode_checked(&input, None, Some(&|| Ok(())), true).unwrap_err();
+            assert!(err.to_string().contains("ended early"), "{name}: {err}");
+        }
+    }
+
+    #[test]
     fn decode_he_aac_uses_decoded_rate_and_preserves_duration() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/he_aac_48k_5s.m4a");
@@ -595,6 +763,11 @@ mod tests {
         assert_eq!(decoded.sample_rate, 24000);
         assert!((decoded.duration_seconds - 5.16).abs() < 0.5);
         assert!((decoded.to_whisper_format().len() as f64 / 16000.0 - 5.16).abs() < 0.5);
+        // An intact HE-AAC recording must also pass the replacement guard.
+        // The container counts 48 kHz frames; the decoder emits 24 kHz PCM.
+        let checked = decode_checked(&path, None, Some(&|| Ok(())), true).unwrap();
+        assert_eq!(checked.sample_rate, decoded.sample_rate);
+        assert_eq!(checked.samples, decoded.samples);
     }
 
     #[test]
@@ -777,6 +950,27 @@ mod tests {
         // Should complete without error and produce valid output
         assert!(!result.is_empty());
         assert!(result.len() < 1000); // Downsampled
+    }
+
+    #[test]
+    fn retranscription_queue_can_stop_during_conversion_and_keeps_one_normalization_peak() {
+        let mut stereo = vec![1_f32; (BLOCK + 1) * 2];
+        stereo[BLOCK * 2] = 3.0;
+        let audio = DecodedAudio {
+            samples: stereo, sample_rate: 16_000, channels: 2,
+            duration_seconds: (BLOCK + 1) as f64 / 16_000.0,
+        };
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            anyhow::ensure!(calls.get() < 4, "stopped");
+            Ok(())
+        };
+        assert_eq!(audio.convert(None, Some(&check)).unwrap_err().to_string(), "stopped");
+        let converted = audio.convert(None, Some(&|| Ok(()))).unwrap();
+        assert_eq!(converted.len(), BLOCK + 1);
+        assert!(converted[..BLOCK].iter().all(|&s| s == 0.5));
+        assert_eq!(converted[BLOCK], 1.0);
     }
 
     #[test]

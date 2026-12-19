@@ -52,6 +52,7 @@ impl DiarizationModels {
         }
 
         let build = |path: &Path| -> Result<Session> {
+            let _inference = crate::audio::retranscription::speakers::inference()?;
             Ok(Session::builder()?
                 .with_optimization_level(GraphOptimizationLevel::Level3)?
                 .with_execution_providers(vec![CPUExecutionProvider::default().build()])?
@@ -93,6 +94,7 @@ impl DiarizationModels {
     /// Run segmentation on a single window (16 kHz mono). Returns per-frame
     /// local-speaker activity `[frames][MAX_LOCAL_SPEAKERS]`.
     pub fn segment_window(&mut self, window: &[f32]) -> Result<Vec<[bool; MAX_LOCAL_SPEAKERS]>> {
+        let _inference = crate::audio::retranscription::speakers::inference()?;
         let n = window.len();
         let arr = Array3::<f32>::from_shape_vec((1, 1, n), window.to_vec())?;
         let outputs = self
@@ -136,6 +138,7 @@ impl DiarizationModels {
 
     /// Extract a length-normalized 128-d x-vector for a 16 kHz mono segment.
     pub fn embed(&mut self, segment: &[f32]) -> Result<Vec<f32>> {
+        crate::audio::retranscription::speakers::checkpoint()?;
         let feats = dsp::compute_fbank(segment);
         if feats.is_empty() {
             return Err(anyhow!("segment too short for fbank"));
@@ -150,6 +153,7 @@ impl DiarizationModels {
         // Scope the session borrow so `outputs` is dropped before we call
         // `transform_xvector` (which needs an immutable borrow of `self`).
         let emb: Vec<f32> = {
+            let _inference = crate::audio::retranscription::speakers::inference()?;
             let outputs = self
                 .embedding
                 .run(inputs!["fbank" => TensorRef::from_array_view(arr.view())?])?;

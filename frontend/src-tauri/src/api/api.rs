@@ -1000,8 +1000,12 @@ pub async fn api_delete_meeting<R: Runtime>(
 
     let pool = state.db_manager.pool();
 
+    // Also serialize against post-commit transcript/metadata file writes.
+    // A rejected deletion must leave the job intact.
+    let _publication = crate::audio::retranscription::PUBLICATION.lock().await;
     match MeetingsRepository::delete_meeting(pool, &meeting_id).await {
         Ok(Some(deleted)) => {
+            crate::audio::retranscription::QUEUE.deleted(&meeting_id);
             if let Some(process_id) = deleted.summary_process_id {
                 crate::summary::cancel_deleted_meeting(&meeting_id, &process_id);
             }

@@ -183,10 +183,11 @@ pub fn name_live_nemotron_turn(label: &str, samples: &[f32]) -> Option<String> {
 pub fn match_offline_speakers(track: &Path, segments: &[super::DiarizationSegment]) -> Result<HashMap<usize, String>> {
     let profiles = load_for_matching()?;
     if profiles.is_empty() { return Ok(HashMap::new()); }
-    let audio = crate::audio::decoder::decode_audio_file(track)?.to_whisper_format();
+    let audio = crate::audio::retranscription::speakers::profile_audio(track)?;
     let mut models = DiarizationModels::load(&super::diarization_model_dir())?;
     let mut vectors: HashMap<usize, Vec<Vec<f32>>> = HashMap::new();
     for segment in segments {
+        crate::audio::retranscription::speakers::checkpoint()?;
         let duration = segment.end - segment.start;
         // Cross-track overlap with the local mic does not contaminate the
         // separate system file. Only another remote channel makes it unsafe.

@@ -155,6 +155,7 @@ impl RecordingManager {
         ) {
             self.state.stop_recording();
             self.state.cleanup();
+            self.recording_saver.abort_start().await;
             return Err(error);
         }
         self.recording_saver.set_device_info(
@@ -172,7 +173,18 @@ impl RecordingManager {
         } else {
             None
         };
-        self.stream_manager.start_streams_with_per_app(microphone_device.clone(), system_device.clone(), per_app_opt, None).await?;
+        if let Err(error) = self.stream_manager.start_streams_with_per_app(
+            microphone_device.clone(), system_device.clone(), per_app_opt, None,
+        ).await {
+            // A chosen-app stream can fail after the mic opened. Retire it,
+            // join the pipeline and close its saver before Start releases live
+            // priority. No successful recording exists to receive a later Stop.
+            if let Err(cleanup) = self.stop_streams_and_force_flush().await {
+                error!("Failed to shut down partial capture after a startup error: {cleanup}");
+            }
+            self.recording_saver.abort_start().await;
+            return Err(error);
+        }
 
         // Start device monitoring to detect disconnects (skip system device monitoring if per-app)
         if let Some(ref mut monitor) = self.device_monitor {

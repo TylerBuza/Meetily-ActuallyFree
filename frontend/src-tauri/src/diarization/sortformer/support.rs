@@ -68,12 +68,18 @@ pub fn extract_3d_f32(value: &DynValue, name: &str) -> Result<Array3<f32>> {
     Ok(array.to_owned())
 }
 
-pub fn apply_preemphasis(audio: &[f32], factor: f32) -> Vec<f32> {
-    let Some(first) = audio.first() else { return Vec::new(); };
+pub fn apply_preemphasis(audio: &[f32], factor: f32) -> Result<Vec<f32>> {
+    let Some(first) = audio.first() else { return Ok(Vec::new()); };
     let mut result = Vec::with_capacity(audio.len());
     result.push(*first);
-    result.extend(audio.windows(2).map(|w| w[1] - factor * w[0]));
-    result
+    // Include the previous sample across blocks. Resetting the filter on
+    // resume would insert a discontinuity before computing the mel features.
+    for start in (1..audio.len()).step_by(256 * 1024) {
+        crate::audio::retranscription::speakers::checkpoint()?;
+        let end = (start + 256 * 1024).min(audio.len());
+        result.extend(audio[start - 1..end].windows(2).map(|w| w[1] - factor * w[0]));
+    }
+    Ok(result)
 }
 
 pub fn create_mel_filterbank(n_fft: usize, n_mels: usize, sample_rate: usize) -> Array2<f32> {

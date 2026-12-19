@@ -157,6 +157,16 @@ pub async fn generate_with_builtin(
     // Apply model-specific chat template
     let formatted_prompt =
         models::format_prompt(&model_def.template, system_prompt, user_prompt)?;
+    // Wait before taking a manager reference: the preceding batch may detach
+    // the old idle sidecar. Hold through generation, including cancellation.
+    let _generation = match cancellation_token {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(anyhow!("Generation cancelled before sidecar startup")),
+            guard = crate::audio::common::prepare_for_llm() => guard,
+        },
+        None => crate::audio::common::prepare_for_llm().await,
+    };
     // Get or initialize sidecar manager
     let manager = {
         let mut global_manager = SIDECAR_MANAGER.lock().await;
@@ -167,10 +177,6 @@ pub async fn generate_with_builtin(
         }
         global_manager.clone().unwrap()
     };
-
-    // Mutual exclusion: free Whisper/Parakeet VRAM before loading the LLM
-    // (skipped automatically if a recording is in progress).
-    crate::audio::common::prepare_for_llm().await;
 
     // Ensure sidecar is running with this model
     manager.ensure_running(model_path.clone()).await?;

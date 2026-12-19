@@ -60,6 +60,11 @@ async fn start_live_diarization<R: Runtime>(app: &AppHandle<R>) {
 // Simple recording state tracking
 static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 static IS_STOPPING: AtomicBool = AtomicBool::new(false);
+// A start attempt owns its reservation on the stack until capture succeeds.
+// Native Stop (also compact/tray/fatal) owns the successful reservation; a
+// WebView reload, a failed duplicate Start or pausing capture cannot release it.
+static LIVE_RESERVATION: Mutex<Option<super::retranscription::LiveReservation<'static>>> =
+    Mutex::new(None);
 
 pub(super) fn is_stopping() -> bool {
     IS_STOPPING.load(Ordering::SeqCst)
@@ -70,6 +75,9 @@ struct StopGuard;
 impl Drop for StopGuard {
     fn drop(&mut self) {
         IS_STOPPING.store(false, Ordering::SeqCst);
+        if !IS_RECORDING.load(Ordering::SeqCst) {
+            LIVE_RESERVATION.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
     }
 }
 
@@ -324,6 +332,48 @@ pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
     start_recording_with_meeting_name(app, None, InitialMutes::default()).await
 }
 
+// Reserve live priority before joining the model lock queue. A duplicate
+// attempt may release only its own reservation, never the running session's
+// model. For every other error (including device or saver setup) finish
+// cleanup under the lock before allowing a parked batch to reload.
+async fn with_live_priority(
+    start: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let live = super::retranscription::QUEUE.reserve_recording();
+    let _engines = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
+    if recording_busy() || LIVE_RESERVATION.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Err("Recording already in progress".into());
+    }
+    match start.await {
+        Ok(()) => {
+            *LIVE_RESERVATION.lock().unwrap_or_else(|e| e.into_inner()) = Some(live);
+            Ok(())
+        }
+        Err(error) => {
+            super::common::unload_both_stt_engines().await;
+            Err(error)
+        }
+    }
+}
+
+async fn prepare_live_engine<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<transcription::TranscriptionEngine, String> {
+    wait(Stage::SttMemoryPreparation, super::common::prepare_for_stt()).await;
+    track(
+        Stage::ModelValidation,
+        track(Stage::LiveTranscriptionInit, transcription::validate_transcription_model_ready(app)),
+    ).await.map_err(|error| {
+        error!("Model validation failed: {error}");
+        let _ = app.emit("transcription-error", serde_json::json!({
+            "error": error,
+            "userMessage": format!("Recording cannot start: {error}"),
+            "actionable": false
+        }));
+        error
+    })
+}
+
 /// Start recording with default devices and optional meeting name
 pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
@@ -332,7 +382,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 ) -> Result<(), String> {
     track(
         Stage::RecordingStart,
-        start_recording_with_meeting_name_inner(app, meeting_name, initial_mutes),
+        with_live_priority(start_recording_with_meeting_name_inner(app, meeting_name, initial_mutes)),
     ).await
 }
 
@@ -346,15 +396,6 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         meeting_name
     );
 
-    let _engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
-
-    // Check if already recording
-    let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
-    info!("ðŸ” IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state {
-        return Err("Recording already in progress".to_string());
-    }
-
     // Invalidate recovery before any startup work, including failed starts.
     let _recovery = super::incremental_saver::RECOVERY.starting().await;
     // Drop before releasing the lifecycle lock, including validation failures.
@@ -365,22 +406,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     runtime_result.map_err(|error| {
         map_recording_start_error(crate::onnx_runtime::InitializationError(error).into())
     })?;
-    // Validate that transcription models are available before starting recording
-    info!("ðŸ” Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = track(Stage::ModelValidation, transcription::validate_transcription_model_ready(&app)).await {
-        error!("Model validation failed: {}", validation_error);
-
-        // Emit error event for frontend - actionable: false to show toast instead of modal
-        // (download progress is already shown in top-right toast)
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": validation_error,
-            "userMessage": "Recording cannot start: Transcription model is still downloading. Please wait for the download to complete.",
-            "actionable": false
-        }));
-
-        return Err(validation_error);
-    }
-    info!("âœ… Transcription model validation passed");
+    let engine = prepare_live_engine(&app).await?;
 
     let device_diagnostic = Span::start(Stage::DeviceResolution);
     // Async-first approach - no more blocking operations!
@@ -505,13 +531,6 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
     // simply fall back to capture-source labels.
     reset_speech_detected_flag(); // Reset for new recording session
 
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
     // CRITICAL: Listen for transcript-update events and save to recording manager
     // This enables transcript history persistence for page reload sync
     // Store listener ID for cleanup during stop_recording to ensure microphone is released
@@ -577,6 +596,11 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
 
+    // A ready model can emit immediately. Install persistence and announce
+    // the new session before consuming even the first buffered capture turn.
+    let task = transcription::start_transcription_task(app.clone(), transcription_receiver, engine);
+    *TRANSCRIPTION_TASK.lock().unwrap() = Some(task);
+
     info!("âœ… Recording started successfully with async-first approach");
 
     Ok(())
@@ -601,7 +625,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 ) -> Result<(), String> {
     track(
         Stage::RecordingStart,
-        start_recording_with_devices_and_meeting_inner(app, mic_device_name, system_device_name, meeting_name, initial_mutes),
+        with_live_priority(start_recording_with_devices_and_meeting_inner(
+            app, mic_device_name, system_device_name, meeting_name, initial_mutes,
+        )),
     ).await
 }
 
@@ -617,15 +643,6 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
         mic_device_name, system_device_name, meeting_name
     );
 
-    let _engine_lifecycle_guard = wait(Stage::LifecycleLock, super::common::acquire_engine_lifecycle_lock()).await;
-
-    // Check if already recording
-    let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
-    info!("ðŸ” IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state {
-        return Err("Recording already in progress".to_string());
-    }
-
     let _recovery = super::incremental_saver::RECOVERY.starting().await;
     let _tray_start = crate::tray::recording_starting(&app);
     let runtime_diagnostic = Span::start(Stage::RuntimeCheck);
@@ -634,22 +651,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     runtime_result.map_err(|error| {
         map_recording_start_error(crate::onnx_runtime::InitializationError(error).into())
     })?;
-    // Validate that transcription models are available before starting recording
-    info!("ðŸ” Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = track(Stage::ModelValidation, transcription::validate_transcription_model_ready(&app)).await {
-        error!("Model validation failed: {}", validation_error);
-
-        // Emit error event for frontend - actionable: false to show toast instead of modal
-        // (download progress is already shown in top-right toast)
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": validation_error,
-            "userMessage": "Recording cannot start: Transcription model is still downloading. Please wait for the download to complete.",
-            "actionable": false
-        }));
-
-        return Err(validation_error);
-    }
-    info!("âœ… Transcription model validation passed");
+    let engine = prepare_live_engine(&app).await?;
 
     let device_diagnostic = Span::start(Stage::DeviceResolution);
     let preferences = preferences_for_start(&app).await?;
@@ -757,13 +759,6 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     // simply fall back to capture-source labels.
     reset_speech_detected_flag(); // Reset for new recording session
 
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
     // CRITICAL: Listen for transcript-update events and save to recording manager
     // This enables transcript history persistence for page reload sync
     // Store listener ID for cleanup during stop_recording to ensure microphone is released
@@ -829,6 +824,11 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
     })) {
         warn!("Recording started, but the recording-started event failed: {}", error);
     }
+
+    // Keep the same listener → started → first transcript order for both
+    // entry points. Stop and fatal teardown wait for this lifecycle lock.
+    let task = transcription::start_transcription_task(app.clone(), transcription_receiver, engine);
+    *TRANSCRIPTION_TASK.lock().unwrap() = Some(task);
 
     info!("âœ… Recording started with custom devices using async-first approach");
 
@@ -947,14 +947,14 @@ async fn stop_recording_impl<R: Runtime>(
         }),
     );
 
-    // Wait for transcription task with enhanced progress monitoring (NO TIMEOUT - we must process all chunks)
+    // Keep live priority through drain, including the abort-and-join path.
     let transcription_task = {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         global_task.take()
     };
 
     if let Some(mut task_handle) = transcription_task {
-        info!("â³ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
+        info!("Waiting for queued transcription chunks (10 minute limit)");
 
         // Enhanced progress monitoring during shutdown
         let progress_app = app.clone();
@@ -1017,7 +1017,7 @@ async fn stop_recording_impl<R: Runtime>(
         }
     }
 
-    // Step 3: Now safely unload Whisper model after ALL chunks are processed
+    // Step 3: The dispatcher and its workers no longer own any model calls.
     let _ = app.emit(
         "recording-shutdown-progress",
         serde_json::json!({
@@ -1029,82 +1029,7 @@ async fn stop_recording_impl<R: Runtime>(
 
     info!("ðŸ§  All transcript chunks processed. Now safely unloading transcription model...");
 
-    // Determine which provider was used and unload the appropriate model (with timeout)
-    let config = match tokio::time::timeout(
-        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-    )
-    .await
-    {
-        Ok(Ok(Some(config))) => Some(config.provider),
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            warn!("âš ï¸ Failed to get transcript config: {:?}", e);
-            None
-        }
-        Err(_) => {
-            warn!("â±ï¸ Transcript config timeout (30s), continuing shutdown");
-            None
-        }
-    };
-
-    match config.as_deref() {
-        Some("parakeet") => {
-            info!("ðŸ¦œ Unloading Parakeet model...");
-            let engine_clone = {
-                let engine_guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Parakeet model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("âœ… Parakeet model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("âš ï¸ Failed to unload Parakeet model '{}'", current_model);
-                }
-            } else {
-                warn!("âš ï¸ No Parakeet engine found to unload model");
-            }
-        }
-        _ => {
-            // Default to Whisper
-            info!("ðŸŽ¤ Unloading Whisper model...");
-            let engine_clone = {
-                let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Whisper model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("âœ… Whisper model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("âš ï¸ Failed to unload Whisper model '{}'", current_model);
-                }
-            } else {
-                warn!("âš ï¸ No Whisper engine found to unload model");
-            }
-        }
-    }
+    super::common::unload_both_stt_engines().await;
 
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
     // Extract all data from manager BEFORE any async operations to avoid Send issues
@@ -1146,7 +1071,7 @@ async fn stop_recording_impl<R: Runtime>(
             }
         }
 
-        // Get transcription model info (already loaded above for model unload)
+        // Get transcription model info
         let transcription_config = match crate::api::api::api_get_transcript_config(
             app.clone(),
             app.clone().state(),
@@ -1335,6 +1260,60 @@ async fn stop_recording_impl<R: Runtime>(
 
     info!("ðŸŽ‰ Recording stopped successfully with ZERO transcript chunks lost");
     Ok(StopOutcome::Completed)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retranscription_queue_start_failure_and_success_release_only_their_reservations() {
+    use super::retranscription::{LIVE_TEST, QUEUE};
+    let _test = LIVE_TEST.lock().await;
+    assert!(!QUEUE.recording());
+    let result = with_live_priority(async {
+        assert!(QUEUE.recording());
+        assert!(super::common::try_manual_stt_access().is_err());
+        Err("fixture startup failure".to_owned())
+    }).await;
+    assert_eq!(result.unwrap_err(), "fixture startup failure");
+    assert!(!QUEUE.recording());
+    assert!(LIVE_RESERVATION.lock().unwrap().is_none());
+
+    // Exercise the actual reservation without changing the capture flags:
+    // independent checkpoint recovery tests check those flags concurrently.
+    with_live_priority(async { Ok(()) }).await.unwrap();
+    assert!(QUEUE.recording());
+    assert!(with_live_priority(async { panic!("a duplicate must never start") }).await.is_err());
+    assert!(QUEUE.recording());
+    let stop = StopGuard;
+    assert!(QUEUE.recording());
+    drop(stop);
+    assert!(!QUEUE.recording());
+    assert!(LIVE_RESERVATION.lock().unwrap().is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retranscription_queue_aborted_start_wakes_a_parked_worker() {
+    use super::retranscription::{LIVE_TEST, QUEUE};
+    let _test = LIVE_TEST.lock().await;
+    let engine = super::common::acquire_engine_lifecycle_lock().await;
+    let mut changes = QUEUE.subscribe();
+    {
+        let start = with_live_priority(async { panic!("Start must wait for the current native call") });
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("Start acquired an occupied engine"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(QUEUE.recording());
+        changes.changed().await.unwrap();
+        // Dropping a pending Start must release both the reservation and the
+        // lock waiter, without running the body or waiting for an explicit Stop.
+    }
+    assert!(changes.has_changed().unwrap());
+    assert!(!QUEUE.recording());
+    drop(engine);
+    assert!(super::common::try_manual_stt_access().is_ok());
 }
 
 #[cfg(test)]

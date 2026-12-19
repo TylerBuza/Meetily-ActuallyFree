@@ -333,6 +333,7 @@ pub async fn whisper_load_model(
     app_handle: tauri::AppHandle,
     model_name: String,
 ) -> Result<(), String> {
+    let _lease = crate::audio::common::try_manual_stt_access()?;
     crate::diagnostics::track(
         crate::diagnostics::Stage::WhisperLoad,
         whisper_load_model_inner(app_handle, model_name),
@@ -587,6 +588,7 @@ pub async fn whisper_has_available_models() -> Result<bool, String> {
 
 #[command]
 pub async fn whisper_validate_model_ready() -> Result<String, String> {
+    let _lease = crate::audio::common::try_manual_stt_access()?;
     let engine = {
         let guard = WHISPER_ENGINE.lock().unwrap();
         guard.as_ref().cloned()
@@ -631,61 +633,19 @@ pub async fn whisper_validate_model_ready() -> Result<String, String> {
     }
 }
 
-/// Internal version of whisper_validate_model_ready that respects user's transcript config
-pub async fn whisper_validate_model_ready_with_config<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-) -> Result<String, String> {
+/// Live Start passes one settings snapshot and retains this exact engine.
+pub(crate) async fn whisper_validate_model_ready_with_config(
+    configured: String,
+) -> Result<Arc<WhisperEngine>, String> {
     let engine = {
         let guard = WHISPER_ENGINE.lock().unwrap();
         guard.as_ref().cloned()
     };
 
     if let Some(engine) = engine {
-        // Check if a model is currently loaded
-        if engine.is_model_loaded().await {
-            if let Some(current_model) = engine.get_current_model().await {
-                log::info!("Model already loaded: {}", current_model);
-                return Ok(current_model);
-            }
-        }
-
-        // No model loaded - try to load user's configured model from transcript config
-        let model_to_load = match crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.state(),
-            None,
-        )
-        .await
-        {
-            Ok(Some(config)) => {
-                log::info!(
-                    "Got transcript config from API - provider: {}, model: {}",
-                    config.provider,
-                    config.model
-                );
-                if config.provider == "localWhisper" && !config.model.is_empty() {
-                    log::info!("Using user's configured model: {}", config.model);
-                    Some(config.model)
-                } else {
-                    log::info!(
-                        "API config uses non-local provider ({}) or empty model, will auto-select",
-                        config.provider
-                    );
-                    None
-                }
-            }
-            Ok(None) => {
-                log::info!("No transcript config found in API, will auto-select model");
-                None
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to get transcript config from API: {}, will auto-select model",
-                    e
-                );
-                None
-            }
-        };
+        // A resident model can be the post-call choice. Resolve the live
+        // preference first; load_model handles a matching resident safely.
+        let model_to_load = (!configured.is_empty()).then_some(configured);
 
         // Check available models
         let models = engine
@@ -733,7 +693,7 @@ pub async fn whisper_validate_model_ready_with_config<R: tauri::Runtime>(
             .await
             .map_err(|e| format!("Failed to load model {}: {}", model_name, e))?;
 
-        Ok(model_name)
+        Ok(engine)
     } else {
         Err("Whisper engine not initialized".to_string())
     }
@@ -744,6 +704,7 @@ pub async fn whisper_transcribe_audio<R: Runtime>(
     app: AppHandle<R>,
     audio_data: Vec<f32>,
 ) -> Result<String, String> {
+    let _lease = crate::audio::common::try_manual_stt_access()?;
     let engine = {
         let guard = WHISPER_ENGINE.lock().unwrap();
         guard.as_ref().cloned()
@@ -902,6 +863,7 @@ pub async fn whisper_cancel_download(model_name: String) -> Result<(), String> {
 
 #[command]
 pub async fn whisper_delete_corrupted_model(model_name: String) -> Result<String, String> {
+    let _lease = crate::audio::common::try_model_removal()?;
     let engine = {
         let guard = WHISPER_ENGINE.lock().unwrap();
         guard.as_ref().cloned()
