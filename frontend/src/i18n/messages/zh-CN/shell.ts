@@ -124,7 +124,7 @@ const shell: Messages['shell'] = {
 
   // CUDA / 驱动提示
   cudaReady: 'NVIDIA CUDA 已就绪',
-  cudaReadyDescription: '请重新运行 Meetily 初始设置，将 {backend} 版本替换为 CUDA 版本。',
+  cudaReadyDescription: '请重新运行 Meetily 安装程序，将 {backend} 版本替换为 CUDA 版本。',
   downloadSetup: '下载安装程序',
   driverUpdateRecommended: '建议更新 NVIDIA 驱动',
   driverUpdateDescription: '请安装最新的 NVIDIA 驱动，然后重新打开 Meetily 以重新检查 CUDA 支持。',

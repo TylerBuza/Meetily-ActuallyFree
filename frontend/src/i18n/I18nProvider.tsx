@@ -103,3 +103,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 export function useI18n(): I18nContextValue {
   return useContext(I18nContext)
 }
+
+/** For React nodes retained by a host such as Sonner. An open notice can
+ * change language without reissuing it, resetting its timer or replacing actions. */
+export function I18nText({ id, values }: { id: MessageKey; values?: TranslateValues }) {
+  return <>{useI18n().t(id, values)}</>
+}

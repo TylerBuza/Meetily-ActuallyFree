@@ -1,4 +1,4 @@
-export { I18nProvider, useI18n, type I18nContextValue } from './I18nProvider'
+export { I18nProvider, I18nText, useI18n, type I18nContextValue } from './I18nProvider'
 export type { MessageKey } from './messages/en'
 export {
   DEFAULT_LOCALE,

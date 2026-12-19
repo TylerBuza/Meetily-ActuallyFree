@@ -1,7 +1,8 @@
 import React from 'react';
 import { Download } from 'lucide-react';
 import { toast } from 'sonner';
-import { UpdateInfo } from '@/services/updateService';
+import type { UpdateInfo } from '@/services/updateService';
+import { I18nText } from '@/i18n';
 
 let globalShowDialogCallback: (() => void) | null = null;
 
@@ -24,10 +25,12 @@ export function showUpdateNotification(updateInfo: UpdateInfo, onUpdateClick?: (
       <div className="flex items-center gap-2">
         <Download className="h-4 w-4" />
         <div>
-          <p className="font-medium">Update Available</p>
-          <p className="text-sm text-muted-foreground">
-            Version {updateInfo.version} is now available
-          </p>
+          <p className="font-medium"><I18nText id="shell.updateAvailable" /></p>
+          {updateInfo.version && (
+            <p className="text-sm text-muted-foreground">
+              <I18nText id="shell.updateAvailableVersion" values={{ version: updateInfo.version }} />
+            </p>
+          )}
         </div>
       </div>
       <button
@@ -37,7 +40,7 @@ export function showUpdateNotification(updateInfo: UpdateInfo, onUpdateClick?: (
         }}
         className="text-sm font-medium text-af-accent hover:text-af-accent underline"
       >
-        View Details
+        <I18nText id="shell.viewDetails" />
       </button>
     </div>,
     {
