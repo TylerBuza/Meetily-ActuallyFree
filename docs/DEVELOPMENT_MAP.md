@@ -152,6 +152,7 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 | `diarization/nemotron.rs` | Validates the pinned model and adapts the attributed Sortformer API to Meetily. Live configuration must not change offline defaults. |
 | `diarization/sortformer/` | Attributed model implementation, including speaker cache, feed/flush, streaming profiles, and ORT session construction. Preserve license/attribution. |
 | `audio/recording_saver.rs`, `audio/incremental_saver.rs` | Persistent transcript/source hints and recording tracks. A displayed rename alone does not update every save path. |
+| `audio/import.rs`, `audio/recording_preferences.rs` | [Import destination](IMPORT_RECORDINGS_FOLDER.md): saved folder lookup, source copy, and errors before transcription. |
 | `frontend/src/contexts/TranscriptContext.tsx` | Frontend transcript events, ordering/buffering, local recovery, and live state. |
 
 ### Time and identity invariants
