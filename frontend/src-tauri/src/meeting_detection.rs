@@ -599,9 +599,10 @@ pub async fn set_meeting_detection_settings(
     Ok(())
 }
 
-/// Called after both call event listeners have registered, including on reload.
+/// Apply the watch update on receipt, like page-load suspension. A separate
+/// async task could wake after its WebView has already started reloading.
 #[tauri::command]
-pub async fn start_meeting_detection() -> Result<(), String> {
+pub fn start_meeting_detection() -> Result<(), String> {
     monitor()?.send_modify(|config| config.listening = true);
     Ok(())
 }

@@ -206,15 +206,15 @@ function ObserveState() {
   return null;
 }
 let root: ReactTestRenderer;
-const shell = (recorder: boolean, picker = false) => (
-  <RecordingStateProvider>
+const shell = (recorder: boolean, picker = false, startAllowed = true) => (
+  <RecordingStateProvider startAllowed={startAllowed}>
     <SidebarProvider>
       <RecordingPostProcessingProvider>
         <ObserveState />
         <Sidebar />
         {picker && <Picker />}
         {recorder && <Recorder />}
-        <TrayRecordingStart />
+        {startAllowed && <TrayRecordingStart navigate={router.push} />}
       </RecordingPostProcessingProvider>
     </SidebarProvider>
   </RecordingStateProvider>
@@ -463,6 +463,24 @@ test('a mount read recovering a live native session invalidates a concurrent Sta
   await act(async () => ready());
   expect(starts).toHaveLength(0);
   expect(button('Stop recording').disabled).toBe(false);
+});
+
+test('a pending startup check still permits recovery and manual Stop, then requires a new Start', async () => {
+  initialState = Promise.resolve({ is_recording: true });
+  session.set('recording_started_at', String(Date.now() - 2000));
+  await act(async () => { root = create(shell(true, false, false)); });
+  expect(button('Stop recording').disabled).toBe(false);
+  await click('Stop recording');
+  expect(stopCalls).toBe(1);
+  expect(state.status).toBe(RecordingStatus.IDLE);
+  expect(button('Start recording').disabled).toBe(true);
+  await directStart();
+  await act(async () => root.update(shell(true)));
+  expect(starts).toHaveLength(0);
+  expect(button('Start recording').disabled).toBe(false);
+  await click('Start recording');
+  expect(starts).toHaveLength(1);
+  expect(automatedRecording()).toBeNull();
 });
 
 test('a rejected native model preflight cannot run a delayed Stop over the retry', async () => {

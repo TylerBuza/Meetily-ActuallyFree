@@ -9,7 +9,7 @@ import AnalyticsProvider from '@/components/AnalyticsProvider'
 import { Toaster, toast } from 'sonner'
 import { X } from 'lucide-react'
 import "sonner/dist/styles.css"
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import { listenForMeetings } from '@/lib/meeting-detection'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
@@ -21,7 +21,7 @@ import { AppTooltipGuard } from '@/components/AppTooltipGuard'
 import { RecordingStateProvider } from '@/contexts/RecordingStateContext'
 import { OllamaDownloadProvider } from '@/contexts/OllamaDownloadContext'
 import { TranscriptProvider } from '@/contexts/TranscriptContext'
-import { ConfigProvider, useConfig } from '@/contexts/ConfigContext'
+import { ConfigProvider } from '@/contexts/ConfigContext'
 import { OnboardingProvider } from '@/contexts/OnboardingContext'
 import { OptionalModelDownloadsProvider } from '@/contexts/OptionalModelDownloadsContext'
 import { DownloadProgressToastProvider } from '@/components/shared/DownloadProgressToast'
@@ -29,7 +29,7 @@ import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
-import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
+import { useRecordingStartup } from '@/hooks/useRecordingStartup'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
 import { CHROME_BOOT_SCRIPT } from '@/lib/window-chrome'
@@ -144,16 +144,17 @@ export default function RootLayout({
 }) {
   const pathname = usePathname()
   const router = useRouter()
+  // Replacing the router during navigation must not tear down either
+  // listener: cleanup would cancel the launch before the recorder mounts.
+  const currentRouter = useRef(router)
+  useEffect(() => { currentRouter.current = router }, [router])
+  const navigateToRecorder = useCallback((href: string) => currentRouter.current.push(href), [])
   const isMinibar = (pathname ?? '').startsWith('/minibar')
-  const [showOnboarding, setShowOnboarding] = useState(false)
-  const [onboardingCompleted, setOnboardingCompleted] = useState(false)
-  // Paint a retryable startup screen until native setup status is known.
-  const [startupResolved, setStartupResolved] = useState(false)
-  const [startupError, setStartupError] = useState<string | null>(null)
-  const [startupAttempt, setStartupAttempt] = useState(0)
-  const [pendingCrashReport, setPendingCrashReport] = useState<PendingCrashReport | null>(null)
-  const [recordingNoticeAcknowledged, setRecordingNoticeAcknowledged] = useState(false)
-  const acknowledgeRecordingNotice = useCallback(() => setRecordingNoticeAcknowledged(true), [])
+  const {
+    startupResolved, startupError, retryStartup, onboardingCompleted, pendingCrashReport, dismissReport,
+    acknowledgeRecordingNotice, savedDevices, retryDevices, startAllowed,
+  } = useRecordingStartup(isMinibar)
+  const showOnboarding = !onboardingCompleted
 
   // Import audio state
   const [showDropOverlay, setShowDropOverlay] = useState(false)
@@ -191,46 +192,6 @@ export default function RootLayout({
       cancelled = true
     }
   }, [isMinibar])
-
-  useEffect(() => {
-    let cancelled = false
-    const timer = window.setTimeout(() => {
-      if (!cancelled) setStartupError('Setup status is taking longer than expected.')
-    }, 8000)
-
-    const initializeStartup = async () => {
-      try {
-        const status = await invoke<{ completed: boolean } | null>('get_onboarding_status')
-        if (cancelled) return
-        const isComplete = status?.completed ?? false
-        window.clearTimeout(timer)
-        setStartupError(null)
-        setStartupResolved(true)
-        setOnboardingCompleted(isComplete)
-        setShowOnboarding(!isComplete)
-
-        if (isComplete) {
-          try {
-            const report = await getPendingCrashReport()
-            if (!cancelled) setPendingCrashReport(report)
-          } catch (error) {
-            console.warn('[Layout] Crash report check failed:', error)
-          }
-        }
-      } catch (error) {
-        console.warn('[Layout] Could not resolve Tauri startup state:', error)
-        if (cancelled) return
-        window.clearTimeout(timer)
-        setStartupError('Unable to check setup status. Please retry.')
-      }
-    }
-
-    void initializeStartup()
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
-  }, [startupAttempt])
 
   // Disable context menu in production
   useEffect(() => {
@@ -272,11 +233,11 @@ export default function RootLayout({
     };
   }, [startupResolved, startupError, pendingCrashReport]);
 
-  // The main WebView starts detection only after setup and recording consent.
+  // Recorder busy/idle transitions must not interrupt an existing call.
   useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport || showOnboarding || isMinibar || !recordingNoticeAcknowledged) return
-    return listenForMeetings(href => router.push(href))
-  }, [showOnboarding, startupResolved, startupError, pendingCrashReport, isMinibar, router, recordingNoticeAcknowledged]);
+    if (!startAllowed) return
+    return listenForMeetings(navigateToRecorder)
+  }, [startAllowed, navigateToRecorder]);
 
   // Handle file drop for audio import
   const handleFileDrop = useCallback((paths: string[]) => {
@@ -362,10 +323,7 @@ export default function RootLayout({
   }, []);
 
   const handleOnboardingComplete = () => {
-    console.log('[Layout] Onboarding completed, reloading app')
-    setShowOnboarding(false)
-    setOnboardingCompleted(true)
-    // Optionally reload the window to ensure all state is fresh
+    // Only the new document can finish the post-setup crash and notice checks.
     window.location.reload()
   }
 
@@ -395,22 +353,23 @@ export default function RootLayout({
       <body className="font-sans antialiased">
         {!startupResolved || startupError ? (
           <main className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--af-bg)] text-af-text">
-            <p role="status">{startupError ?? 'Checking setup…'}</p>
-            {startupError && <button onClick={() => { setStartupError(null); setStartupAttempt(value => value + 1); }}>Retry</button>}
+            <p role="status">{startupError === 'slow' ? 'Setup status is taking longer than expected.'
+              : startupError ? 'Unable to check setup status. Please retry.' : 'Checking setup…'}</p>
+            {startupError && <button onClick={retryStartup}>Retry</button>}
           </main>
         ) : pendingCrashReport ? (
           <>
             <div className="h-screen bg-[var(--af-bg)]" />
             <CrashReportDialog
               report={pendingCrashReport}
-              onResolved={() => setPendingCrashReport(null)}
+              onResolved={dismissReport}
             />
           </>
         ) : (
           <AnalyticsProvider>
-            <RecordingStateProvider>
+            <RecordingStateProvider startAllowed={startAllowed}>
               <TranscriptProvider>
-                <ConfigProvider>
+                <ConfigProvider savedDevices={savedDevices}>
                   <OllamaDownloadProvider>
                     <OnboardingProvider>
                       <WorkspaceProvider>
@@ -421,8 +380,8 @@ export default function RootLayout({
                           <RecordingPostProcessingProvider>
                             <UpdateCheckProvider onboardingCompleted={onboardingCompleted}>
                               <ImportDialogProvider onOpen={handleOpenImportDialog}>
-                                {onboardingCompleted && !showOnboarding && <GlobalSearchDialog />}
-                                {onboardingCompleted && !showOnboarding && <RouteWarmup />}
+                                {onboardingCompleted && <GlobalSearchDialog />}
+                                {onboardingCompleted && <RouteWarmup />}
                                 {/* Download progress toast provider - listens for background downloads */}
                                 <DownloadProgressToastProvider />
 
@@ -436,7 +395,13 @@ export default function RootLayout({
                                     <RecordingPill />
                                     <GroupEditorHost />
                                     <RecordingNotice onAcknowledged={acknowledgeRecordingNotice} />
-                                    {recordingNoticeAcknowledged && <TrayRecordingStart />}
+                                    {startAllowed && <TrayRecordingStart navigate={navigateToRecorder} />}
+                                    {retryDevices && (
+                                      <div role="alert" className="fixed inset-x-4 top-12 z-50 mx-auto w-fit rounded-xl border border-af-border bg-af-elevated px-4 py-3 text-sm text-af-text shadow-lg">
+                                        Audio settings are unavailable. Retry to enable recording and meeting detection.{' '}
+                                        <button className="font-semibold underline" onClick={retryDevices}>Retry</button>
+                                      </div>
+                                    )}
                                   </div>
                                 )}
                                 {/* Import audio overlay and dialog */}
@@ -446,13 +411,6 @@ export default function RootLayout({
                                   handleImportDialogClose={handleImportDialogClose}
                                   importFilePath={importFilePath}
                                 />
-                                {/* Non-blocking crash report overlay */}
-                                {pendingCrashReport && (
-                                  <CrashReportDialog
-                                    report={pendingCrashReport}
-                                    onResolved={() => setPendingCrashReport(null)}
-                                  />
-                                )}
                               </ImportDialogProvider>
                             </UpdateCheckProvider>
                           </RecordingPostProcessingProvider>

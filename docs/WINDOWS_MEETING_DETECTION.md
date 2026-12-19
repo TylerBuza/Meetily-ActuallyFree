@@ -13,11 +13,24 @@ manual Start.
 ## Signals and ownership
 
 - `frontend/src-tauri/src/meeting_detection.rs` loads the existing
-  `meeting_detection.json` preferences (off by default). The main WebView
-  registers the listeners in `frontend/src/lib/meeting-detection.ts` after
-  setup and recording notice acknowledgement, then calls
-  `start_meeting_detection`. This lets a call already in progress reach the
-  listener. One native task watches preferences, runs one blocking scan at a
+  `meeting_detection.json` preferences (off by default). Polling starts
+  suspended. In the main WebView, `app/layout.tsx` uses
+  `hooks/useRecordingStartup.ts` to finish setup and the pending crash check
+  together. A report blocks the provider tree until resolved. The shell then
+  waits for recording notice acknowledgement and the saved microphone/output
+  choices before enabling Start or meeting detection. See
+  [capture startup](CAPTURE_STARTUP.md#launch-ownership-and-readiness) for
+  the failure and retry paths. The minibar never owns detection.
+- `frontend/src/lib/meeting-detection.ts` registers both call events and
+  the notification action before invoking `start_meeting_detection`. This
+  lets a call already in progress reach the listener. React teardown requests
+  `stop_meeting_detection` before removing the listeners. If activation
+  and suspension cross, a late reply reasserts the current shell's choice.
+  Both native commands update the watch on receipt. A stable navigation
+  callback shared with `TrayRecordingStart` keeps the launch alive while the
+  router changes and the recording page loads. The recording's busy/idle
+  transitions leave the listeners mounted so automatic Stop can still arrive.
+  One native task watches preferences, runs one blocking scan at a
   time, and discards a result if settings changed during the scan. Editing the
   notification switch or interval preserves the current call. On a main
   WebView reload, `src-tauri/src/lib.rs` suspends polling until the new
@@ -74,8 +87,11 @@ on Windows. From `frontend/`, run these in **separate** Bun processes:
 ```text
 bun test tests/lib/meeting-detection.test.ts
 bun test tests/lib/meeting-automation.test.ts
+bun test tests/hooks/meeting-startup.test.tsx
 bun test tests/hooks/recording-start.test.tsx
 bun test tests/hooks/live-device-switch.test.tsx
+bun test tests/recording-notice/notice.test.tsx
+bun test tests/settings/whisper-language.test.tsx
 ```
 
 At `e103599`, synthetic calls to the old selector returned a prompt for
@@ -83,6 +99,15 @@ idle Teams with only ignored G HUB and for idle Zoom with no leases. A
 stale Teams lease also set `active_media: true` without current capture.
 The `idle_clients_and_ignored_holders_cannot_consume_the_first_prompt`
 fixture verifies that only a subsequent live session can start the call.
+
+At `27de991d` a delayed pending report and a remembered acknowledgement
+allowed a simulated native scan to spend the ongoing meeting's only alert
+while the dialog was open. A separate cold automatic Start sent two null
+devices before a saved microphone loaded. `meeting-startup.test.tsx` mounts
+the actual layout, dialogs, providers and Start hook with simulated IPC,
+timers and a one-alert detector. It checks delayed, rejected and retried
+reads, onboarding handoff, notice and device readiness, overlapping listener
+changes, a single alert after dismissal, and the devices delivered to Start.
 
 The native fixtures use synthetic process trees, session owners, failures
 and monotonic times. They cover idle/join/mute/leave/rejoin, unrelated

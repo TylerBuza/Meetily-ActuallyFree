@@ -9,6 +9,18 @@ import { launchRecording, prepareRecordingLaunch, requestRecordingStop } from '@
 
 type Detection = AutomatedCall & { notify: boolean; active_media: boolean };
 
+// One main shell owns polling. Never wait behind a previous shell's IPC to
+// suspend or resume. If the commands cross, reassert the latest intent on
+// completion. The native watch preserves the alerted call across both writes.
+let pollingOwner: symbol | null = null;
+async function syncPolling() {
+  let requested: boolean;
+  do {
+    requested = pollingOwner !== null;
+    await invoke(requested ? 'start_meeting_detection' : 'stop_meeting_detection');
+  } while (requested !== (pollingOwner !== null));
+}
+
 async function isRecording() {
   const state = await invoke<{ is_recording?: boolean }>('get_recording_state');
   if (typeof state?.is_recording !== 'boolean') throw new Error('Missing recorder state');
@@ -98,16 +110,25 @@ export function listenForMeetings(navigate: (href: string) => void) {
   window.addEventListener(AUTOMATION_CHANGED_EVENT, ownerChanged);
 
   // Native detection emits once per call, including a call already underway.
-  // Register both events before allowing the first scan after a cold start.
+  // Register all listeners before allowing the first scan after a cold start.
   const listeners = [detected, ended, notification];
+  const owner = Symbol();
   void Promise.all(listeners).then(() => {
-    if (!disposed) return invoke('start_meeting_detection');
+    if (disposed) return;
+    pollingOwner = owner;
+    return syncPolling();
   }).catch(() => {
     if (!disposed) toast.error('Meeting detection could not start.');
   });
   return () => {
     disposed = true;
     cancelPending();
+    // React can replace the shell without a native page-load event. Suspend
+    // scans before unlistening; Rust keeps an already alerted call pinned.
+    if (pollingOwner === owner) {
+      pollingOwner = null;
+      void syncPolling().catch(() => console.warn('Could not suspend meeting detection.'));
+    }
     window.removeEventListener(LABS_CHANGED_EVENT, onPreferencesChanged);
     window.removeEventListener(AUTOMATION_CHANGED_EVENT, ownerChanged);
     for (const listener of listeners) void listener.then(stop => stop()).catch(() => {});

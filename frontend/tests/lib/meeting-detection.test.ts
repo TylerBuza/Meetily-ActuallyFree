@@ -25,7 +25,8 @@ mock.module('@tauri-apps/api/core', () => ({
       case 'set_meeting_detection_settings': settings = args.settings; return;
       case 'get_recording_state': return readState();
       case 'show_simple_notification': notifications.push(args); return;
-      case 'start_meeting_detection': return;
+      case 'start_meeting_detection':
+      case 'stop_meeting_detection': return;
       default: throw new Error(`Unexpected IPC ${command}`);
     }
   },
