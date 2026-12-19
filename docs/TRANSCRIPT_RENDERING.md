@@ -26,3 +26,45 @@ only the 500-row case counted 24,000 formatter constructions across mount and
 11 updates before, three after. Timings vary with host load. Tests assert
 construction and render counts, date wording and selection behavior, not
 elapsed time. They do not measure browser layout, painting or desktop latency.
+
+## Saved transcript pages and search targets
+
+`hooks/usePaginatedTranscripts.ts` gives each request a snapshot of the
+current meeting, rows, next SQL offset and loading flags. It claims that
+snapshot synchronously. A second request from search, a scroll event or an
+intersection observer cannot claim it again. Reset, refresh and route changes
+supersede pending work. The underlying IPC can still finish, but only its
+current owner can publish rows, errors and loading flags. A failed refresh
+rejects to its caller and retains the previous metadata and transcript.
+
+`api_get_meeting_transcripts` still receives `meetingId`, `offset` and
+`limit: 100`. Native order is `audio_start_time, rowid`. The hook keeps
+that order and deduplicates IDs within and across pages. The offset advances
+by the number of **raw** rows received. The first page's count bounds the
+walk; a smaller subsequent total shortens it. An empty or entirely repeated
+page, an error or `has_more: false` also ends pagination. A new transcript or
+speaker edit starts a fresh read from offset zero. These are separate SQL
+reads: concurrent changes require a refresh for a consistent view.
+
+`app/meeting-details/page-content.tsx` requests the next page as soon as the
+last one completes while a linked line (`t`) or time in seconds (`ts`) is
+still ahead. A time-only jump waits to highlight until the target is reached
+or the last page is loaded. The audio seek and speaker callbacks are stable
+across playback ticks. A far or missing target can still require reading
+the whole meeting sequentially. Speaker-line review keeps its own filtered
+page, and export has its own full-meeting read.
+
+`bun test tests/meeting/paginated-transcripts.test.tsx` mounts the hook and
+the meeting content with synthetic IPC and a clock advancing 3 ms per page.
+On `e103599`, `t350` stopped at offsets 0 and 100 (200 lines), and a
+time-only link to 1,050 s highlighted `t99` and `t199`. The corrected
+requests were 0, 100, 200 and 300 (400 lines), with only `t350` selected.
+Other cases cover 4,250 lines, concurrent requests, navigation, refresh,
+reset, repeated or missing rows and failures. This verifies request and
+selection behavior, without timing a database or playing audio.
+
+For the native integration gate, the related existing filters are
+`transcript_pages_keep_insertion_order_for_missing_and_equal_times`,
+`speaker_pages_filter_before_paging`,
+`speaker_counts_cover_unloaded_pages_and_refresh_after_relabeling` and
+`combined_speaker_edits_preserve_other_voices_and_transcript_data`.
