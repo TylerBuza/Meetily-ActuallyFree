@@ -84,18 +84,16 @@ export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsPro
     const setupListener = async () => {
       const { listen } = await import('@tauri-apps/api/event');
       const unlisten = await listen<ModelConfig>('model-config-updated', (event) => {
-        console.log('SummaryModelSettings received model-config-updated event:', event.payload);
         setModelConfig(event.payload);
       });
 
       return unlisten;
     };
 
-    let cleanup: (() => void) | undefined;
-    setupListener().then(fn => cleanup = fn);
+    const cleanup = setupListener();
 
     return () => {
-      cleanup?.();
+      void cleanup.then(unlisten => unlisten()).catch(console.error);
     };
   }, []);
 
@@ -133,7 +131,7 @@ export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsPro
             <h3 className="text-[15px] font-semibold text-af-text">Summarize automatically</h3>
             <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">Write a summary as soon as a recording is saved. When off, generate one from the meeting page whenever you like.</p>
           </div>
-          <Switch checked={isAutoSummary} onCheckedChange={toggleIsAutoSummary} className="shrink-0" />
+          <Switch aria-label="Summarize automatically" checked={isAutoSummary} onCheckedChange={toggleIsAutoSummary} className="shrink-0" />
         </div>
       </div>
 

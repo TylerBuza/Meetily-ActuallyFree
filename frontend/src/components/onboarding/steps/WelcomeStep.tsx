@@ -51,19 +51,16 @@ export function WelcomeStep() {
       step={1}
       hideProgress={true}
     >
-      <div className="flex flex-col items-center space-y-6">
-        {/* Divider */}
-        <div className="w-16 h-px bg-af-hover" />
-
+      <div className="flex flex-col items-center space-y-4">
         {/* Features Card */}
-        <div className="w-full max-w-md bg-af-panel rounded-lg border border-af-border shadow-sm p-6 space-y-4">
+        <div className="w-full max-w-md space-y-2.5 rounded-xl border border-af-border bg-af-panel p-4 shadow-sm">
           {features.map((feature, index) => {
             const Icon = feature.icon;
             return (
               <div key={index} className="flex items-start gap-3">
                 <div className="flex-shrink-0 mt-0.5">
-                  <div className="w-5 h-5 rounded-full bg-af-panel-2 flex items-center justify-center">
-                    <Icon className="w-3 h-3 text-af-text-2" />
+                  <div className="flex h-5 w-5 items-center justify-center text-af-accent">
+                    <Icon className="h-4 w-4" />
                   </div>
                 </div>
                 <p className="text-sm text-af-text-2 leading-relaxed">{feature.title}</p>
@@ -72,7 +69,7 @@ export function WelcomeStep() {
           })}
         </div>
 
-        {updatesSupported && <div className="w-full max-w-md rounded-lg border border-af-border bg-af-panel p-5 shadow-sm">
+        {updatesSupported && <div className="w-full max-w-md rounded-xl border border-af-border bg-af-panel p-4 shadow-sm">
           <div className="mb-4 flex items-start gap-3">
             <div className="mt-0.5 flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-af-panel-2">
               <RefreshCw className="h-3.5 w-3.5 text-af-text-2" />
@@ -91,7 +88,7 @@ export function WelcomeStep() {
               aria-pressed={checkUpdates === true}
               className={`rounded-lg border px-3 py-2 text-sm transition-colors ${
                 checkUpdates === true
-                  ? 'border-af-border-strong bg-af-elevated text-white'
+                  ? 'border-af-accent bg-af-accent/10 text-af-accent ring-1 ring-af-accent'
                   : 'border-af-border text-af-text-2 hover:border-af-border-strong'
               }`}
             >
@@ -103,7 +100,7 @@ export function WelcomeStep() {
               aria-pressed={checkUpdates === false}
               className={`rounded-lg border px-3 py-2 text-sm transition-colors ${
                 checkUpdates === false
-                  ? 'border-af-border-strong bg-af-elevated text-white'
+                  ? 'border-af-accent bg-af-accent/10 text-af-accent ring-1 ring-af-accent'
                   : 'border-af-border text-af-text-2 hover:border-af-border-strong'
               }`}
             >
@@ -114,15 +111,13 @@ export function WelcomeStep() {
 
         {/* CTA Section */}
         <div className="w-full max-w-xs space-y-3">
-          {checkUpdates !== null && (
-            <Button
-              onClick={() => void continueOnboarding()}
-              disabled={saving}
-              className="w-full h-11 bg-af-elevated hover:bg-af-elevated text-white"
-            >
-              {saving ? 'Saving…' : 'Get Started'}
-            </Button>
-          )}
+          <Button
+            onClick={() => void continueOnboarding()}
+            disabled={saving || checkUpdates === null}
+            className="h-11 w-full"
+          >
+            {saving ? 'Saving…' : 'Get Started'}
+          </Button>
           <p className="text-xs text-center text-af-text-3">Takes less than 3 minutes</p>
         </div>
       </div>

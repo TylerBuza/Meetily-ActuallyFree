@@ -15,7 +15,7 @@ const TooltipTrigger = TooltipPrimitive.Trigger
 
 /** The app's single tooltip style (also used by AppTooltipGuard for `title`). */
 export const tooltipSurface =
-  "z-[80] max-w-xs rounded-md border border-af-border-strong bg-af-elevated px-2.5 py-1.5 text-xs font-medium leading-snug text-af-text shadow-lg"
+  "z-[80] max-w-[min(20rem,calc(100vw-1rem))] rounded-md border border-af-border-strong bg-af-elevated px-2.5 py-1.5 text-xs font-medium leading-snug text-af-text shadow-lg [overflow-wrap:anywhere]"
 
 /** How every tooltip opens and closes. */
 export const tooltipMotion = cn(

@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { scrollBehavior } from '@/lib/motion';
 import remarkGfm from 'remark-gfm';
 import { ArrowUp, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -102,7 +103,7 @@ export function ChatThread({
 
   useEffect(() => {
     const element = scrollRef.current;
-    if (element) element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
+    if (element) element.scrollTo({ top: element.scrollHeight, behavior: scrollBehavior() });
   }, [messages]);
 
   const send = async (question: string) => {

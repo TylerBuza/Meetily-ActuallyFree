@@ -15,7 +15,7 @@ const TabsList = React.forwardRef<
   <TabsPrimitive.List
     ref={ref}
     className={cn(
-      "inline-flex h-9 items-center gap-0.5 rounded-lg border border-af-border bg-af-panel-2 p-[3px] text-af-text-3",
+      "inline-flex h-9 items-center gap-0.5 rounded-lg border border-af-border bg-af-bg p-[3px] text-af-text-3",
       className
     )}
     {...props}
@@ -31,9 +31,9 @@ const TabsTrigger = React.forwardRef<
     ref={ref}
     className={cn(
       "inline-flex h-full items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-3 text-[13px] font-medium",
-      "transition-[background-color,color,box-shadow] duration-150 hover:text-af-text",
-      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/60 disabled:pointer-events-none disabled:opacity-45",
-      "data-[state=active]:bg-af-raised data-[state=active]:text-af-text data-[state=active]:shadow-sm",
+      "transition-colors duration-150 hover:bg-af-hover hover:text-af-text",
+      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent disabled:pointer-events-none disabled:opacity-45",
+      "data-[state=active]:bg-af-accent/15 data-[state=active]:text-af-accent",
       "[&_svg]:size-4 [&_svg]:shrink-0",
       className
     )}
@@ -49,7 +49,7 @@ const TabsContent = React.forwardRef<
   <TabsPrimitive.Content
     ref={ref}
     className={cn(
-      "mt-2 focus-visible:outline-none data-[state=active]:animate-af-rise",
+      "mt-2 focus-visible:outline-offset-[-2px]",
       className
     )}
     {...props}

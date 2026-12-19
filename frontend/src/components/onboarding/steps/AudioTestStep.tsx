@@ -7,6 +7,7 @@ import { useOnboarding } from '@/contexts/OnboardingContext';
 import { usePlatform } from '@/hooks/usePlatform';
 import { MACOS_SYSTEM_AUDIO_VERIFIED_KEY } from '@/hooks/usePermissionCheck';
 import { OnboardingContainer } from '../OnboardingContainer';
+import { Button } from '@/components/ui/button';
 import { Check, Mic, Volume2, RefreshCw } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 
@@ -273,10 +274,10 @@ export function AudioTestStep() {
   const bar = (rms: number, ok: boolean) => (
     <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--af-panel-2)]">
       <div
-        className={`h-full rounded-full transition-all duration-75 ${
+        className={`h-full origin-left rounded-full transition-transform duration-75 ${
           ok ? 'bg-af-success' : 'bg-[var(--af-accent)]'
         }`}
-        style={{ width: `${Math.min(100, Math.round(Math.max(rms, 0) * 500))}%` }}
+        style={{ transform: `scaleX(${Math.min(1, Math.max(rms, 0) * 5)})` }}
       />
     </div>
   );
@@ -369,13 +370,13 @@ export function AudioTestStep() {
           You can finish even if a meter stays quiet — fix devices later in Settings → Recording.
         </p>
 
-        <button
+        <Button
           type="button"
           onClick={() => void finish()}
-          className="w-full h-11 rounded-xl bg-[var(--af-accent)] text-sm font-semibold text-white shadow-sm transition hover:brightness-110 active:scale-[0.99]"
+          className="h-11 w-full"
         >
           {micHeard || sysHeard ? 'Continue' : 'Skip for now'}
-        </button>
+        </Button>
       </div>
     </OnboardingContainer>
   );

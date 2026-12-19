@@ -12,9 +12,9 @@ import { Spinner } from "@/components/ui/spinner"
  */
 const buttonVariants = cva(
   [
-    "relative inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-lg font-medium",
-    "transition-[background-color,border-color,color,box-shadow,transform,opacity] duration-150 ease-af",
-    "active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/60",
+    "relative inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-md font-medium",
+    "transition-[background-color,border-color,color,transform] duration-150 ease-af",
+    "motion-safe:active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent",
     "focus-visible:ring-offset-2 focus-visible:ring-offset-af-panel",
     "disabled:pointer-events-none disabled:opacity-45",
     "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
@@ -24,7 +24,7 @@ const buttonVariants = cva(
       variant: {
         primary: "bg-af-accent text-af-on-accent shadow-sm hover:bg-af-accent-hover",
         secondary:
-          "border border-af-border bg-af-panel-2 text-af-text shadow-sm hover:border-af-border-strong hover:bg-af-hover",
+          "border border-af-border-strong bg-af-panel-2 text-af-text shadow-sm hover:border-af-text-4 hover:bg-af-hover",
         outline:
           "border border-af-border-strong bg-transparent text-af-text-2 hover:bg-af-hover hover:text-af-text",
         ghost: "text-af-text-2 hover:bg-af-hover hover:text-af-text data-[state=open]:bg-af-hover data-[state=open]:text-af-text",
@@ -32,14 +32,14 @@ const buttonVariants = cva(
         soft: "bg-af-accent/[0.14] text-af-accent hover:bg-af-accent/[0.22]",
         danger: "bg-af-danger text-af-on-danger shadow-sm hover:bg-af-danger/90",
         "danger-ghost": "text-af-danger hover:bg-af-danger/10",
-        record: "bg-af-record text-white shadow-sm hover:bg-af-record/90",
+        record: "af-record-button shadow-sm",
         link: "h-auto rounded-md px-0 text-af-accent underline-offset-4 hover:underline active:scale-100",
         // Legacy names kept so older screens keep compiling while they migrate.
         default: "bg-af-accent text-af-on-accent shadow-sm hover:bg-af-accent-hover",
         destructive: "bg-af-danger text-af-on-danger shadow-sm hover:bg-af-danger/90",
-        green: "bg-af-success text-white shadow-sm hover:bg-af-success/90",
+        green: "bg-af-success text-af-panel shadow-sm hover:bg-af-success/90",
         blue: "bg-af-accent text-af-on-accent shadow-sm hover:bg-af-accent-hover",
-        red: "bg-af-record text-white shadow-sm hover:bg-af-record/90",
+        red: "af-record-button shadow-sm",
         gray: "border border-af-border bg-af-panel-2 text-af-text shadow-sm hover:bg-af-hover",
       },
       size: {

@@ -71,6 +71,7 @@ export function RecordingVoiceLane({
 }) {
   const [listOpen, setListOpen] = useState(false);
   const [meter, setMeter] = useState({ rms: 0, peak: 0, tick: 0 });
+  const [advice, setAdvice] = useState<string | null>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
   const Icon = kind === 'mic' ? Mic : Volume2;
@@ -142,11 +143,9 @@ export function RecordingVoiceLane({
     : (muted ? 'Unmute output' : 'Mute output');
   const OffIcon = kind === 'mic' ? MicOff : VolumeX;
 
-  const ease = 'duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none';
-
   return (
     <div
-      className={`flex h-9 items-stretch overflow-hidden rounded-full bg-af-panel-2 ring-1 ring-inset ring-af-border ${live ? 'min-w-0 flex-1' : 'shrink-0'}`}
+      className={`flex h-9 items-stretch overflow-hidden rounded-full bg-af-panel ring-1 ring-inset ring-af-border-strong ${live ? 'af-live-lane min-w-0 flex-1' : 'shrink-0'}`}
     >
       <Tooltip>
         <TooltipTrigger asChild>
@@ -155,43 +154,38 @@ export function RecordingVoiceLane({
             disabled={disabled}
             aria-pressed={muted}
             aria-label={muteLabel}
+            {...(advice && { 'aria-describedby': 'recording-output-advice' })}
             onClick={() => onMute?.()}
-            className={`flex items-center justify-center transition-[padding,background-color,color] ${ease} ${
-              live ? 'min-w-0 flex-1 px-2.5' : 'w-8 shrink-0'
+            className={`flex items-center justify-center rounded-l-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-af-accent ${
+              live ? 'af-lane-mute relative min-w-0 flex-1 px-2' : 'w-9 shrink-0'
             } ${
               muted
                 ? 'bg-af-warning/15 text-af-warning hover:bg-af-warning/25'
-                : 'text-af-text-2 hover:bg-af-hover hover:text-af-text'
+                : 'text-af-text-2 hover:bg-af-active hover:text-af-text'
             } disabled:opacity-50`}
           >
-            <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
-              <Icon
-                size={15}
-                strokeWidth={1.75}
-                className={`absolute transition-opacity duration-300 ${muted ? 'opacity-0' : 'opacity-100'}`}
+            {muted ? <OffIcon size={16} className="shrink-0" /> : <Icon size={16} className="shrink-0" />}
+            {live && (
+              <LiveAudioVisualizer
+                active={meterActive}
+                source={kind === 'mic' ? 'mic' : 'system'}
+                onAdviceChange={kind === 'output' ? setAdvice : undefined}
+                bars={18}
+                fill
+                className="ml-2 min-w-0 max-w-24 flex-1"
               />
-              <OffIcon
-                size={15}
-                strokeWidth={1.75}
-                className={`absolute transition-opacity duration-300 ${muted ? 'opacity-100' : 'opacity-0'}`}
-              />
-            </span>
-            <span className={`grid h-4 items-center overflow-hidden transition-[width,flex-grow,opacity,margin] ${ease} ${
-              live ? 'ml-2 w-full min-w-0 max-w-24 flex-1 opacity-100' : 'ml-0 w-0 opacity-0'
-            }`}>
-              <span className="min-w-0 overflow-hidden">
-                <LiveAudioVisualizer active={meterActive} source={kind === 'mic' ? 'mic' : 'system'} bars={18} fill className="w-full" />
-              </span>
-            </span>
+            )}
           </button>
         </TooltipTrigger>
         <TooltipContent side="top" sideOffset={8}>
           <p>{muteLabel}</p>
+          {advice && <p className="mt-1 text-af-text-2">{advice}</p>}
         </TooltipContent>
       </Tooltip>
+      {kind === 'output' && <span id="recording-output-advice" role="status" className="sr-only">{advice}</span>}
 
       <Popover open={open} onOpenChange={(next) => { if (!disabled && canOpen) onOpenChange(next); }}>
-        <Tooltip open={open ? false : undefined}>
+        <Tooltip>
           <TooltipTrigger asChild>
             <PopoverTrigger asChild>
               <button
@@ -199,28 +193,26 @@ export function RecordingVoiceLane({
                 disabled={disabled || !canOpen}
                 aria-expanded={open}
                 aria-label={settingsLabel}
-                className={`flex w-[22px] shrink-0 items-center justify-center transition-colors duration-150 ${
-                  open ? 'bg-af-active text-af-text' : 'text-af-text-3 hover:bg-af-hover hover:text-af-text'
+                className={`flex w-[26px] shrink-0 items-center justify-center rounded-r-full border-l border-af-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-af-accent ${
+                  open ? 'bg-af-active text-af-accent' : 'text-af-text-2 hover:bg-af-active hover:text-af-text'
                 } disabled:opacity-40`}
               >
                 <ChevronDown
-                  size={12}
+                  size={14}
                   strokeWidth={2.25}
-                  className={`transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${open ? 'rotate-180' : ''}`}
+                  className={`transition-transform duration-150 ease-af ${open ? 'rotate-180' : ''}`}
                 />
               </button>
             </PopoverTrigger>
           </TooltipTrigger>
-          <TooltipContent side="top" sideOffset={8}>
-            <p>{settingsLabel}</p>
-          </TooltipContent>
+          {!open && <TooltipContent side="top" sideOffset={8}>{settingsLabel}</TooltipContent>}
         </Tooltip>
         <PopoverContent
           side="top"
           align="end"
           sideOffset={10}
-          className="w-[320px] overflow-visible rounded-2xl border-0 bg-transparent p-0 text-af-text shadow-lg"
-          onOpenAutoFocus={(event) => event.preventDefault()}
+          aria-label={settingsLabel}
+          className="max-h-[var(--radix-popover-content-available-height)] w-[320px] overflow-y-auto rounded-2xl border-0 bg-transparent p-0 text-af-text shadow-lg"
         >
           <AudioDeviceCard
             kind={kind === 'mic' ? 'mic' : 'system'}

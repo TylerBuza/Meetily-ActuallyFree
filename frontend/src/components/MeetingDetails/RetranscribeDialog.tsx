@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from '../ui/dialog';
 import { Button } from '../ui/button';
+import { Progress } from '../ui/progress';
 import { Textarea } from '../ui/textarea';
 import {
   Select,
@@ -546,12 +547,7 @@ export function RetranscribeDialog({
           {isProcessing && progress && (
             <div className="space-y-2">
               <div className="relative">
-                <div className="w-full bg-af-hover rounded-full h-3">
-                  <div
-                    className="bg-af-accent h-3 rounded-full transition-all duration-300 ease-out"
-                    style={{ width: `${Math.min(progress.progress_percentage, 100)}%` }}
-                  />
-                </div>
+                <Progress aria-label="Transcription progress" value={progress.progress_percentage} className="h-2" />
                 <div className="flex justify-between text-xs text-af-text-2 mt-1">
                   <span>{progress.stage}</span>
                   <span>{Math.round(progress.progress_percentage)}%</span>

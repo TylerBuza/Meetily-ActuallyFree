@@ -23,13 +23,21 @@ export function EditableTitle({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
   const ref = useRef<HTMLInputElement>(null);
+  const title = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
 
   useEffect(() => {
     if (!editing) setDraft(value);
   }, [value, editing]);
 
   useEffect(() => {
-    if (editing) requestAnimationFrame(() => ref.current?.select());
+    if (editing) {
+      ref.current?.focus();
+      ref.current?.select();
+    } else if (returnFocus.current) {
+      returnFocus.current = false;
+      title.current?.focus({ preventScroll: true });
+    }
   }, [editing]);
 
   const commit = async () => {
@@ -48,8 +56,14 @@ export function EditableTitle({
         ref={ref}
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
-        onBlur={() => void commit()}
+        onBlur={() => {
+          returnFocus.current = false;
+          void commit();
+        }}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+          event.preventDefault();
+          returnFocus.current = true;
           if (event.key === 'Enter') void commit();
           if (event.key === 'Escape') {
             setDraft(value);
@@ -58,7 +72,7 @@ export function EditableTitle({
         }}
         aria-label={label}
         className={cn(
-          'af-bare -ml-1.5 w-full min-w-0 rounded-md !border !border-af-accent !bg-af-panel-2 px-1.5 py-0.5 text-lg font-semibold tracking-tight text-af-text outline-none',
+          '-ml-1.5 h-8 w-full min-w-0 rounded-md border border-af-accent bg-af-panel-2 px-1.5 text-lg font-semibold tracking-tight text-af-text outline-none',
           className,
         )}
       />
@@ -66,13 +80,15 @@ export function EditableTitle({
   }
   return (
     <button
+      ref={title}
       type="button"
       onClick={() => setEditing(true)}
-      className="group/title -ml-1.5 flex min-w-0 max-w-full items-center gap-2 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-af-hover"
+      className="group/title -ml-1.5 flex min-w-0 max-w-full items-center gap-2 justify-self-start rounded-md px-1.5 py-0.5 text-left hover:bg-af-hover"
       aria-label={`${label}: ${value}. Click to rename`}
+      title={value}
     >
       <h1 className={cn('truncate text-lg font-semibold tracking-tight text-af-text', className)}>{value}</h1>
-      <Pencil className="h-3.5 w-3.5 shrink-0 text-af-text-4 opacity-0 transition-opacity group-hover/title:opacity-100" />
+      <Pencil className="h-3.5 w-3.5 shrink-0 text-af-text-3 opacity-0 transition-opacity group-hover/title:opacity-100 group-focus-visible/title:opacity-100" />
     </button>
   );
 }

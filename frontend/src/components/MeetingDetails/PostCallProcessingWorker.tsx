@@ -24,6 +24,7 @@ import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
 import { fieldClass } from '@/components/ui/input';
 import { PostCallHandoffCard } from '@/components/PostCallHandoffCard';
 import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
@@ -413,12 +414,7 @@ export function PostCallProcessingWorker({
       {isWorking ? (
         <div className="space-y-2">
         <Link href={`/meeting-details?id=${encodeURIComponent(meetingId)}`} className="text-xs text-af-accent underline">Open this meeting</Link>
-        <div className="h-1.5 overflow-hidden rounded-full bg-af-border">
-          <div
-            className="h-full rounded-full bg-af-accent transition-[width] duration-300"
-            style={{ width: `${visibleProgress}%` }}
-          />
-        </div>
+        <Progress aria-label="Meeting processing" value={visibleProgress} />
         <Button variant="ghost" disabled={cancelling} onClick={() => {
           setCancelling(true);
           cancellation.current.abort();

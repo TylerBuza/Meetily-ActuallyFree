@@ -6,7 +6,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 const noop = () => {};
 const wrap = ({ children }: React.PropsWithChildren) => <>{children}</>;
 const Confirm = () => null;
-const Item = () => null;
+const Item = React.forwardRef(() => null);
 const Checkbox = () => null;
 const push = mock((_url: string) => {});
 const meetings = [{ id: 'active', title: 'Open' }, { id: 'other', title: 'Other' }];
@@ -17,8 +17,8 @@ mock.module('next/navigation', () => ({ useRouter: () => ({ push }), usePathname
 mock.module('sonner', () => ({ toast: { success: noop, error: noop } }));
 mock.module('@/lib/analytics', () => ({ default: { trackMeetingDeleted: noop } }));
 mock.module('@/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({
-  currentMeeting: meetings[0], meetings, sidebarWidth: 250,
-}) }));
+  currentMeeting: meetings[0], meetings,
+}), useSidebarSize: () => ({ sidebarWidth: 250 }) }));
 mock.module('@/contexts/ImportDialogContext', () => ({ useImportDialog: () => ({}) }));
 mock.module('@/contexts/WorkspaceContext', () => ({ useWorkspace: () => ({ groups: [], people: [], groupById: noop }) }));
 mock.module('@/contexts/RecordingStateContext', () => ({ useRecordingState: () => ({}) }));
@@ -133,6 +133,11 @@ test('sidebar partial deletion does not navigate away from the failed member or 
 
 test('library row deletion cancels an outstanding note before the editor unmounts', async () => {
   await show(<Library />);
+  expect(root.root.findAllByType(Item)).toHaveLength(0);
+  const actions = root.root.findByProps({ 'aria-label': 'Actions for Open' });
+  expect(actions.props['aria-haspopup']).toBe('menu');
+  await act(async () => actions.props.onClick({ stopPropagation: noop, detail: 1 }));
+  expect(root.root.findAllByType(Item).filter(item => item.props.variant === 'danger')).toHaveLength(1);
   await selectDelete();
   await confirm();
   await act(async () => root.update(<></>));

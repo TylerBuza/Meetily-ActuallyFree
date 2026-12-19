@@ -23,14 +23,14 @@ import { formatClock } from '@/lib/dates';
 import { recordingService } from '@/services/recordingService';
 
 const sideButton =
-  'flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-af-panel-2 text-af-text-2 ring-1 ring-inset ring-af-border transition-[background-color,color,transform] duration-150 hover:bg-af-hover hover:text-af-text active:scale-95 disabled:opacity-40';
+  'flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-af-panel text-af-text ring-1 ring-inset ring-af-border-strong hover:bg-af-active disabled:opacity-40';
 
 const laneButton = (muted: boolean) =>
   cn(
     'flex h-9 min-w-0 flex-1 items-center rounded-full px-2.5 ring-1 ring-inset transition-colors disabled:opacity-40',
     muted
       ? 'bg-af-warning/15 text-af-warning ring-af-warning/40 hover:bg-af-warning/25'
-      : 'bg-af-panel-2 text-af-text-2 ring-af-border hover:bg-af-hover hover:text-af-text',
+      : 'bg-af-panel text-af-text-2 ring-af-border-strong hover:bg-af-active hover:text-af-text',
   );
 
 export default function MiniBarPage() {
@@ -42,6 +42,7 @@ export default function MiniBarPage() {
   const [isChangingMicMute, setIsChangingMicMute] = useState(false);
   const [isSystemMuted, setIsSystemMuted] = useState(false);
   const [isChangingSystemMute, setIsChangingSystemMute] = useState(false);
+  const [advice, setAdvice] = useState<string | null>(null);
   // The main window can mute either lane while a native poll is in flight.
   const muteRevision = useRef({ mic: 0, system: 0 });
   // Once stopping begins the timer freezes, even though the bar stays up
@@ -163,24 +164,24 @@ export default function MiniBarPage() {
           console.error('Compact bar: dragging failed', error);
         });
       }}
-      className="flex h-screen w-screen select-none items-center gap-3 rounded-[26px] border border-af-border-strong bg-af-elevated/95 px-4 text-af-text"
+      className={cn('flex h-screen w-screen select-none items-center gap-3 rounded-[22px] border bg-af-elevated px-4 text-af-text', isPaused ? 'border-af-warning/50' : 'border-af-border-strong')}
     >
       <button
         type="button"
         onClick={() => void stop()}
         disabled={busy}
         aria-label="Stop recording"
-        className="af-record-button relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full transition-[background,transform] duration-200 active:scale-95 disabled:opacity-40"
+        className="af-record-button relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full shadow-sm transition-[background-color,transform] duration-150 motion-safe:enabled:active:scale-95 disabled:opacity-40"
       >
         {!isPaused && !isStopping && (
-          <span className="pointer-events-none absolute -inset-1 animate-pulse rounded-full border border-af-record/50" />
+          <span className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-af-record/60 ring-offset-2 ring-offset-af-elevated" />
         )}
-        <Square size={13} fill="currentColor" />
+        <Square size={15} fill="currentColor" />
       </button>
 
       <div className="w-[5.25rem] shrink-0 text-left leading-tight">
-        <div className="text-sm font-semibold tabular-nums tracking-tight">{formatClock(elapsed)}</div>
-        <div className={cn('text-[11px] font-medium', isStopping ? 'text-af-text-3' : isPaused ? 'text-af-warning' : 'text-af-record')}>
+        <div className="text-base font-semibold tabular-nums tracking-tight">{formatClock(elapsed)}</div>
+        <div className={cn('text-xs font-semibold', isStopping ? 'text-af-text-3' : isPaused ? 'text-af-warning' : 'text-af-record')}>
           {isStopping ? 'Finishing…' : isPaused ? 'Paused' : 'Recording'}
         </div>
       </div>
@@ -190,9 +191,9 @@ export default function MiniBarPage() {
         onClick={() => void togglePause()}
         disabled={busy}
         aria-label={isPaused ? 'Resume recording' : 'Pause recording'}
-        className={sideButton}
+        className={cn(sideButton, isPaused && 'bg-af-warning/15 text-af-warning ring-af-warning/60')}
       >
-        {isPaused ? <Play size={14} /> : <Pause size={14} />}
+        {isPaused ? <Play size={15} fill="currentColor" /> : <Pause size={15} fill="currentColor" />}
       </button>
 
       <button type="button" onClick={expand} disabled={busy} aria-label="Back to the full window" className={sideButton}>
@@ -219,11 +220,13 @@ export default function MiniBarPage() {
         disabled={busy}
         aria-pressed={isSystemMuted}
         aria-label={isSystemMuted ? 'Unmute output' : 'Mute output'}
+        aria-describedby={advice ? 'minibar-output-advice' : undefined}
         className={laneButton(isSystemMuted)}
       >
         {isSystemMuted ? <VolumeX size={15} strokeWidth={1.75} /> : <Volume2 size={15} strokeWidth={1.75} />}
-        <LiveAudioVisualizer active={!isPaused && !isStopping && !isSystemMuted} source="system" bars={18} fill className="ml-2 min-w-0 flex-1" />
+        <LiveAudioVisualizer active={!isPaused && !isStopping && !isSystemMuted} source="system" onAdviceChange={setAdvice} bars={18} fill className="ml-2 min-w-0 flex-1" />
       </button>
+      <span id="minibar-output-advice" role="status" className="sr-only">{advice}</span>
     </div>
   );
 }

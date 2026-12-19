@@ -23,13 +23,13 @@ export function PageHeader({
   className?: string
 }) {
   return (
-    <header className={cn("flex flex-wrap items-end justify-between gap-x-6 gap-y-3", className)}>
-      <div className="min-w-0 flex-1">
+    <header className={cn("flex flex-wrap items-start justify-between gap-x-4 gap-y-3", className)}>
+      <div className="min-w-0 flex-1 basis-48">
         {eyebrow && <div className="mb-2 text-xs text-af-text-3">{eyebrow}</div>}
-        <h1 className="truncate text-xl font-semibold tracking-tight text-af-text">{title}</h1>
-        {description && <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-af-text-3">{description}</p>}
+        <h1 className="break-words text-[22px] font-semibold leading-8 tracking-tight text-af-text pane-md:text-2xl">{title}</h1>
+        {description && <p className="mt-1 max-w-2xl text-[13px] leading-relaxed text-af-text-3 pane-md:text-sm">{description}</p>}
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
     </header>
   )
 }
@@ -109,8 +109,8 @@ export function EmptyState({
   )
 }
 
-export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("af-skeleton rounded-md", className)} />
+export function Skeleton({ className, ...props }: React.ComponentPropsWithoutRef<'div'>) {
+  return <div className={cn("af-skeleton rounded-md", className)} {...props} />
 }
 
 export function Kbd({ children, className }: { children: React.ReactNode; className?: string }) {

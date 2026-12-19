@@ -5,8 +5,7 @@
  * actions, what's next); during a call it is the live session. The record
  * card floats at the bottom in both.
  */
-import { useState, useEffect, useRef } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { RecordingControls } from '@/components/RecordingControls';
@@ -37,6 +36,7 @@ export default function Home() {
   const { hasMicrophone } = usePermissionCheck();
   const { refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
+  const openLanguageSettings = useCallback(() => showModal('languageSettings'), [showModal]);
   const { handleRecordingStart, idleMutes, toggleIdleMute } = useRecordingStart(showModal);
   const { handleRecordingStop, setIsStopping } = useRecordingStop();
 
@@ -127,28 +127,19 @@ export default function Home() {
       )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <AnimatePresence mode="wait" initial={false}>
-          <motion.div
-            key={live ? 'live' : 'home'}
-            className="flex min-h-0 min-w-0 flex-1"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-          >
-            {live ? (
-              <LiveSession
-                isProcessingStop={isProcessingStop}
-                isStopping={isStopping || handingOff}
-                onLanguageSettings={() => showModal('languageSettings')}
-              />
-            ) : (
-              <div className="min-w-0 flex-1">
-                <HomeDashboard />
-              </div>
-            )}
-          </motion.div>
-        </AnimatePresence>
+        {live ? (
+          <LiveSession
+            isRecording={isRecording}
+            isPaused={recordingState.isPaused}
+            isProcessingStop={isProcessingStop}
+            isStopping={isStopping || handingOff}
+            onLanguageSettings={openLanguageSettings}
+          />
+        ) : (
+          <div className="min-w-0 flex-1">
+            <HomeDashboard />
+          </div>
+        )}
 
         {(hasMicrophone || isRecording) && !handingOff && (
           <RecordingCardSlot>

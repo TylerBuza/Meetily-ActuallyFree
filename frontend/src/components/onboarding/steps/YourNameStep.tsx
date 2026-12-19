@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { User } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 
 /**
  * Capture the user's display name once. Live + post-call transcripts label
@@ -53,6 +54,7 @@ export function YourNameStep() {
               if (e.key === 'Enter') saveAndNext();
             }}
             placeholder="Your name"
+            aria-label="Your name"
             className="h-12 min-w-0 flex-1 rounded-xl border border-[var(--af-border)] bg-[var(--af-panel)] px-4 text-base text-[var(--af-text)] placeholder:text-[var(--af-text-3)] focus:border-af-accent/40 focus:outline-none focus:ring-2 focus:ring-af-accent/50"
             autoFocus
           />
@@ -60,13 +62,13 @@ export function YourNameStep() {
         <p className="text-center text-xs text-[var(--af-text-3)]">
           Example: lines you speak show as <strong className="text-af-accent">{name.trim() || 'You'} (You)</strong>
         </p>
-        <button
+        <Button
           type="button"
           onClick={saveAndNext}
-          className="mt-6 h-11 w-full rounded-xl bg-[var(--af-accent)] text-sm font-semibold text-white shadow-sm transition hover:brightness-110 active:scale-[0.99]"
+          className="mt-6 h-11 w-full"
         >
           Continue
-        </button>
+        </Button>
       </div>
     </OnboardingContainer>
   );

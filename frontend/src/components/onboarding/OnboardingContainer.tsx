@@ -47,23 +47,24 @@ export function OnboardingContainer({
       {/* Drag strip for the app's own title bar on Windows (0 high elsewhere). */}
       <div data-tauri-drag-region aria-hidden className="absolute inset-x-0 top-0 h-[var(--af-chrome-h)]" />
       <div className={cn(
-        'w-full max-w-2xl h-full max-h-screen flex flex-col px-6 pb-6 pt-[calc(var(--af-chrome-h)+1.5rem)]',
+        'w-full max-w-2xl h-full max-h-screen flex flex-col px-6 pb-5 pt-[calc(var(--af-chrome-h)+1.25rem)]',
         className,
       )}>
         {/* Progress Indicator with Navigation - Fixed */}
         {step && !hideProgress && (
-          <div className="mb-2 relative flex-shrink-0">
+          <div className="relative mb-5 shrink-0">
             {/* Navigation Buttons */}
             {showNavigation && (
               <div className="absolute top-1/2 -translate-y-1/2 left-0 right-0 flex justify-between pointer-events-none">
                 <button
                   onClick={handlePrevious}
+                  aria-label="Previous step"
                   disabled={!canGoPrevious || step === 1}
                   className={cn(
-                    'pointer-events-auto w-8 h-8 rounded-full bg-af-panel border border-af-border shadow-sm flex items-center justify-center transition-all duration-200',
+                    'pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full border border-af-border-strong bg-af-panel shadow-sm',
                     canGoPrevious && step !== 1
-                      ? 'hover:bg-af-panel-2 hover:shadow-md hover:scale-110 text-af-text-2'
-                      : 'opacity-0 cursor-not-allowed'
+                      ? 'text-af-text-2 hover:bg-af-hover hover:text-af-text'
+                      : 'invisible'
                   )}
                 >
                   <ChevronLeft className="w-4 h-4" />
@@ -74,10 +75,10 @@ export function OnboardingContainer({
                   disabled={!canGoNext}
                   aria-label={step === totalSteps ? 'Finish' : 'Next'}
                   className={cn(
-                    'pointer-events-auto w-8 h-8 rounded-full bg-af-panel border border-af-border shadow-sm flex items-center justify-center transition-all duration-200',
+                    'pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full border border-af-border-strong bg-af-panel shadow-sm',
                     canGoNext
-                      ? 'hover:bg-af-panel-2 hover:shadow-md hover:scale-110 text-af-text-2'
-                      : 'opacity-0 cursor-not-allowed'
+                      ? 'text-af-text-2 hover:bg-af-hover hover:text-af-text'
+                      : 'invisible'
                   )}
                 >
                   <ChevronRight className="w-4 h-4" />
@@ -92,16 +93,16 @@ export function OnboardingContainer({
 
         {/* Header - Fixed */}
         <div className="mb-4 text-center space-y-3 flex-shrink-0">
-          <h1 className="text-4xl font-semibold text-af-text animate-fade-in-up">{title}</h1>
+          <h1 className="text-3xl font-semibold tracking-tight text-af-text">{title}</h1>
           {description && (
-            <p className="text-base text-af-text-2 max-w-md mx-auto animate-fade-in-up delay-75">
+            <p className="mx-auto max-w-lg text-sm leading-relaxed text-af-text-2">
               {description}
             </p>
           )}
         </div>
 
         {/* Content - Scrollable */}
-        <div className="flex-1 overflow-y-auto pr-2">
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 pt-1 [scrollbar-gutter:stable_both-edges]">
           <div className="space-y-6">{children}</div>
         </div>
       </div>

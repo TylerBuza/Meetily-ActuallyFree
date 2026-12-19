@@ -4,8 +4,7 @@
  * The meeting page: header, transcript (with playback), and the meeting's
  * document (notes, action items, summary, Ask AI) side by side.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { motion } from 'framer-motion';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import type { MeetingMetadata, Summary, Transcript, TranscriptSegmentData } from '@/types';
@@ -45,10 +44,20 @@ const autoSummaryInFlight = new Map<string, Promise<boolean>>();
 const NOTES_WIDTH_KEY = 'af-meeting-notes-width';
 const TRANSCRIPT_MIN = 340;
 const DOCUMENT_MIN = 380;
+const DIVIDER_WIDTH = 6;
 
 function clampDocumentWidth(width: number, frame: number) {
-  const max = Math.max(DOCUMENT_MIN, frame - 6 - TRANSCRIPT_MIN);
+  const max = Math.max(DOCUMENT_MIN, frame - DIVIDER_WIDTH - TRANSCRIPT_MIN);
   return Math.round(Math.min(max, Math.max(DOCUMENT_MIN, width)));
+}
+
+function savedDocumentWidth() {
+  try {
+    const stored = Number(localStorage.getItem(NOTES_WIDTH_KEY));
+    return Number.isFinite(stored) && stored > 0 ? stored : null;
+  } catch {
+    return null;
+  }
 }
 
 export default function PageContent({
@@ -93,9 +102,12 @@ export default function PageContent({
   const [templateEditorOpen, setTemplateEditorOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [postCallDoneFor, setPostCallDoneFor] = useState<string | null>(null);
-  const [documentWidth, setDocumentWidth] = useState(520);
-  const [stacked, setStacked] = useState(false);
-  const [draggingSplit, setDraggingSplit] = useState(false);
+  const [preferredWidth, setPreferredWidth] = useState(savedDocumentWidth);
+  const [frameWidth, setFrameWidth] = useState(0);
+  const [previewWidth, setPreviewWidth] = useState<number | null>(null);
+  const drag = useRef<{ pointer: number; start: number; width: number; frame?: number } | null>(null);
+  const stacked = frameWidth < TRANSCRIPT_MIN + DOCUMENT_MIN + DIVIDER_WIDTH;
+  const documentWidth = clampDocumentWidth(previewWidth ?? preferredWidth ?? frameWidth * 0.48, frameWidth);
   const frameRef = useRef<HTMLDivElement>(null);
   const [title, setTitle] = useState<string>(displayTitle(meeting.title, meeting.created_at));
   const [groupId, setGroupId] = useState<string | null>(null);
@@ -104,10 +116,10 @@ export default function PageContent({
   const [review, setReview] = useState<{ speaker: string; previousLabel?: string; initialSpeaker: string; meetingId: string; anchor: HTMLElement } | null>(null);
   const cardAnchor = useRef<HTMLElement | null>(null);
   const transcriptPane = useRef<HTMLElement>(null);
-  const openSpeaker = (speaker: string, segmentId: string, anchor: HTMLElement) => {
+  const openSpeaker = useCallback((speaker: string, segmentId: string, anchor: HTMLElement) => {
     cardAnchor.current = anchor;
     setCardTarget({ speaker, segmentId, rect: anchor.getBoundingClientRect() });
-  };
+  }, []);
   const clearReview = () => {
     setReview(null);
     requestAnimationFrame(() => {
@@ -123,6 +135,8 @@ export default function PageContent({
   const templates = useTemplates();
   const meetingOperations = useMeetingOperations({ meeting });
   const audio = useMeetingAudio(meeting.id);
+  const { seek } = audio;
+  const playFrom = useCallback((seconds: number) => seek(seconds, true), [seek]);
   // Labs: waveform and slower speeds in the player, Clean/Verbatim transcript.
   const { labs, ready: labsReady } = useLabs();
   const waveform = useWaveform(audio.path, labs.transcriptScrubbing);
@@ -144,51 +158,34 @@ export default function PageContent({
     };
   }, [meeting.id]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = frameRef.current;
     if (!element) return;
-    const frame = element.clientWidth;
-    const stored = Number(localStorage.getItem(NOTES_WIDTH_KEY));
-    setDocumentWidth(clampDocumentWidth(Number.isFinite(stored) && stored > 0 ? stored : Math.round(frame * 0.48), frame));
-    const onResize = (width: number) => {
-      // The sidebar can shrink this pane without changing the viewport width.
-      // Do not force two minimum-width columns into a narrower content area.
-      setStacked(window.innerWidth <= 900 || width < TRANSCRIPT_MIN + DOCUMENT_MIN + 6);
-      if (width) setDocumentWidth((current) => clampDocumentWidth(current, width));
-    };
-    const observer = new ResizeObserver((entries) => onResize(entries[0].contentRect.width));
+    // Opening the sidebar can shrink the frame without resizing the window.
+    // Clamping the display width leaves the reader's preferred split intact.
+    setFrameWidth(element.clientWidth);
+    const observer = new ResizeObserver(([entry]) => setFrameWidth(Math.floor(entry.contentRect.width)));
     observer.observe(element);
-    const onWindowResize = () => onResize(element.clientWidth);
-    window.addEventListener('resize', onWindowResize);
-    onResize(frame);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener('resize', onWindowResize);
-    };
+    return () => observer.disconnect();
   }, []);
 
-  const startSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const originX = event.clientX;
-    const origin = documentWidth;
-    setDraggingSplit(true);
-    const move = (moveEvent: PointerEvent) => {
-      const frame = frameRef.current?.clientWidth ?? origin + TRANSCRIPT_MIN;
-      setDocumentWidth(clampDocumentWidth(origin - (moveEvent.clientX - originX), frame));
-    };
-    const stop = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', stop);
-      window.removeEventListener('pointercancel', stop);
-      setDraggingSplit(false);
-      setDocumentWidth((current) => {
-        localStorage.setItem(NOTES_WIDTH_KEY, String(current));
-        return current;
-      });
-    };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', stop);
-    window.addEventListener('pointercancel', stop);
+  const clearDrag = useCallback(() => {
+    if (drag.current?.frame !== undefined) cancelAnimationFrame(drag.current.frame);
+    drag.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    if (stacked) setPreviewWidth(null);
+    return clearDrag;
+  }, [stacked, clearDrag]);
+
+  const commitWidth = (width: number) => {
+    const next = clampDocumentWidth(width, frameWidth);
+    setPreferredWidth(next);
+    try {
+      localStorage.setItem(NOTES_WIDTH_KEY, String(next));
+    } catch {
+      // The split still works when storage is disabled.
+    }
   };
 
   // ---- Summary state ---------------------------------------------------------
@@ -308,6 +305,9 @@ export default function PageContent({
   );
 
   const speakers = useMemo(() => meetingSpeakerRoster(meeting.speaker_label_counts), [meeting.speaker_label_counts]);
+  const durationSeconds = useMemo(() => transcriptSegments.reduce(
+    (max, segment) => Math.max(max, segment.endTime ?? segment.timestamp ?? 0), 0,
+  ), [transcriptSegments]);
 
   // One colour per speaker, in the order they first spoke, shared by the
   // transcript, the person card and the identify dialog.
@@ -346,8 +346,8 @@ export default function PageContent({
   useEffect(() => {
     if (focusedAudio.current || focusTime == null || audio.status !== 'ready') return;
     focusedAudio.current = true;
-    audio.seek(focusTime);
-  }, [focusTime, audio]);
+    seek(focusTime);
+  }, [focusTime, audio.status, seek]);
 
   const refreshAfterSpeakerChange = useCallback(
     async (rename?: { from: string; to: string; removedName: boolean; scope?: 'all' | 'line' }) => {
@@ -394,17 +394,12 @@ export default function PageContent({
   const hasTranscript = (totalCount ?? meetingData.transcripts.length) > 0;
 
   return (
-    <motion.div
-      initial={isPostCallRecording ? false : { opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: isPostCallRecording ? 0 : 0.25, ease: [0.22, 1, 0.36, 1] }}
-      className="flex h-full min-w-0 flex-col bg-af-panel"
-    >
+    <div className="flex h-full min-w-0 flex-col bg-af-panel">
       <MeetingHeader
         meetingId={meeting.id}
         title={title}
         createdAt={meeting.created_at}
-        durationSeconds={transcriptSegments.reduce((max, segment) => Math.max(max, segment.endTime ?? segment.timestamp ?? 0), 0) || undefined}
+        durationSeconds={durationSeconds || undefined}
         folderPath={meeting.folder_path}
         groupId={groupId}
         onGroupChange={async (next) => {
@@ -439,9 +434,17 @@ export default function PageContent({
 
       <div
         ref={frameRef}
-        className={cn('flex min-h-0 min-w-0 flex-1 overflow-hidden', stacked ? 'flex-col' : 'flex-row', draggingSplit && 'select-none')}
+        className={cn('flex min-h-0 min-w-0 flex-1 overflow-hidden', stacked ? 'flex-col' : 'flex-row', previewWidth !== null && 'select-none')}
       >
-        <section ref={transcriptPane} tabIndex={-1} className="relative flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Transcript">
+        {/* Keep a real text width while ResizeObserver switches layouts. A
+            zero-width measurement would cache every word on a separate line. */}
+        <section
+          ref={transcriptPane}
+          tabIndex={-1}
+          className="relative flex min-h-0 flex-1 flex-col [container:transcript/inline-size]"
+          style={{ minWidth: stacked ? 0 : TRANSCRIPT_MIN }}
+          aria-label="Transcript"
+        >
           {/* Keep the normal virtualizer and its scroll position while reviewing. */}
           <div className={review ? 'invisible absolute inset-0' : 'min-h-0 flex-1'}>
             <VirtualizedTranscriptView
@@ -452,9 +455,9 @@ export default function PageContent({
               totalCount={totalCount}
               loadedCount={loadedCount}
               onLoadMore={review ? undefined : onLoadMore}
-              playbackTime={audio.status === 'ready' && (audio.playing || audio.currentTime > 0) ? audio.currentTime : null}
+              playbackClock={audio.status === 'ready' ? audio.clock : undefined}
               followPlayback={!review && follow && audio.playing}
-              onSeek={audio.status === 'ready' ? (seconds) => audio.seek(seconds, true) : undefined}
+              onSeek={audio.status === 'ready' ? playFrom : undefined}
               highlightSegmentId={focusLineId}
               onSpeakerClick={openSpeaker}
               emptyState={<p className="mt-16 text-center text-sm text-af-text-3">This meeting has no transcript.</p>}
@@ -470,7 +473,7 @@ export default function PageContent({
                 speaker={review.speaker}
                 previousLabel={review.previousLabel}
                 onShowRemaining={speaker => setReview({ ...review, initialSpeaker: speaker, speaker, previousLabel: undefined })}
-                onPlay={audio.status === 'ready' ? seconds => audio.seek(seconds, true) : undefined}
+                onPlay={audio.status === 'ready' ? playFrom : undefined}
                 onIdentify={speaker => setIdentity({ speaker, transcriptId: null })}
                 onClear={clearReview}
                 onSpeakerClick={openSpeaker}
@@ -496,23 +499,50 @@ export default function PageContent({
             aria-orientation="vertical"
             aria-label="Resize transcript and notes"
             aria-valuemin={TRANSCRIPT_MIN}
-            aria-valuemax={Math.max(TRANSCRIPT_MIN, (frameRef.current?.clientWidth ?? 0) - 6 - DOCUMENT_MIN)}
-            aria-valuenow={Math.max(TRANSCRIPT_MIN, (frameRef.current?.clientWidth ?? 0) - 6 - documentWidth)}
+            aria-valuemax={frameWidth - DIVIDER_WIDTH - DOCUMENT_MIN}
+            aria-valuenow={frameWidth - DIVIDER_WIDTH - documentWidth}
             tabIndex={0}
             onKeyDown={(event) => {
-              if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
               event.preventDefault();
-              const frame = frameRef.current?.clientWidth ?? 0;
-              setDocumentWidth((current) => {
-                const next = clampDocumentWidth(current + (event.key === 'ArrowLeft' ? 24 : -24), frame);
-                localStorage.setItem(NOTES_WIDTH_KEY, String(next));
-                return next;
+              if (event.key === 'Home') commitWidth(frameWidth);
+              else if (event.key === 'End') commitWidth(DOCUMENT_MIN);
+              else commitWidth(documentWidth + (event.key === 'ArrowLeft' ? 24 : -24));
+            }}
+            onPointerDown={(event) => {
+              if (event.button !== 0 || !event.isPrimary || drag.current) return;
+              event.preventDefault();
+              event.currentTarget.setPointerCapture(event.pointerId);
+              drag.current = { pointer: event.pointerId, start: event.clientX + documentWidth, width: documentWidth };
+              setPreviewWidth(documentWidth);
+            }}
+            onPointerMove={(event) => {
+              const active = drag.current;
+              if (!active || active.pointer !== event.pointerId) return;
+              active.width = active.start - event.clientX;
+              if (active.frame !== undefined) return;
+              active.frame = requestAnimationFrame(() => {
+                active.frame = undefined;
+                setPreviewWidth(active.width);
               });
             }}
-            onPointerDown={startSplitDrag}
-            className="group relative z-10 w-1.5 shrink-0 cursor-col-resize focus-visible:outline focus-visible:outline-2 focus-visible:outline-af-accent"
+            onPointerUp={(event) => {
+              const active = drag.current;
+              if (!active || active.pointer !== event.pointerId) return;
+              commitWidth(active.start - event.clientX);
+              clearDrag();
+              setPreviewWidth(null);
+            }}
+            onLostPointerCapture={(event) => {
+              if (drag.current?.pointer !== event.pointerId) return;
+              clearDrag();
+              setPreviewWidth(null);
+            }}
+            style={{ width: DIVIDER_WIDTH }}
+            className="group relative z-10 shrink-0 cursor-col-resize touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-af-accent"
           >
             <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-af-border transition-colors group-hover:bg-af-accent group-active:bg-af-accent" />
+            <span className="absolute left-1/2 top-1/2 h-8 w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-af-border-strong group-hover:bg-af-accent" />
           </div>
         )}
 
@@ -547,7 +577,7 @@ export default function PageContent({
             }}
             hasTranscript={hasTranscript}
             transcript={transcriptSegments}
-            onSeek={(seconds) => audio.seek(seconds, true)}
+            onSeek={playFrom}
             modelConfig={modelConfig}
             setModelConfig={setModelConfig}
             onSaveModelConfig={handleSaveModelConfig}
@@ -609,6 +639,6 @@ export default function PageContent({
         onRefetchTranscripts={onRefetchTranscripts}
         onComplete={() => setPostCallDoneFor(meeting.id)}
       />
-    </motion.div>
+    </div>
   );
 }

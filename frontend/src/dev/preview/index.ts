@@ -8,7 +8,6 @@
  * browser. It is never bundled into production builds.
  */
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
-import { MotionGlobalConfig } from 'framer-motion';
 import * as fx from './fixtures';
 import { handleLiveCommand } from './live';
 import { CUSTOM_CHROME_CLASS } from '@/lib/window-chrome';
@@ -418,7 +417,7 @@ function handle(cmd: string, args: Args): unknown {
       return [
         { name: 'MacBook Pro Microphone', device_type: 'Input' },
         { name: 'Studio Display Microphone', device_type: 'Input' },
-        // Long enough to scroll on hover in the device picker.
+        // Exercise wrapping in the device picker.
         { name: 'Headset Microphone (Jabra Evolve2 65 – Bluetooth Hands-Free)', device_type: 'Input' },
         { name: 'MacBook Pro Speakers', device_type: 'Output' },
       ];
@@ -908,9 +907,6 @@ let installed = false;
 export function installPreviewMocks() {
   if (installed || typeof window === 'undefined' || '__TAURI_INTERNALS__' in window) return;
   installed = true;
-  // A hidden preview pane pauses animation frames, which would freeze
-  // entrance animations mid-way in screenshots. Previews skip them.
-  MotionGlobalConfig.skipAnimations = true;
   // plugin-os reads these synchronously from injected internals.
   (window as any).__TAURI_OS_PLUGIN_INTERNALS__ = {
     platform: 'windows',

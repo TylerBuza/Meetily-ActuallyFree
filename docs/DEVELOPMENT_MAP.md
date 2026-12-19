@@ -106,13 +106,13 @@ and runs the full native library suite. See [MACOS_OCT22_STABILITY.md](MACOS_OCT
 production build. `globals.css` owns `--font-sans`, and `frontend/pnpm-lock.yaml`
 pins the bundled font package; this removes a network-dependent build step.
 
-Meeting details layout lives in `frontend/src/app/meeting-details/page-content.tsx`:
-the transcript/notes separator stores its width locally and supports pointer and
-keyboard resizing. Pane stacking now responds to the actual content width (which
-the sidebar can reduce), not just viewport width; this retains the minimum
-transcript and notes widths from issue #25. The existing wrapped toolbars and
-Export access remain in `components/meeting/MeetingHeader.tsx` and
-`MeetingDocument.tsx`. Narrow-content browser checks are still required.
+Meeting details layout lives in `frontend/src/app/meeting-details/page-content.tsx`.
+The transcript/notes separator stores the preferred document width locally.
+Pointer moves are coalesced to one preview per frame; keyboard resizing also
+commits a preference. Temporary constraints leave that preference intact. Below
+726px of usable pane width (340px transcript + 6px divider + 380px document),
+the panes stack. See `components/meeting/MeetingHeader.tsx` and `MeetingDocument.tsx`
+for the wrapping toolbars, and [desktop UI](#desktop-ui) for layout checks.
 For **Your notes** in a saved meeting, see [meeting notes](MEETING_NOTES.md)
 for edit ownership, write ordering, navigation, and retry behavior.
 
@@ -325,10 +325,17 @@ included in Windows v0.2.23; published v0.2.20 installers do not contain them.
 `frontend/src/contexts/OptionalModelDownloadsContext.tsx` owns optional jobs above
 onboarding and Settings so normal navigation does not cancel them. This is not an
 OS background service. An app exit and a WebView reload are different lifetimes.
-The top-right `DownloadProgressToastProvider` consumes these same jobs alongside
-Parakeet/summary transfers, including verification and activation progress; it
-does not start downloads or duplicate optional completion notifications. See
-`tests/download-progress/background.test.tsx` for the panel/provider integration.
+`components/shared/DownloadProgressToast.tsx` consumes these jobs alongside
+Parakeet and built-in summary transfers. After the setup download step, active
+jobs share a title-strip disclosure (hover, click or keyboard; Escape closes).
+The provider de-duplicates transfer results and expires terminal state without
+clearing an active retry. Optional activation and its notifications stay in the
+context. `shared/ModelCard.tsx` renders the separate selection, transfer and
+deletion targets in Settings; the managers own their native commands. Discovery
+can return `{Downloading: {progress}}` while progress events carry a number.
+Reopening Settings reads native status; reaching 100% alone does not enable a
+model. See `tests/download-progress/` for activation, cancellation, late listener
+cleanup, focus continuity and progress semantics.
 
 For Nemotron, `download_diarization_models` in `diarization/mod.rs` performs the
 verified download **and persists engine activation in native code**. On success
@@ -489,42 +496,81 @@ lacked diagnostics before the fix. All 19 focused harness tests passed, using
 temporary paths and synthetic metadata, without installing an update. A hard
 exit while crash reporting is deliberately suspended remains undetected.
 
-### Home meeting library
+### Desktop UI
 
-`components/Sidebar/index.tsx` renders the text-only **Meetily · Actually Free**
-wordmark, with the original blue/soft-blue colors on one line. It opens About;
-the adjacent collapse control remains separate. The 16px wordmark was visually
-checked in browser preview at the default 256px rail width (no clipping or
-overlap), and the production frontend build/type validation passed.
-The rebuilt v0.2.18 Windows package passed payload/signature verification and was
-installed locally; the installed CUDA executable matched its packaged hash.
-Installed-WebView inspection confirmed the single-line text, 16px size, no image,
-and no overlap with Collapse. Startup, Nemotron availability, database integrity,
-all six meetings/68 transcript rows, model hashes and preference values were
-verified after upgrade. The app was reopened normally; this is not a publication.
+Paths here are relative to `frontend/src/`.
 
-`frontend/src/app/home/page.tsx` renders the date-sorted meeting library and is
-the Tauri startup route (`/home`). The recording-ready screen remains `/`; the
-sidebar's New Recording action opens it. `SidebarProvider` owns the shared meeting
-list and refresh/error state. `api_get_meetings` in `api/api.rs` batches saved
-summaries and transcript labels, returning raw summary data, a plain-text preview,
-and distinct custom speaker names in first-spoken order alongside date/duration.
-Generated/source labels are excluded using `is_person_name`; these names are only
-meeting display snapshots, not inferred cross-meeting identities. Home and meeting
-details share the legacy/Markdown/BlockNote topic classifier in
-`frontend/src/lib/summary-buckets.ts`. Home groups full-width meeting cards by
-local date, connects each day's cards with a timeline, and filters title, named
-participants, summary, and topics with the search field. Cards show a short
-summary paragraph and at most three short Key Topics labels. Topic bullets with
-label/explanation markup display only the label; the full summary is retained.
-Missing summaries remain an explicit empty state. Cards link to the existing meeting detail route; Home
-refreshes its list on entry after a summary is saved. `StartupTranscriptRecovery`
-now mounts in the shared layout so IndexedDB recovery checks still run when Home
-opens first. Tray/notification start events from Home route to `/` with the
-auto-start flag for the recording hook. Topic extraction remains heuristic and
-depends on a recognizable Key Topics heading or legacy section. Verification
-covers frontend/native builds and the Windows installer payload; a local installer
-is not a published release.
+- **Startup and navigation.** Both Tauri configs open `/` (`app/page.tsx`).
+  `HomeDashboard` shows upcoming or recent meetings and open action items.
+  The page runs `useTranscriptRecovery` while Start is available and swaps in
+  `recording/LiveSession` during capture. New recording opens the ready screen;
+  notification starts go through `lib/recording-launch.ts`. Away from `/`,
+  `MainContent` reserves a row for `RecordingPill` above page actions.
+  `Sidebar/index.tsx` keeps the blue **Meetily · Actually Free** text button
+  (About) separate from Collapse. The prior 16px wordmark and installed Windows
+  checks were for v0.2.18; the current UI has browser-only qualification.
+- **Layout.** `useSidebarSize` in `Sidebar/SidebarProvider.tsx` publishes
+  `--af-sidebar-width` without updating meeting-list consumers on every drag.
+  `useCompactChrome.ts` reserves room for the record card. `MainContent` defines
+  the `workspace` container; `pane-md` and `pane-lg` in `tailwind.config.js`
+  refer to 44rem and 54rem of remaining space. The live panel docks when the
+  workspace can hold a 480px transcript and a 340px panel. Its compact overlay
+  makes the covered transcript inert and returns focus to the toggle on Escape.
+- **Appearance.** `lib/app-theme.ts` reads `meetily_theme` before paint.
+  `useThemePreference` exposes the selected option to General and command
+  search. `useAppTheme` gives BlockNote and notifications the resolved
+  palette. Midnight is the default; Vanilla and Charcoal remain explicit
+  choices. System follows the OS (Vanilla in light mode, Midnight in dark)
+  and passes `null` to the native window theme. One storage listener per
+  window syncs the minibar and main window. `app/globals.css` owns color
+  channels, focus, atomic theme changes and reduced motion. Use
+  `lib/motion.ts` for imperative scrolling.
+- **Settings.** General keeps appearance and the local display name available
+  during native reads. `ConfigContext.loadPreferences()` caches notification
+  settings and `recordingsLocation` separately; a retry skips successful
+  reads and a late response cannot overwrite a new folder choice. Only
+  toggling Notifications writes the start/stop flags. `RecordingSettings`
+  offers Retry when it cannot read whether audio is saved. Folder and Save
+  audio changes go through `lib/recording-preferences.ts` to merge with the
+  current device and capture scope. Failed switches revert to the last
+  confirmed value. `hooks/useUserName.ts` publishes local name changes to
+  open views; the underlying microphone label remains `You`.
+- **Library.** `app/meetings/page.tsx` (`/meetings`) and the rail share
+  `SidebarProvider`'s `api_get_meetings` results. The newest fetch wins;
+  unchanged rows retain identity. Loading, retry and empty states are separate.
+  `useMeetingList` owns selection, range order and renaming per list;
+  `meetings/MeetingRowControls.tsx` restores focus after inline edits. Each
+  row mounts its Radix menu on first activation, keeps it for focus return,
+  and builds group choices only when the submenu opens.
+  Rows stay in the keyboard order. Explicit one- and two-line heights keep
+  `content-visibility: auto` from changing scroll length as rows reappear
+  after a resize. Initial load and clearing filters still mount all matching
+  rows, so very large histories can incur a main-thread pause.
+- **Transcripts and playback.** `VirtualizedTranscriptView` renders incoming
+  text immediately. Display turns can join consecutive same-speaker fragments
+  with gaps of 0–2.5s while retaining member IDs. Review mode keeps individual
+  lines. `useAutoScroll` observes content and viewport size. While following,
+  the bottom edge owns measurement adjustments, including the transition to
+  virtualization at ten turns. Pause holds position; scrolling more than 48px
+  from the bottom stops following until the reader returns. `useMeetingAudio`
+  publishes recording seconds through `PlaybackClock`; `AudioPlayerBar`
+  subscribes to the sample and the transcript subscribes to the active turn
+  index. The document and editors stay outside playback frame updates.
+
+**Checks.** Run the isolated Bun suite including `tests/hooks/{app-theme,
+meeting-list,live-scroll,playback-clock,live-device-switch}.test.tsx`,
+`tests/settings/preferences.test.tsx`, `tests/audio-levels/lifecycle.test.tsx`
+and `tests/meeting/transcript-turns.test.tsx`, then standalone TypeScript and Next
+build sequentially. Browser checks use a production export, synthetic meetings
+and mocked Tauri events. Check each palette at 1280×760 and 800×620, the
+700px minimum, keyboard focus (including first and subsequent menu opens),
+reduced motion, live following and paused scrolling, split resizing, playback
+and background downloads. At 716px with the rail open and 1076px with both
+panels open, check that meters and [audio advice](SYSTEM_AUDIO_LEVEL_ADVICE.md)
+remain visible in the narrow card. Stress checks
+include 265 paged transcript lines and 1,000 meetings. These checks do not
+exercise physical capture, model inference, native window decoration or
+installed WebView performance.
 
 ### Speaker colors in transcripts
 

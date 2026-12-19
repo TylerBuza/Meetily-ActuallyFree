@@ -9,15 +9,15 @@ import type { ReactNode } from 'react';
  */
 export function RecordingCardSlot({ children }: { children: ReactNode }) {
   return (
-    <div className="pointer-events-none fixed bottom-12 left-0 right-0 z-40">
+    <div className="pointer-events-none fixed bottom-[clamp(1rem,4vh,2.25rem)] left-0 right-0 z-40">
       <div
-        className="af-recording-slot flex justify-center transition-[margin] duration-[400ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
+        className="af-recording-slot flex justify-center"
         style={{
           marginLeft: 'calc(var(--af-sidebar-width, 16rem) + 0.5rem)',
           marginRight: 'calc(var(--af-speakers-width, 0px) + 0.5rem)',
         }}
       >
-        <div className="af-appear pointer-events-none flex w-full max-w-[42rem] justify-center" style={{ '--af-i': 2 } as React.CSSProperties}>
+        <div className="pointer-events-none flex w-full max-w-[42rem] justify-center">
           {children}
         </div>
       </div>

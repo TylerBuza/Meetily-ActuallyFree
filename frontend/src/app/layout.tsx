@@ -1,7 +1,6 @@
 'use client'
 
 import './globals.css'
-import './icon-motion.css'
 import '@fontsource-variable/inter/wght.css'
 import dynamic from 'next/dynamic'
 import { SidebarProvider } from '@/components/Sidebar/SidebarProvider'
@@ -35,7 +34,6 @@ import { getPendingCrashReport, type PendingCrashReport } from '@/services/crash
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
 import { CHROME_BOOT_SCRIPT } from '@/lib/window-chrome'
-import { RecordingPill } from '@/components/recording/RecordingPill'
 import { TrayRecordingStart } from '@/components/recording/TrayRecordingStart'
 import { GroupEditorHost } from '@/components/groups/GroupEditor'
 import { RecordingNotice } from '@/components/RecordingNotice'
@@ -529,7 +527,6 @@ export default function RootLayout({
                                   <div className="flex min-h-0 min-w-0 h-screen overflow-hidden">
                                     <Sidebar />
                                     <MainContent>{children}</MainContent>
-                                    <RecordingPill />
                                     <GroupEditorHost />
                                     <RecordingNotice onAcknowledged={acknowledgeRecordingNotice} />
                                     {recordingNoticeAcknowledged && <TrayRecordingStart />}
@@ -568,10 +565,10 @@ export default function RootLayout({
         <WindowControls />
 
         <Toaster
-          position="top-center"
+          position={pathname === '/settings' ? 'bottom-center' : 'top-center'}
           theme={themeInfo(appTheme).dark ? 'dark' : 'light'}
           closeButton
-          offset="calc(var(--af-chrome-h) + 16px)"
+          offset={{ top: 'calc(var(--af-chrome-h) + var(--af-downloads-h, 0px) + var(--af-toast-top, 1rem))', bottom: '16px' }}
           icons={{ close: <X className="h-4 w-4" /> }}
           toastOptions={{
             classNames: {

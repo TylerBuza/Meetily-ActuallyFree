@@ -39,7 +39,7 @@ const CloseGlyph = () => (
 );
 
 const button =
-  'flex h-full w-[46px] items-center justify-center text-af-text-2 transition-colors duration-100 focus-visible:outline-none';
+  'flex h-full w-[46px] items-center justify-center text-af-text-2 transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-current';
 
 export default function WindowControls() {
   const show = useCustomChrome();

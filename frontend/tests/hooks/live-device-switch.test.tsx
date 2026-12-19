@@ -8,6 +8,7 @@ const error = mock((_title: string, _options?: unknown) => {});
 const notify = mock(async (_message: { title: string; body: string; notificationType: string }) => {});
 const persist = mock(async (preferences: any) => { prefs = preferences; });
 const readStored = mock(async () => ({ ...prefs }));
+const notifications = mock(async () => ({ recording_notifications: true }));
 const start = mock(async (_args: any) => {});
 const events = new Map<string, Set<(event: { payload: any }) => void>>();
 const requests: { args: any; reply: (value: unknown) => void; reject: (error: unknown) => void }[] = [];
@@ -36,6 +37,7 @@ mock.module('@tauri-apps/api/core', () => ({
       case 'show_simple_notification': return notify(args);
       case 'attempt_device_reconnect': return new Promise((reply, reject) => requests.push({ args, reply, reject }));
       case 'get_recording_preferences': return readStored();
+      case 'get_notification_settings': return notifications();
       case 'set_recording_preferences': return persist(args.preferences);
       case 'parakeet_has_available_models':
       case 'parakeet_is_model_loaded': return true;
@@ -80,7 +82,7 @@ mock.module('@/components/ui/tooltip', () => ({
 // Render the actual RecordingVoiceLane → AudioDeviceCard → radio buttons.
 // Only the floating portal and DOM measurement are absent from this renderer.
 mock.module('@/components/ui/popover', () => ({
-  Popover: childrenOnly, PopoverTrigger: childrenOnly, PopoverContent: childrenOnly,
+  Popover: childrenOnly, PopoverAnchor: childrenOnly, PopoverTrigger: childrenOnly, PopoverContent: childrenOnly,
 }));
 const { ConfigProvider, useConfig } = await import('../../src/contexts/ConfigContext');
 const { RecordingControls } = await import('../../src/components/RecordingControls');
@@ -157,9 +159,66 @@ beforeEach(() => {
   error.mockClear();
   notify.mockClear();
   persist.mockClear();
+  readStored.mockClear();
+  notifications.mockClear();
   start.mockClear();
 });
 afterEach(() => { act(() => root?.unmount()); });
+
+test('recording refreshes leave the configuration context stable until a preference changes', async () => {
+  await mount(false);
+  const before = config;
+  await navigate(false);
+  expect(config).toBe(before);
+  act(() => config.updateRecordingsLocation('Chosen'));
+  expect(config).not.toBe(before);
+  expect(config.recordingsLocation).toBe('Chosen');
+});
+
+test('General retries only the failed section and a late folder read cannot undo a new choice', async () => {
+  live = false;
+  await mount(false);
+  const folder = delayedRead();
+  readStored.mockImplementationOnce(folder.read);
+  notifications.mockRejectedValueOnce(new Error('Offline'));
+  let pending!: Promise<void>;
+  const log = console.error;
+  try {
+    console.error = noop;
+    await act(async () => { pending = config.loadPreferences(); });
+    expect(config.isLoadingPreferences).toBe(true);
+    expect(config.recordingsLocation).toBeNull();
+    act(() => config.updateRecordingsLocation('New'));
+    await folder.release({ save_folder: 'Old' });
+    await act(async () => pending);
+  } finally {
+    console.error = log;
+  }
+  expect(config.notificationSettings).toBeNull();
+  expect(config.recordingsLocation).toBe('New');
+  await act(async () => config.loadPreferences());
+  expect(config.notificationSettings?.recording_notifications).toBe(true);
+  expect(config.recordingsLocation).toBe('New');
+  await act(async () => config.loadPreferences());
+  expect(notifications).toHaveBeenCalledTimes(2);
+  expect(readStored).toHaveBeenCalledTimes(1);
+});
+
+test('idle tab order excludes pause and compact controls while device controls stay available', async () => {
+  live = false;
+  await mount();
+  const actions = () => root.root.findAllByType('button').map(node => node.props['aria-label']);
+  expect(actions()).toContain('Start recording');
+  expect(actions()).toContain('Input settings');
+  expect(actions()).toContain('Output settings');
+  expect(actions()).not.toContain('Pause recording');
+  expect(actions()).not.toContain('Shrink to floating bar');
+  live = true;
+  await navigate(true);
+  expect(actions()).toContain('Stop recording');
+  expect(actions()).toContain('Shrink to floating bar');
+  expect(actions().some(label => label === 'Pause recording' || label === 'Resume recording')).toBe(true);
+});
 
 test('paused Windows output switch stays pending; failure while away survives navigation and retry', async () => {
   await mount();

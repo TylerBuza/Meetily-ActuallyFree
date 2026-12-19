@@ -56,7 +56,7 @@ export function PostCallHandoffCard({
   return (
     <RecordingCardSlot>
       <div className={cn(
-        'pointer-events-auto w-full animate-af-rise rounded-[26px] border border-af-border-strong bg-af-elevated/95 px-5 py-4 text-af-text shadow-2xl backdrop-blur-xl',
+        'pointer-events-auto w-full animate-af-rise rounded-[22px] border border-af-border-strong bg-af-elevated px-5 py-4 text-af-text shadow-lg',
         centered ? 'max-w-sm' : 'max-w-[36rem]',
       )}>
         <div className="flex items-center gap-3">

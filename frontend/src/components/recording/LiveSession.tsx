@@ -5,11 +5,10 @@
  * and the people heard so far, the live transcript, and the Speakers | Notes
  * | Ask AI panel. The record card floats over the transcript column.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Copy, Globe, PanelRight } from 'lucide-react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Copy, Globe, PanelRight, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useTranscripts } from '@/contexts/TranscriptContext';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
@@ -33,14 +32,25 @@ const PANEL_WIDTH = 340;
 /** Narrower than this and the panel opens over the transcript instead of beside it. */
 const MIN_TRANSCRIPT_WIDTH = 480;
 /** Room under the last line for the floating record card. */
-const RECORD_CARD_CLEARANCE = 150;
+const RECORD_CARD_CLEARANCE = 120;
 const isGeneric = (name: string) => /^speaker \d+$/i.test(name.trim());
 
-export function LiveSession({
+// Keep the twice-per-second recording clock independent of the virtualizer and
+// the mounted notes editor. Pause and Stop still update the whole session.
+function ElapsedTime() {
+  const elapsed = useRecordingClock();
+  return <span className="tabular-nums text-af-text-2">{formatClock(elapsed)}</span>;
+}
+
+export const LiveSession = memo(function LiveSession({
+  isRecording,
+  isPaused,
   isProcessingStop,
   isStopping,
   onLanguageSettings,
 }: {
+  isRecording: boolean;
+  isPaused: boolean;
   isProcessingStop: boolean;
   isStopping: boolean;
   onLanguageSettings: () => void;
@@ -55,23 +65,33 @@ export function LiveSession({
     meetingTitle,
     setMeetingTitle,
   } = useTranscripts();
-  const { isRecording, isPaused } = useRecordingState();
   const { transcriptModelConfig } = useConfig();
   const { groupById } = useWorkspace();
   const { meetings } = useSidebar();
   const [pendingGroup, chooseGroup] = usePendingGroup();
-  const elapsed = useRecordingClock();
 
   const [live, setLive] = useState<LiveTitle | null>(null);
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(() => {
+    try {
+      return localStorage.getItem(PANEL_KEY) !== '0';
+    } catch {
+      return true;
+    }
+  });
   const [tab, setTab] = useState<LivePanelTab>('speakers');
   const [identity, setIdentity] = useState<{ speaker: string; transcriptId: string | null } | null>(null);
+  const identifySpeaker = useCallback((speaker: string, segmentId?: string) => {
+    setIdentity({ speaker, transcriptId: segmentId || null });
+  }, []);
   const [highlight, setHighlight] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const [narrow, setNarrow] = useState(false);
   const [overlayOpen, setOverlayOpen] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = rootRef.current;
     if (!element) return;
     const read = () => setNarrow(element.clientWidth < PANEL_WIDTH + MIN_TRANSCRIPT_WIDTH);
@@ -87,17 +107,26 @@ export function LiveSession({
     return onLiveSessionChange(sync);
   }, []);
 
-  // Open unless you closed it last time.
-  useEffect(() => {
-    try {
-      setPanelOpen(localStorage.getItem(PANEL_KEY) !== '0');
-    } catch {
-      setPanelOpen(true);
-    }
-  }, []);
-
   const docked = panelOpen && !narrow;
-  const shown = narrow ? overlayOpen : panelOpen;
+  const overlay = narrow && overlayOpen;
+  const shown = overlay || docked;
+
+  // Keep live notes mounted across panel toggles without leaving invisible
+  // controls in the keyboard order.
+  useLayoutEffect(() => {
+    const hadPanelFocus = panelRef.current?.contains(document.activeElement);
+    if (transcriptRef.current) transcriptRef.current.inert = overlay;
+    if (panelRef.current) panelRef.current.inert = !shown;
+    if (overlay) panelRef.current?.querySelector<HTMLButtonElement>('[role=tab][aria-selected=true]')?.focus();
+    if (!shown && hadPanelFocus) toggleRef.current?.focus();
+    if (!narrow) setOverlayOpen(false);
+  }, [shown, narrow, overlay]);
+
+  const closeOverlay = () => {
+    setOverlayOpen(false);
+    if (transcriptRef.current) transcriptRef.current.inert = false;
+    toggleRef.current?.focus({ preventScroll: true });
+  };
 
   const showPanel = (next: LivePanelTab) => {
     setTab(next);
@@ -121,7 +150,7 @@ export function LiveSession({
   };
 
   // The floating record card centres itself over the transcript column.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
     root.style.setProperty('--af-speakers-width', docked ? `${PANEL_WIDTH}px` : '0px');
     return () => {
@@ -177,29 +206,33 @@ export function LiveSession({
   }, [detectedSpeakers]);
 
   const jumpTo = (lineId: string) => {
+    if (overlay) closeOverlay();
     setHighlight(null);
     requestAnimationFrame(() => setHighlight(lineId));
   };
 
   return (
     <div ref={rootRef} className="relative flex h-full min-w-0 flex-1">
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="shrink-0 border-b border-af-border px-5 pb-3 pt-4">
+      <div ref={transcriptRef} className="flex min-w-0 flex-1 flex-col">
+        <header className="shrink-0 border-b border-af-border px-4 pb-3 pt-3 pane-md:px-5">
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">
               <EditableTitle value={title} onCommit={rename} label="Meeting title" />
               <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-af-text-3">
-                <span className="inline-flex items-center gap-1.5 font-medium">
+                <span className={cn(
+                  'inline-flex items-center gap-1.5 rounded-md px-2 py-1 font-semibold',
+                  isStopping ? 'bg-af-hover' : isPaused ? 'bg-af-warning/10' : 'bg-af-record/10',
+                )}>
                   <span
                     className={cn(
                       'h-2 w-2 rounded-full',
-                      isStopping ? 'bg-af-text-4' : isPaused ? 'bg-af-warning' : 'animate-af-breathe bg-af-record',
+                      isStopping ? 'bg-af-text-4' : isPaused ? 'bg-af-warning' : 'bg-af-record',
                     )}
                   />
                   <span className={isStopping ? 'text-af-text-3' : isPaused ? 'text-af-warning' : 'text-af-record'}>
                     {isStopping || isProcessingStop ? 'Finishing' : isPaused ? 'Paused' : 'Recording'}
                   </span>
-                  <span className="tabular-nums text-af-text-3">{formatClock(elapsed)}</span>
+                  <ElapsedTime />
                 </span>
                 <GroupPicker value={pendingGroup?.id ?? null} onChange={changeGroup} placeholder="Add to group" />
                 {detectedSpeakers.length > 0 && (
@@ -223,10 +256,11 @@ export function LiveSession({
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {transcriptModelConfig.provider === 'localWhisper' && (
-                <Button variant="ghost" size="sm" onClick={onLanguageSettings}>
-                  <Globe />
-                  Language
-                </Button>
+                <Hint label="Language">
+                  <Button variant="ghost" size="icon-sm" aria-label="Language" onClick={onLanguageSettings}>
+                    <Globe />
+                  </Button>
+                </Hint>
               )}
               <Hint label="Copy transcript">
                 <Button variant="ghost" size="icon-sm" onClick={copyTranscript} disabled={transcripts.length === 0} aria-label="Copy transcript">
@@ -235,10 +269,11 @@ export function LiveSession({
               </Hint>
               <Hint label={shown ? 'Hide the side panel' : 'Speakers, notes and Ask AI'}>
                 <Button
+                  ref={toggleRef}
                   variant={shown ? 'soft' : 'ghost'}
                   size="icon-sm"
                   onClick={togglePanel}
-                  aria-pressed={shown}
+                  aria-expanded={shown}
                   aria-label="Toggle the side panel"
                 >
                   <PanelRight />
@@ -255,42 +290,52 @@ export function LiveSession({
             isPaused={isPaused}
             isProcessing={isProcessingStop}
             isStopping={isStopping}
-            enableStreaming={isRecording && !isPaused}
             showConfidence
-            onRenameSpeaker={(speaker, segmentId) => setIdentity({ speaker, transcriptId: segmentId || null })}
-            onMergeSpeaker={(speaker) => setIdentity({ speaker, transcriptId: null })}
+            onRenameSpeaker={identifySpeaker}
+            onMergeSpeaker={identifySpeaker}
             highlightSegmentId={highlight}
             bottomInset={RECORD_CARD_CLEARANCE}
           />
         </div>
       </div>
 
-      {narrow && overlayOpen && (
-        <button
-          type="button"
-          aria-label="Close the side panel"
-          onClick={() => setOverlayOpen(false)}
-          className="absolute inset-0 z-40 bg-[var(--af-scrim-color)] animate-in fade-in-0"
+      {overlay && (
+        <div
+          aria-hidden
+          onClick={closeOverlay}
+          className="absolute inset-0 z-40 bg-[var(--af-scrim-color)] animate-in fade-in-0 duration-150"
         />
       )}
       <aside
+        ref={panelRef}
         aria-label="Speakers, notes and Ask AI"
         aria-hidden={!shown}
+        onKeyDown={(event) => {
+          if (overlay && event.key === 'Escape' && !event.defaultPrevented) closeOverlay();
+        }}
         className={cn(
-          'h-full shrink-0 overflow-hidden bg-af-panel motion-reduce:transition-none',
+          'flex shrink-0 flex-col overflow-hidden bg-af-panel',
           narrow
             ? cn(
-                'absolute inset-y-0 right-0 z-50 max-w-[92%] border-l border-af-border shadow-2xl transition-transform duration-300 ease-af',
-                overlayOpen ? 'translate-x-0' : 'pointer-events-none translate-x-full',
+                'absolute right-0 top-0 z-50 max-w-[92%] rounded-bl-2xl border-b border-l border-af-border-strong shadow-lg',
+                overlayOpen ? 'animate-in fade-in-0 slide-in-from-right-2 duration-150' : 'hidden',
               )
             : cn(
-                'border-l transition-[width,border-color] duration-[400ms] ease-af',
+                'h-full border-l transition-[width,border-color] duration-150 ease-af',
                 docked ? 'border-af-border' : 'pointer-events-none border-transparent',
               ),
         )}
-        style={{ width: narrow ? PANEL_WIDTH : docked ? PANEL_WIDTH : 0 }}
+        // Clearing the recorder also keeps Stop and Pause in the keyboard
+        // order while the tray of tools is open on a compact window.
+        style={{ width: narrow || docked ? PANEL_WIDTH : 0, bottom: narrow ? RECORD_CARD_CLEARANCE : undefined }}
       >
-        <div className="h-full" style={{ width: PANEL_WIDTH, maxWidth: '100%' }}>
+        {overlay && (
+          <div className="flex shrink-0 items-center justify-between pl-4 pr-2 pt-1.5">
+            <span className="text-sm font-semibold text-af-text">Meeting tools</span>
+            <Button size="icon-sm" variant="ghost" onClick={closeOverlay} aria-label="Close the side panel"><X /></Button>
+          </div>
+        )}
+        <div className="min-h-0 flex-1" style={{ width: narrow ? '100%' : PANEL_WIDTH - 1 }}>
           <LivePanel
             tab={tab}
             isStopping={isStopping || isProcessingStop}
@@ -298,7 +343,7 @@ export function LiveSession({
             speakers={detectedSpeakers}
             lines={lines}
             sessionKey={String(live?.startedAt ?? 'current')}
-            onIdentify={(speaker) => setIdentity({ speaker, transcriptId: null })}
+            onIdentify={identifySpeaker}
             onMarkMe={(speaker) => renameSpeaker(speaker, 'You')}
             onJumpTo={jumpTo}
           />
@@ -322,5 +367,5 @@ export function LiveSession({
 
     </div>
   );
-}
+});
 

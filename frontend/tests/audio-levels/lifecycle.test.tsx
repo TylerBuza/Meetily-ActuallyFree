@@ -44,3 +44,48 @@ test('live system advice expires without callbacks, prioritizes limiting and cle
     clock.mockRestore();
   }
 });
+
+test('an embedded meter reports warning changes to its mute button without a second tab stop', async () => {
+  let now = 0;
+  const clock = spyOn(performance, 'now').mockImplementation(() => now);
+  let view: ReturnType<typeof create> | undefined;
+  const advice: (string | null)[] = [];
+  const report = (message: string | null) => { advice.push(message); };
+  const meter = (source: 'mic' | 'system') =>
+    <LiveAudioVisualizer active source={source} onAdviceChange={report} bars={18} fill />;
+  const samples = (duration: number) => {
+    const end = now + duration;
+    act(() => {
+      for (; now <= end; now += 40) {
+        for (const listener of listeners) {
+          listener({ payload: { source: 'system', rms: 0.5, peak: 1, limiter_hit: true } });
+        }
+      }
+    });
+  };
+  try {
+    await act(async () => { view = create(meter('system')); });
+    samples(800);
+    expect(advice).toEqual([null, expect.stringContaining('limiter')]);
+    expect(view!.root.findAllByProps({ tabIndex: 0 })).toHaveLength(0);
+    expect(view!.root.findAllByProps({ role: 'status' })).toHaveLength(0);
+    expect(JSON.stringify(view!.toJSON())).toContain('Too loud');
+    samples(400);
+    expect(advice).toHaveLength(2);
+    await act(async () => { view!.update(meter('mic')); });
+    expect(advice.at(-1)).toBeNull();
+    expect(JSON.stringify(view!.toJSON())).not.toContain('Too loud');
+    await act(async () => { view!.update(meter('system')); });
+    samples(80);
+    expect(advice.at(-1)).toBeNull();
+    samples(800);
+    expect(advice.at(-1)).toContain('limiter');
+    act(() => { view!.unmount(); });
+    view = undefined;
+    expect(advice.at(-1)).toBeNull();
+    expect(listeners.size).toBe(0);
+  } finally {
+    if (view) act(() => view!.unmount());
+    clock.mockRestore();
+  }
+});

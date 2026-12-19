@@ -51,7 +51,8 @@ function App({ page = 'home', panel = true }: { page?: string; panel?: boolean }
     </OptionalModelDownloadsProvider>
   );
 }
-const bars = () => root.root.findAllByProps({ role: 'progressbar' });
+// Count the rendered elements once, excluding Radix's forwarding components.
+const bars = () => root.root.findAll(node => node.type === 'div' && node.props.role === 'progressbar');
 const bar = (name: string) => bars().find(node => String(node.props['aria-label']).startsWith(name));
 async function emit(name: string, payload: any) {
   await act(async () => listeners.get(name)!({ payload }));
@@ -129,4 +130,38 @@ test('restored native Whisper progress appears after leaving the dedicated setup
   await emit('model-download-complete', { modelName: 'large-v3-turbo-q5_0' });
   expect(bars()).toHaveLength(0);
   expect(calls).not.toContain('api_save_post_call_transcript_config');
+});
+
+test('progress from a different model never repeats a completed download notification', async () => {
+  await act(async () => { root = create(<App />); });
+  const complete = () => emit('parakeet-model-download-complete', { modelName: 'model' });
+  await emit('parakeet-model-download-progress', { modelName: 'model', status: 'completed', progress: 100 });
+  await complete();
+  for (const progress of [0, 12, 19]) {
+    await emit('builtin-ai-download-progress', { model: 'qwen3.5:4b', status: 'downloading', progress });
+  }
+  expect(success).toHaveBeenCalledTimes(1);
+  await emit('parakeet-model-download-progress', { modelName: 'model', progress: 10 });
+  await complete();
+  expect(success).toHaveBeenCalledTimes(2);
+});
+
+test('download detail opens from its button, stays open across updates and closes on Escape', async () => {
+  await act(async () => { root = create(<App />); });
+  const progress = (progress: number) => emit('parakeet-model-download-progress', { modelName: 'model', progress });
+  await progress(21);
+  const toggle = root.root.findByType('button');
+  const panel = root.root.findByProps({ id: toggle.props['aria-controls'] });
+  expect(toggle.props['aria-expanded']).toBe(false);
+  expect(panel.props.hidden).toBe(true);
+  act(() => toggle.props.onClick());
+  await progress(43);
+  expect(toggle.props['aria-expanded']).toBe(true);
+  expect(panel.props.hidden).toBe(false);
+  const focus = mock(() => {});
+  act(() => toggle.parent!.props.onKeyDown({
+    key: 'Escape', stopPropagation() {}, currentTarget: { querySelector: () => ({ focus }) },
+  }));
+  expect(panel.props.hidden).toBe(true);
+  expect(focus).toHaveBeenCalledTimes(1);
 });

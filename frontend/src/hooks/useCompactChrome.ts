@@ -6,28 +6,19 @@ export const SIDEBAR_DEFAULT = 16 * 16;
 export const SIDEBAR_ABSOLUTE_MAX = 24 * 16;
 const CARD = 27.75 * 16;
 const GAP = 0.5 * 16;
-/** Room kept for the recorder's side panel when it is docked. */
-const SPEAKERS_CONDENSED = 11 * 16;
+/** Preserve the desktop window's existing minimum width. */
+export const COMPACT_MIN_WIDTH = 700;
 
-/** Narrowest window: collapsed rail, condensed speakers panel, and the shrunk live card. */
-export const COMPACT_MIN_WIDTH = SIDEBAR_MIN + GAP + CARD + GAP + SPEAKERS_CONDENSED;
-
-function speakersAreOpen() {
-  if (typeof document === 'undefined') return false;
-  const raw = getComputedStyle(document.documentElement).getPropertyValue('--af-speakers-width').trim();
-  return raw !== '' && raw !== '0' && raw !== '0px';
-}
-
-/** Window width that fits this rail plus the recording card and open speakers. */
+// LiveSession decides whether to dock its panel from the remaining pane
+// width. Reading the previous panel width here makes the two controls chase
+// one another as the window shrinks, and forces a style read during a drag.
 export function windowWidthForRail(railWidth: number) {
-  const reserved = speakersAreOpen() ? SPEAKERS_CONDENSED : 0;
-  return Math.ceil(railWidth + GAP + CARD + GAP + reserved);
+  return Math.ceil(railWidth + GAP + CARD + GAP);
 }
 
-/** Largest rail that still leaves the recording card clear. Speakers, if open, stay at the condensed width. */
+/** Largest rail that still leaves the recording card clear. */
 export function maxSidebarFit(windowWidth: number) {
-  const reserved = speakersAreOpen() ? SPEAKERS_CONDENSED : 0;
-  return windowWidth - GAP - CARD - GAP - reserved;
+  return windowWidth - GAP - CARD - GAP;
 }
 
 /** Live drag can sit between shut and the default so the rail can squish. */
@@ -68,5 +59,3 @@ export function displayedSidebarWidth(preferred: number, windowWidth: number) {
   if (ceiling < SIDEBAR_DEFAULT || preferred <= SIDEBAR_MIN + 8) return SIDEBAR_MIN;
   return Math.round(Math.min(ceiling, Math.max(SIDEBAR_DEFAULT, preferred)));
 }
-
-

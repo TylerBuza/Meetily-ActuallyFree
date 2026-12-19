@@ -53,8 +53,13 @@ test('Settings shows both background downloads before they are selected and refr
   jobs.whisper = { status: 'downloading', progress: 64 };
   jobs.nemotron = { status: 'downloading', progress: 37, file: 'nemotron3_diar_v3.onnx', downloadedBytes: 1048576, totalBytes: 2097152 };
   await act(async () => { root = create(<App />); });
-  expect(root.root.findByProps({ 'aria-label': 'Whisper download progress' }).props['aria-valuenow']).toBe(64);
-  expect(root.root.findByProps({ 'aria-label': 'Nemotron download progress' }).props['aria-valuenow']).toBe(37);
+  const bar = (name: string) => root.root.find(node =>
+    node.type === 'div' && node.props.role === 'progressbar' && node.props['aria-label'] === `${name} download progress`,
+  );
+  expect(bar('Whisper').props['aria-valuenow']).toBe(64);
+  expect(bar('Nemotron').props['aria-valuenow']).toBe(37);
+  expect(bar('Whisper').props['aria-valuemax']).toBe(100);
+  expect(bar('Whisper').props['aria-valuetext']).toBe('64%');
   expect(JSON.stringify(root.toJSON())).toContain('Current file: ');
   expect(JSON.stringify(root.toJSON())).not.toContain('Install Whisper model');
   nativeWhisperAvailable = true; nativeNemotronAvailable = true; activeEngine = 'nemotron';

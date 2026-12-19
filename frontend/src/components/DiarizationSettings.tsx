@@ -1,6 +1,7 @@
 "use client"
 
 import { Spinner } from '@/components/ui/spinner';
+import { Progress } from '@/components/ui/progress';
 import { useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listen, UnlistenFn } from "@tauri-apps/api/event"
@@ -365,9 +366,7 @@ export function DiarizationSettings() {
                     Current file: {(nemotronJob.downloadedBytes / 1024 / 1024).toFixed(1)} / {(nemotronJob.totalBytes / 1024 / 1024).toFixed(1)} MiB
                   </p>
                 )}
-                <div role="progressbar" aria-label="Nemotron download progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={nemotronJob.progress} className="mt-2 h-1.5 overflow-hidden rounded-full bg-af-hover">
-                  <div className="h-full rounded-full bg-af-accent transition-[width] duration-150" style={{ width: `${nemotronJob.progress}%` }} />
-                </div>
+                <Progress aria-label="Nemotron download progress" value={nemotronJob.progress} className="mt-2" />
               </div>
             )}
             {nemotronJob.error && <p className="mt-3 break-words text-xs text-af-danger">{nemotronJob.error}</p>}
@@ -480,12 +479,7 @@ export function DiarizationSettings() {
                 : 'Starting download…'}
           </div>
 
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-af-accent/10">
-            <div
-              className="h-full bg-af-accent transition-[width] duration-150"
-              style={{ width: `${Math.max(2, progress?.percent ?? 0)}%` }}
-            />
-          </div>
+          <Progress aria-label="Speaker model download" value={progress?.percent ?? 0} className="mt-3 h-2" />
 
           <div className="mt-1.5 flex justify-between text-xs text-af-accent">
             <span>

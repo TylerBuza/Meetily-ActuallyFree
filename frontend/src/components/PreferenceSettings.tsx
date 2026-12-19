@@ -2,18 +2,23 @@
 
 import { useEffect, useState, useRef } from "react"
 import { Switch } from "./ui/switch"
+import { Input } from "./ui/input"
+import { Button } from "./ui/button"
+import { Skeleton } from "./ui/surface"
 import { FolderCog, FolderOpen } from "lucide-react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
 import Analytics from "@/lib/analytics"
-import { useConfig, NotificationSettings } from "@/contexts/ConfigContext"
+import { useConfig } from "@/contexts/ConfigContext"
+import { readUserName, saveUserName } from "@/hooks/useUserName"
 import { ThemePicker } from "@/components/settings/ThemePicker"
 import { patchRecordingPreferences } from "@/lib/recording-preferences"
+import { displaySpeaker } from "@/utils/speakerUtils"
 
 export function PreferenceSettings() {
   const {
     notificationSettings,
-    storageLocations,
+    recordingsLocation,
     isLoadingPreferences,
     loadPreferences,
     updateNotificationSettings,
@@ -21,133 +26,63 @@ export function PreferenceSettings() {
   } = useConfig();
   const [isChoosingRecordingsFolder, setIsChoosingRecordingsFolder] = useState(false);
 
-  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean | null>(null);
-  const [isInitialLoad, setIsInitialLoad] = useState(true);
-  const [previousNotificationsEnabled, setPreviousNotificationsEnabled] = useState<boolean | null>(null);
+  const [requested, setRequested] = useState(false);
+  const [pendingNotifications, setPendingNotifications] = useState<boolean | null>(null);
   const hasTrackedViewRef = useRef(false);
+  const loading = !requested || isLoadingPreferences;
+  const preferences = notificationSettings?.notification_preferences;
+  const notificationsEnabled = pendingNotifications ?? Boolean(preferences?.show_recording_started && preferences.show_recording_stopped);
 
-  // "Your name" — used to label the user's mic transcripts as "You (Name)".
-  const [userName, setUserName] = useState<string>('');
-  useEffect(() => {
-    if (typeof window !== 'undefined') {
-      setUserName(localStorage.getItem('meetily_user_name') || '');
-    }
-  }, []);
-  const saveUserName = (v: string) => {
-    setUserName(v);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('meetily_user_name', v);
+  const [userName, setUserName] = useState(readUserName);
+  const changeName = (name: string) => {
+    setUserName(name);
+    if (!saveUserName(name)) {
+      toast.error('Could not save your name', { id: 'save-user-name' });
     }
   };
 
-  // Lazy load preferences on mount (only loads if not already cached)
+  // Theme and name are local. Keep them usable while native preferences load.
   useEffect(() => {
-    loadPreferences();
-    // Reset tracking ref on mount (every tab visit)
-    hasTrackedViewRef.current = false;
+    setRequested(true);
+    void loadPreferences();
   }, [loadPreferences]);
 
-  // Track preferences viewed analytics on every tab visit (once per mount)
   useEffect(() => {
-    if (hasTrackedViewRef.current) return;
+    if (hasTrackedViewRef.current || (!preferences && loading)) return;
+    hasTrackedViewRef.current = true;
+    void Analytics.track('preferences_viewed', {
+      notifications_enabled: preferences?.show_recording_started ? 'true' : 'false',
+    }).catch(console.error);
+  }, [preferences, loading]);
 
-    const trackPreferencesViewed = async () => {
-      // Wait for notification settings to be available (either from cache or after loading)
-      if (notificationSettings) {
-        await Analytics.track('preferences_viewed', {
-          notifications_enabled: notificationSettings.notification_preferences.show_recording_started ? 'true' : 'false'
-        });
-        hasTrackedViewRef.current = true;
-      } else if (!isLoadingPreferences) {
-        // If not loading and no settings available, track with default value
-        await Analytics.track('preferences_viewed', {
-          notifications_enabled: 'false'
-        });
-        hasTrackedViewRef.current = true;
-      }
-    };
-
-    trackPreferencesViewed();
-  }, [notificationSettings, isLoadingPreferences]);
-
-  // Update notificationsEnabled when notificationSettings are loaded from global state
-  useEffect(() => {
-    if (notificationSettings) {
-      // Notification enabled means both started and stopped notifications are enabled
-      const enabled =
-        notificationSettings.notification_preferences.show_recording_started &&
-        notificationSettings.notification_preferences.show_recording_stopped;
-      setNotificationsEnabled(enabled);
-      if (isInitialLoad) {
-        setPreviousNotificationsEnabled(enabled);
-        setIsInitialLoad(false);
-      }
-    } else if (!isLoadingPreferences) {
-      // If not loading and no settings, use default
-      setNotificationsEnabled(true);
-      if (isInitialLoad) {
-        setPreviousNotificationsEnabled(true);
-        setIsInitialLoad(false);
-      }
-    }
-  }, [notificationSettings, isLoadingPreferences, isInitialLoad])
-
-  useEffect(() => {
-    // Skip update on initial load or if value hasn't actually changed
-    if (isInitialLoad || notificationsEnabled === null || notificationsEnabled === previousNotificationsEnabled) return;
-    if (!notificationSettings) return;
-
-    const handleUpdateNotificationSettings = async () => {
-      console.log("Updating notification settings to:", notificationsEnabled);
-
-      try {
-        // Update the notification preferences
-        const updatedSettings: NotificationSettings = {
-          ...notificationSettings,
-          notification_preferences: {
-            ...notificationSettings.notification_preferences,
-            show_recording_started: notificationsEnabled,
-            show_recording_stopped: notificationsEnabled,
-          }
-        };
-
-        console.log("Calling updateNotificationSettings with:", updatedSettings);
-        await updateNotificationSettings(updatedSettings);
-        setPreviousNotificationsEnabled(notificationsEnabled);
-        console.log("Successfully updated notification settings to:", notificationsEnabled);
-
-        // Track notification preference change - only fires when user manually toggles
-        await Analytics.track('notification_settings_changed', {
-          notifications_enabled: notificationsEnabled.toString()
-        });
-      } catch (error) {
-        console.error('Failed to update notification settings:', error);
-      }
-    };
-
-    handleUpdateNotificationSettings();
-  }, [notificationsEnabled, notificationSettings, isInitialLoad, previousNotificationsEnabled, updateNotificationSettings])
-
-  const handleOpenFolder = async (folderType: 'database' | 'models' | 'recordings') => {
+  // A read must never write back a temporary default or change a user's
+  // separate start/stop preferences. Only a deliberate toggle updates both.
+  const changeNotifications = async (enabled: boolean) => {
+    if (!notificationSettings || pendingNotifications !== null) return;
+    setPendingNotifications(enabled);
     try {
-      switch (folderType) {
-        case 'database':
-          await invoke('open_database_folder');
-          break;
-        case 'models':
-          await invoke('open_models_folder');
-          break;
-        case 'recordings':
-          await invoke('open_recordings_folder');
-          break;
-      }
-
-      // Track storage folder access
-      await Analytics.track('storage_folder_opened', {
-        folder_type: folderType
+      await updateNotificationSettings({
+        ...notificationSettings,
+        notification_preferences: {
+          ...notificationSettings.notification_preferences,
+          show_recording_started: enabled,
+          show_recording_stopped: enabled,
+        },
       });
+      void Analytics.track('notification_settings_changed', { notifications_enabled: String(enabled) }).catch(console.error);
+    } catch {
+      toast.error('Could not save notification settings');
+    } finally {
+      setPendingNotifications(null);
+    }
+  };
+
+  const handleOpenFolder = async () => {
+    try {
+      await invoke('open_recordings_folder');
+      void Analytics.track('storage_folder_opened', { folder_type: 'recordings' }).catch(console.error);
     } catch (error) {
-      console.error(`Failed to open ${folderType} folder:`, error);
+      toast.error('Could not open the recordings folder', { description: String(error) });
     }
   };
 
@@ -173,127 +108,82 @@ export function PreferenceSettings() {
     }
   };
 
-  // Show loading only if we're actually loading and don't have cached data
-  if (isLoadingPreferences && !notificationSettings && !storageLocations) {
-    return <div className="max-w-2xl mx-auto p-6">Loading Preferences...</div>
-  }
-
-  // Show loading if notificationsEnabled hasn't been determined yet
-  if (notificationsEnabled === null && !isLoadingPreferences) {
-    return <div className="max-w-2xl mx-auto p-6">Loading Preferences...</div>
-  }
-
-  // Ensure we have a boolean value for the Switch component
-  const notificationsEnabledValue = notificationsEnabled ?? false;
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Appearance / Theme Section */}
-      <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
+      <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 [container:themes/inline-size] pane-lg:p-5">
         <h3 className="text-[15px] font-semibold text-af-text mb-1">Theme</h3>
-        <p className="text-sm text-af-text-2 mb-4">Applies to every window, including the floating recording bar.</p>
+        <p className="mb-4 text-[13px] text-af-text-3">Applies to every window, including the floating recording bar.</p>
         <ThemePicker />
       </div>
 
       {/* Your Name Section */}
-      <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
-        <h3 className="text-[15px] font-semibold text-af-text mb-2">Your Name</h3>
-        <p className="text-sm text-af-text-2 mb-3">
-          Labels your microphone in transcripts as <strong>You ({userName || 'Name'})</strong>. Your audio is
-          always tagged as you; other participants are labelled separately (&quot;Guest&quot;, and Speaker 1/2/3 once
-          voice diarization is enabled).
+      <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 pane-lg:p-5">
+        <h3 className="mb-1 text-[15px] font-semibold text-af-text"><label htmlFor="user-name">Your name</label></h3>
+        <p id="user-name-help" className="mb-3 text-[13px] leading-relaxed text-af-text-3 [overflow-wrap:anywhere]">
+          Your microphone appears as <strong>{displaySpeaker('You', userName.trim())}</strong> in transcripts.
+          Other speakers have separate labels.
         </p>
-        <input
+        <Input
+          id="user-name"
+          aria-describedby="user-name-help"
           type="text"
           value={userName}
-          onChange={(e) => saveUserName(e.target.value)}
+          onChange={(e) => changeName(e.target.value)}
           placeholder="e.g. Tyler"
-          className="w-full max-w-sm rounded-lg border border-af-border px-3 py-2 text-sm focus:border-af-accent/40 focus:outline-none"
+          className="max-w-sm bg-af-panel"
         />
       </div>
 
       {/* Notifications Section */}
-      <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
-        <div className="flex items-center justify-between">
+      <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 pane-lg:p-5">
+        <div className="flex items-center justify-between gap-4">
           <div>
-            <h3 className="text-[15px] font-semibold text-af-text mb-2">Notifications</h3>
-            <p className="text-sm text-af-text-2">Enable or disable notifications of start and end of meeting</p>
+            <h3 className="mb-1 text-[15px] font-semibold text-af-text"><label htmlFor="meeting-notifications">Notifications</label></h3>
+            <p id="notifications-help" className="text-[13px] text-af-text-3">Notify me when a recording starts or stops.</p>
           </div>
-          <Switch checked={notificationsEnabledValue} onCheckedChange={setNotificationsEnabled} />
+          {notificationSettings ? (
+            <Switch
+              id="meeting-notifications"
+              aria-describedby="notifications-help"
+              aria-disabled={pendingNotifications !== null}
+              checked={notificationsEnabled}
+              onCheckedChange={changeNotifications}
+            />
+          ) : loading ? (
+            <Skeleton className="h-5 w-9 shrink-0 rounded-full" aria-label="Loading notifications" />
+          ) : (
+            <Button size="sm" variant="secondary" onClick={loadPreferences} aria-label="Retry loading notifications">Retry</Button>
+          )}
         </div>
       </div>
 
       {/* Data Storage Locations Section */}
-      <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
-        <h3 className="text-[15px] font-semibold text-af-text mb-4">Data Storage Locations</h3>
-        <p className="text-sm text-af-text-2 mb-6">
-          View and access where Meetily stores your data
-        </p>
-
-        <div className="space-y-4">
-          {/* Database Location */}
-          {/* <div className="p-4 border rounded-lg bg-af-panel-2">
-            <div className="font-medium mb-2">Database</div>
-            <div className="text-sm text-af-text-2 mb-3 break-all font-mono text-xs">
-              {storageLocations?.database || 'Loading...'}
-            </div>
-            <button
-              onClick={() => handleOpenFolder('database')}
-              className="flex items-center gap-2 px-3 py-2 text-sm border border-af-border-strong rounded-md hover:bg-af-panel-2 transition-colors"
-            >
-              <FolderOpen className="w-4 h-4" />
-              Open Folder
-            </button>
-          </div> */}
-
-          {/* Models Location */}
-          {/* <div className="p-4 border rounded-lg bg-af-panel-2">
-            <div className="font-medium mb-2">Whisper Models</div>
-            <div className="text-sm text-af-text-2 mb-3 break-all font-mono text-xs">
-              {storageLocations?.models || 'Loading...'}
-            </div>
-            <button
-              onClick={() => handleOpenFolder('models')}
-              className="flex items-center gap-2 px-3 py-2 text-sm border border-af-border-strong rounded-md hover:bg-af-panel-2 transition-colors"
-            >
-              <FolderOpen className="w-4 h-4" />
-              Open Folder
-            </button>
-          </div> */}
-
-          {/* Recordings Location */}
-          <div className="p-4 border rounded-lg bg-af-panel-2">
-            <div className="font-medium mb-2">Meeting Recordings</div>
-            <div className="text-sm text-af-text-2 mb-3 break-all font-mono text-xs">
-              {storageLocations?.recordings || 'Loading...'}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                onClick={handleChangeRecordingsFolder}
-                disabled={isChoosingRecordingsFolder}
-                className="flex items-center gap-2 px-3 py-2 text-sm border border-af-border-strong rounded-md hover:bg-af-panel-2 transition-colors disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                <FolderCog className="w-4 h-4" />
-                {isChoosingRecordingsFolder ? 'Choosing...' : 'Change Folder'}
-              </button>
-              <button
-                onClick={() => handleOpenFolder('recordings')}
-                className="flex items-center gap-2 px-3 py-2 text-sm border border-af-border-strong rounded-md hover:bg-af-panel-2 transition-colors"
-              >
-                <FolderOpen className="w-4 h-4" />
-                Open Folder
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="mt-4 p-3 bg-af-accent/10 rounded-md">
-          <p className="text-xs text-af-accent">
-            <strong>Portable core data:</strong> Models, database, and templates use Meetily&apos;s app data
-            folder. Recordings stay in the user-facing folder shown above so they remain easy to find,
-            play, and back up.
+      <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 pane-lg:p-5">
+        <h3 className="text-[15px] font-semibold text-af-text">Where recordings are saved</h3>
+        {recordingsLocation ? (
+          <p className="mt-2 break-all rounded-lg border border-af-border bg-af-panel px-3 py-2 font-mono text-xs text-af-text-2">
+            {recordingsLocation}
           </p>
+        ) : loading ? (
+          <Skeleton className="mt-2 h-9" aria-label="Loading recordings folder" />
+        ) : (
+          <p className="mt-2 text-sm text-af-danger">Couldn’t load the recordings folder.</p>
+        )}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button variant="secondary" size="sm" onClick={handleChangeRecordingsFolder} disabled={!recordingsLocation} loading={isChoosingRecordingsFolder}>
+            {!isChoosingRecordingsFolder && <FolderCog />}
+            Change folder
+          </Button>
+          <Button variant="ghost" size="sm" onClick={handleOpenFolder} disabled={isChoosingRecordingsFolder}>
+            <FolderOpen />
+            Open folder
+          </Button>
+          {!recordingsLocation && !loading && <Button size="sm" variant="outline" onClick={loadPreferences}>Retry</Button>}
         </div>
+        <p className="mt-3 text-xs leading-relaxed text-af-text-3">
+          Models, templates and the database stay in Meetily&apos;s app data folder.
+        </p>
       </div>
     </div>
   )

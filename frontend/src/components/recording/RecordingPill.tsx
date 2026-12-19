@@ -1,9 +1,7 @@
 'use client';
 
 /**
- * While a recording runs and you are anywhere but the recorder, this pill sits
- * in the top-right corner of the main pane: it shows the timer, pauses and
- * resumes, stops, and takes you back to the live transcript.
+ * The main pane reserves a row for these controls away from the recorder.
  */
 import { usePathname, useRouter } from 'next/navigation';
 import { useState } from 'react';
@@ -48,23 +46,16 @@ export function RecordingPill() {
   const stop = () => requestRecordingStop((href) => router.push(href));
 
   return (
-    <div className="pointer-events-none fixed right-4 top-[calc(var(--af-chrome-h)+0.75rem)] z-[45] animate-af-rise">
-      <div
-        className={cn(
-          'pointer-events-auto flex items-center gap-1 rounded-full border border-af-border-strong bg-af-elevated/95 p-1 pl-1.5 shadow-lg backdrop-blur-md',
-        )}
-      >
+    <div className="af-recording-row flex shrink-0 justify-center border-b border-af-border bg-af-panel-2 py-1.5">
+      <div className="flex items-center gap-1" role="group" aria-label="Recording controls">
         <button
           type="button"
           onClick={() => router.push('/')}
           className="group flex h-8 items-center gap-2 rounded-full pl-2 pr-2.5 text-sm transition-colors hover:bg-af-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/60"
           aria-label="Back to the live recording"
         >
-          <span className="relative flex h-2.5 w-2.5">
-            {!isPaused && <span className="absolute inset-0 animate-ping rounded-full bg-af-record/60" />}
-            <span className={cn('relative h-2.5 w-2.5 rounded-full', isPaused ? 'bg-af-warning' : 'bg-af-record')} />
-          </span>
-          <span className="font-medium text-af-text">{isStopping ? 'Stopping' : isPaused ? 'Paused' : 'Recording'}</span>
+          <span className={cn('h-2.5 w-2.5 rounded-full', isPaused ? 'bg-af-warning' : 'bg-af-record')} />
+          <span className={cn('font-semibold', isPaused ? 'text-af-warning' : 'text-af-record')}>{isStopping ? 'Stopping' : isPaused ? 'Paused' : 'Recording'}</span>
           <span className="tabular-nums text-af-text-2">{formatClock(elapsed)}</span>
           <ArrowUpRight className="h-3.5 w-3.5 text-af-text-3 transition-transform duration-150 group-hover:-translate-y-px group-hover:translate-x-px group-hover:text-af-text" />
         </button>
@@ -86,7 +77,7 @@ export function RecordingPill() {
             onClick={stop}
             disabled={isStopping}
             aria-label="Stop recording"
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-af-record text-white transition-[background-color,transform] hover:bg-af-record/90 active:scale-95 disabled:opacity-40"
+            className="af-record-button flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-40"
           >
             <Square className="h-3 w-3" fill="currentColor" />
           </button>

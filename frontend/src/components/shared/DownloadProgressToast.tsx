@@ -1,12 +1,13 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { X, Check, ArrowBigDownDash } from 'lucide-react';
+import { ArrowBigDownDash } from 'lucide-react';
 import { getDownloadTotalMb } from '@/lib/onboarding-summary-model';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { useOptionalModelDownloads } from '@/contexts/OptionalModelDownloadsContext';
+import { Progress } from '@/components/ui/progress';
 
 interface DownloadProgress {
   modelName: string;
@@ -50,96 +51,38 @@ function categorizeError(error: string): string {
   return error;
 }
 
-// Custom toast component for download progress
-function DownloadToastContent({
-  download,
-  collapsible = false,
-}: {
-  download: DownloadProgress;
-  collapsible?: boolean;
-}) {
-  const isComplete = download.status === 'completed';
-  const hasError = download.status === 'error';
-  const isCancelled = download.status === 'cancelled';
+function DownloadProgressRow({ download }: { download: DownloadProgress }) {
   const unitLabel = download.unitLabel ?? 'MB';
   const detail = download.status === 'activating' ? 'Enabling model…' : download.detail ?? 'Downloading…';
 
   return (
-    <div
-      tabIndex={collapsible ? 0 : undefined}
-      aria-label={collapsible ? `${download.displayName}: ${detail} ${Math.round(download.progress)}%` : undefined}
-      className={collapsible
-        ? 'group pointer-events-auto ml-auto flex max-h-14 w-14 items-center gap-3 overflow-hidden rounded-lg border border-af-border bg-af-panel p-3 shadow-lg transition-[width,max-height] duration-200 hover:max-h-24 hover:w-full focus:max-h-24 focus:w-full focus:outline-none'
-        : 'relative flex w-full max-w-sm items-center gap-3 rounded-lg border border-af-border bg-af-panel p-3 shadow-lg'
-      }
-    >
-      {/* Icon */}
-      <div className={`flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center ${isComplete ? 'bg-af-success/10' : hasError ? 'bg-af-danger/10' : isCancelled ? 'bg-af-panel-2' : 'bg-af-panel-2'
-        }`}>
-        {isComplete ? (
-          <Check className="w-4 h-4 text-af-success" />
-        ) : hasError ? (
-          <X className="w-4 h-4 text-af-danger" />
-        ) : isCancelled ? (
-          <X className="w-4 h-4 text-af-text-2" />
-        ) : (
-          <ArrowBigDownDash className="size-5 text-af-text-2" />
-        )}
+    <div className="flex w-full min-w-0 items-center gap-3 p-3">
+      <div className="grid size-8 shrink-0 place-items-center rounded-full bg-af-panel-2">
+        <ArrowBigDownDash className="size-5 text-af-text-2" />
       </div>
-
-      {/* Content */}
-      <div className={collapsible
-        ? 'w-[17rem] flex-none opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus:opacity-100'
-        : 'min-w-0 flex-1'
-      }>
-        <div className="flex items-center justify-between gap-2 mb-1">
-          <p className="text-sm font-medium text-af-text truncate">
-            {download.displayName}
-          </p>
+      <div className="min-w-0 flex-1">
+        <p className="mb-1.5 text-[13px] font-semibold text-af-text [overflow-wrap:anywhere]">
+          {download.displayName}
+        </p>
+        <Progress
+          aria-label={download.displayName}
+          value={download.progress}
+          aria-valuetext={`${detail} ${Math.round(download.progress)}%`}
+          className="mb-1.5"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs tabular-nums text-af-text-3">
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {download.status === 'downloading' && download.downloadedMb !== undefined && !!download.totalMb
+              ? `${download.downloadedMb.toFixed(1)} / ${download.totalMb.toFixed(1)} ${unitLabel}`
+              : detail}
+          </span>
+          <span className="flex items-center gap-1.5">
+            {download.speedMbps !== undefined && download.speedMbps > 0 && (
+              <span>{download.speedMbps.toFixed(1)} {unitLabel}/s</span>
+            )}
+            <span className="font-medium text-af-text">{Math.round(download.progress)}%</span>
+          </span>
         </div>
-
-        {hasError ? (
-          <p className="text-xs text-af-danger">{download.error || 'Download failed'}</p>
-        ) : isComplete ? (
-          <p className="text-xs text-af-success">Download complete</p>
-        ) : isCancelled ? (
-          <p className="text-xs text-af-text-2">Download cancelled</p>
-        ) : (
-          <>
-            {/* Progress bar */}
-            <div
-              role="progressbar"
-              aria-label={download.displayName}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={download.progress}
-              aria-valuetext={`${detail} ${Math.round(download.progress)}%`}
-              className="w-full h-1.5 bg-af-hover rounded-full overflow-hidden mb-1.5"
-            >
-              <div
-                className="h-full bg-af-elevated rounded-full transition-all duration-300"
-                style={{ width: `${download.progress}%` }}
-              />
-            </div>
-
-            {/* Progress text */}
-            <div className="flex items-center justify-between text-xs text-af-text-3">
-              <span>
-                {download.status === 'downloading' && download.downloadedMb !== undefined && download.totalMb !== undefined
-                  ? `${download.downloadedMb.toFixed(1)} / ${download.totalMb.toFixed(1)} ${unitLabel}`
-                  : detail}
-              </span>
-              <span className="flex items-center gap-1">
-                {download.speedMbps !== undefined && download.speedMbps > 0 && (
-                  <span>{download.speedMbps.toFixed(1)} {unitLabel}/s</span>
-                )}
-                <span className="text-af-text font-medium">
-                  {Math.round(download.progress)}%
-                </span>
-              </span>
-            </div>
-          </>
-        )}
       </div>
     </div>
   );
@@ -148,21 +91,20 @@ function DownloadToastContent({
 // Hook to manage download progress toasts
 export function useDownloadProgressToast() {
   const [downloads, setDownloads] = useState<Map<string, DownloadProgress>>(new Map());
+  const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
-  const updateDownload = useCallback((modelName: string, data: Partial<DownloadProgress>) => {
+  useEffect(() => {
+    const scheduled = timers.current;
+    return () => {
+      scheduled.forEach(timer => clearTimeout(timer));
+      scheduled.clear();
+    };
+  }, []);
+
+  const updateDownload = useCallback((modelName: string, data: DownloadProgress) => {
     setDownloads((prev) => {
       const updated = new Map(prev);
-      const existing = updated.get(modelName) || {
-        modelName,
-        displayName: modelName,
-        progress: 0,
-        downloadedMb: 0,
-        totalMb: 0,
-        speedMbps: 0,
-        status: 'downloading' as const,
-      };
-
-      updated.set(modelName, { ...existing, ...data });
+      updated.set(modelName, data);
       return updated;
     });
   }, []);
@@ -170,7 +112,9 @@ export function useDownloadProgressToast() {
   const cleanupDownload = useCallback((modelName: string, expectedStatus: DownloadProgress['status'], delay: number = 4000) => {
     // A retry can begin before an old terminal toast expires. Delete only the
     // terminal state that scheduled this timer, never a newer active transfer.
-    setTimeout(() => {
+    clearTimeout(timers.current.get(modelName));
+    const timer = setTimeout(() => {
+      timers.current.delete(modelName);
       setDownloads((prev) => {
         if (prev.get(modelName)?.status !== expectedStatus) return prev;
         const updated = new Map(prev);
@@ -178,45 +122,26 @@ export function useDownloadProgressToast() {
         return updated;
       });
     }, delay);
+    timers.current.set(modelName, timer);
   }, []);
 
-  const showDownloadToast = useCallback((download: DownloadProgress) => {
-    const toastId = `download-${download.modelName}`;
-
-    // Determine duration based on status
-    const getDuration = () => {
-      switch (download.status) {
-        case 'completed': return 3000;      // 3 seconds
-        case 'cancelled': return 5000;      // 5 seconds
-        case 'error': return 10000;         // 10 seconds
-          case 'downloading': return Infinity; // Manual dismiss only
-          case 'activating': return Infinity;
-      }
-    };
-
-    toast.custom(
-      () => (
-        <DownloadToastContent
-          download={download}
-        />
-      ),
-      {
-        id: toastId,
-        duration: getDuration(),
-      }
-    );
-  }, []);
-
-  // Show terminal notifications; active transfers use the persistent stack.
+  // A progress update from a second model must not reopen a dismissed result.
+  // Retain the previous snapshot only; a retry can then emit the same result.
+  const previous = useRef(new Map<string, DownloadProgress>());
   useEffect(() => {
-    downloads.forEach((download) => {
-      // Active transfers use the dedicated stacked top-right status below.
-      // Sonner is reserved for terminal completion/error notifications.
-      if (download.status === 'downloading' || download.status === 'activating') return;
-
-      showDownloadToast(download);
+    downloads.forEach(({ modelName, status, displayName, error }) => {
+      if (previous.current.get(modelName)?.status === status) return;
+      const id = `download-${modelName}`;
+      if (status === 'completed') {
+        toast.success('Download complete', { id, description: displayName, duration: 3000 });
+      } else if (status === 'cancelled') {
+        toast.info('Download cancelled', { id, description: displayName, duration: 5000 });
+      } else if (status === 'error') {
+        toast.error(`Download failed: ${displayName}`, { id, description: error, duration: 10000 });
+      }
     });
-  }, [downloads, showDownloadToast]);
+    previous.current = downloads;
+  }, [downloads]);
 
   // Listen to Parakeet download events
   useEffect(() => {
@@ -234,8 +159,8 @@ export function useDownloadProgressToast() {
         modelName,
         displayName: `Transcription Model (${modelName})`,
         progress,
-        downloadedMb: downloaded_mb ?? 0,
-        totalMb: total_mb ?? 670,
+        downloadedMb: downloaded_mb,
+        totalMb: total_mb,
         speedMbps: speed_mbps ?? 0,
         status: status === 'cancelled'
           ? 'cancelled'
@@ -249,8 +174,9 @@ export function useDownloadProgressToast() {
       // Clean up cancelled downloads after delay to auto-dismiss toast
       if (downloadData.status === 'cancelled') {
         cleanupDownload(modelName, 'cancelled', 6000); // 5s toast + 1s buffer
+      } else if (downloadData.status === 'completed') {
+        cleanupDownload(modelName, 'completed');
       }
-      // Removed direct showDownloadToast call here, handled by effect
     });
 
     const unlistenComplete = listen<{ modelName: string }>(
@@ -261,9 +187,6 @@ export function useDownloadProgressToast() {
           modelName,
           displayName: `Transcription Model (${modelName})`,
           progress: 100,
-          downloadedMb: 670,
-          totalMb: 670,
-          speedMbps: 0,
           status: 'completed',
         };
         updateDownload(modelName, downloadData);
@@ -280,9 +203,6 @@ export function useDownloadProgressToast() {
           modelName,
           displayName: `Transcription Model (${modelName})`,
           progress: 0,
-          downloadedMb: 0,
-          totalMb: 670,
-          speedMbps: 0,
           status: 'error',
           error: categorizeError(error),
         };
@@ -350,7 +270,57 @@ export function useDownloadProgressToast() {
   return { downloads };
 }
 
-// Component to initialize download toast listeners at app level
+// Keep the target fixed when several transfers report progress together.
+// Only the details expand; the title strip and the page stay in place.
+function BackgroundDownloads({ downloads }: { downloads: DownloadProgress[] }) {
+  const [state, setState] = useState<'closed' | 'preview' | 'open'>('closed');
+  const open = state !== 'closed';
+  const first = downloads[0];
+  return (
+    <div
+      className="af-downloads fixed right-3 top-0 z-40 flex h-8 items-center"
+      onMouseEnter={() => setState(current => current === 'closed' ? 'preview' : current)}
+      onMouseLeave={(event) => {
+        if (!event.currentTarget.contains(document.activeElement)) setState('closed');
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setState('closed');
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !open) return;
+        event.stopPropagation();
+        event.currentTarget.querySelector('button')?.focus();
+        setState('closed');
+      }}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls="background-downloads"
+        onClick={() => setState(current => current === 'open' ? 'closed' : 'open')}
+        className="inline-flex h-6 items-center gap-1.5 rounded-md bg-af-accent/10 px-2 text-xs font-medium tabular-nums text-af-accent hover:bg-af-accent/20 focus-visible:outline-offset-0"
+      >
+        <ArrowBigDownDash size={15} />
+        {downloads.length === 1 ? (
+          <>
+            {first.status === 'activating' ? 'Enabling model' : 'Downloading'}
+            <span className="min-w-9 text-right">{Math.round(first.progress)}%</span>
+          </>
+        ) : `${downloads.length} downloads`}
+      </button>
+      <div
+        id="background-downloads"
+        role="region"
+        aria-label="Background downloads"
+        hidden={!open}
+        className="af-appear absolute right-0 top-full max-h-[calc(100vh-3rem)] w-[22rem] divide-y divide-af-border overflow-y-auto overscroll-contain rounded-xl border border-af-border-strong bg-af-elevated shadow-lg"
+      >
+        {downloads.map(download => <DownloadProgressRow key={download.modelName} download={download} />)}
+      </div>
+    </div>
+  );
+}
+
 export function DownloadProgressToastProvider() {
   const { downloads } = useDownloadProgressToast();
   const { jobs } = useOptionalModelDownloads();
@@ -378,16 +348,5 @@ export function DownloadProgressToastProvider() {
   // after the user continues to the rest of onboarding.
   if (currentStep <= 3 || activeDownloads.length === 0) return null;
 
-  return (
-    <div className="pointer-events-none fixed right-5 top-20 z-[70] flex w-[min(22rem,calc(100vw-2.5rem))] flex-col items-end gap-2">
-      {activeDownloads.map((download) => (
-        <div key={download.modelName} className="w-full">
-          <DownloadToastContent
-            download={download}
-            collapsible
-          />
-        </div>
-      ))}
-    </div>
-  );
+  return <BackgroundDownloads downloads={activeDownloads} />;
 }

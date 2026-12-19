@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from './ui/dialog';
 import { Button } from './ui/button';
+import { Progress } from './ui/progress';
 import { UpdateInfo, UpdateProgress } from '@/services/updateService';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { Channel, invoke } from '@tauri-apps/api/core';
@@ -289,12 +290,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
           {isDownloading && progress && (
             <div className="space-y-4 rounded-xl border border-af-border-strong bg-af-elevated/40 p-4">
               <div className="relative">
-                <div className="h-2.5 w-full overflow-hidden rounded-full bg-af-border-strong">
-                  <div
-                    className="h-full rounded-full bg-af-accent-hover transition-[width] duration-300 ease-out"
-                    style={{ width: `${Math.min(progress.percentage, 100)}%` }}
-                  />
-                </div>
+                <Progress aria-label="Update download" value={progress.percentage} className="h-2" />
                 <div className="mt-2 flex justify-between font-mono text-xs">
                   <span>{phase === 'installing' ? 'Installing' : `${Math.round(progress.percentage)}%`}</span>
                   {progress.total > 0 && (

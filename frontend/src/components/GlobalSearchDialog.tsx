@@ -49,7 +49,7 @@ import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
-import { THEMES, useAppTheme } from '@/lib/app-theme';
+import { THEME_OPTIONS, useThemePreference } from '@/lib/app-theme';
 import { formatShortDate, parseDate } from '@/lib/dates';
 import { stamp } from '@/lib/live-context';
 import { displayTitle } from '@/lib/meeting-titles';
@@ -101,7 +101,7 @@ export default function GlobalSearchDialog() {
   const { openImportDialog } = useImportDialog();
   const { groups } = useWorkspace();
   const { meetings } = useSidebar();
-  const [theme, setTheme] = useAppTheme();
+  const [theme, setTheme] = useThemePreference();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
@@ -216,7 +216,7 @@ export default function GlobalSearchDialog() {
 
   const themeCommands = useMemo<Command[]>(
     () =>
-      THEMES.map((option) => ({
+      THEME_OPTIONS.map((option) => ({
         id: `theme-${option.id}`,
         label: `Theme: ${option.label}`,
         keywords: `appearance color dark light ${option.label}`,
@@ -245,7 +245,7 @@ export default function GlobalSearchDialog() {
   const shownDestinations = trimmed ? destinations.filter((command) => matches(command, trimmed)) : destinations;
   const shownThemes = trimmed ? themeCommands.filter((command) => matches(command, trimmed)) : [];
   const shownGroupCommands = trimmed && !isRecording ? groupCommands.filter((command) => matches(command, trimmed)).slice(0, 3) : [];
-  const recent = trimmed ? [] : meetings.slice(0, 5);
+  const recent = open && !trimmed ? meetings.slice(0, 5) : [];
 
   const select = (result: SearchResult) => {
     switch (result.kind) {

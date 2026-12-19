@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { cn } from '@/lib/utils';
+import { scrollBehavior } from '@/lib/motion';
 import { Spinner } from '@/components/ui/spinner';
+import { Progress } from '@/components/ui/progress';
 import { invoke } from '@tauri-apps/api/core';
 import { OPTIONAL_MODEL_PREFERENCES_CHANGED } from '@/lib/optional-model-activation';
 import { useOptionalModelDownloads } from '@/contexts/OptionalModelDownloadsContext';
@@ -48,6 +51,61 @@ const DEFAULT_POST_CALL_CONFIG: PostCallTranscriptConfig = {
     provider: 'live',
     model: '',
 };
+
+interface ProviderCardProps {
+    name: 'Parakeet' | 'Whisper';
+    purpose: 'live' | 'post-call';
+    selected: boolean;
+    busy: boolean;
+    onSelect?: () => void;
+    badge: string;
+    labsBadge?: string;
+    description: string;
+    children?: ReactNode;
+}
+
+// The header selects a provider. Nested model choices and progress controls
+// are siblings, so their keyboard input never selects the provider as well.
+function ProviderCard({ name, purpose, selected, busy, onSelect, badge, labsBadge, description, children }: ProviderCardProps) {
+    const Icon = name === 'Parakeet' ? Zap : Languages;
+    return (
+        <div className={cn(
+            'space-y-3 rounded-xl border p-4 transition-colors',
+            selected ? 'border-af-accent bg-[var(--af-accent-soft)]' : 'border-af-border-strong bg-af-panel-2',
+        )}>
+            <div className="relative -mx-2 flex items-start gap-2.5 px-2">
+                <Icon className={cn('mt-0.5 size-[18px] shrink-0', name === 'Parakeet' ? 'text-af-warning' : 'text-af-accent')} />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                        <h4 className="text-[15px] font-semibold">
+                            {onSelect ? (
+                                <button
+                                    type="button"
+                                    aria-label={`Use ${name} for ${purpose} transcription`}
+                                    aria-pressed={selected}
+                                    aria-disabled={busy}
+                                    onClick={busy ? undefined : onSelect}
+                                    className="rounded after:absolute after:inset-x-0 after:-inset-y-2 after:rounded-lg hover:after:bg-af-accent/[0.05] aria-disabled:cursor-wait"
+                                >
+                                    {name}
+                                </button>
+                            ) : name}
+                        </h4>
+                        <span className="text-xs font-medium text-af-text-3">{badge}</span>
+                        {labsBadge && <span className="text-xs font-medium text-af-accent">{labsBadge}</span>}
+                        {selected ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-semibold text-af-accent">
+                                <CheckCircle2 className="size-3.5" /> {`Selected for ${purpose}`}
+                            </span>
+                        ) : onSelect ? <span className="text-xs font-medium text-af-accent">Select</span> : null}
+                    </div>
+                    <p className="text-[13px] leading-5 text-af-text-2">{description}</p>
+                </div>
+            </div>
+            {children}
+        </div>
+    );
+}
 
 export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelConfig, onModelSelect }: TranscriptSettingsProps) {
     const { jobs } = useOptionalModelDownloads();
@@ -143,7 +201,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         sessionStorage.removeItem('meetily-settings-transcription-provider');
         if (requestedSection === 'post-call') {
             setWhisperManagerOpen(true);
-            window.setTimeout(() => postCallSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100);
+            window.setTimeout(() => postCallSectionRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }), 100);
         }
     }, []);
 
@@ -301,7 +359,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         || installedWhisperModels[0];
     const openWhisperManager = () => {
         setWhisperManagerOpen(true);
-        window.setTimeout(() => postCallSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+        window.setTimeout(() => postCallSectionRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }), 50);
     };
 
     return (
@@ -311,134 +369,48 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     <Radio className="mt-0.5 h-5 w-5 shrink-0 text-af-accent" />
                     <div className="min-w-0 flex-1">
                         <h3 className="font-semibold">Live transcription</h3>
-                        <p className="mt-1 text-sm text-muted-foreground">
-                            Choose the model used while recording. Parakeet is recommended for most live meetings; Whisper remains available when manual language control and broader coverage matter more than speed.
-                        </p>
+                        <p className="mt-1 text-sm text-muted-foreground">Choose the model used while recording.</p>
                     </div>
                 </div>
 
-                <div
-                    className={`space-y-4 rounded-xl border p-4 transition-colors ${installedParakeetModel && !isSavingLive ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${uiProvider === 'parakeet'
-                    ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
-                    : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
-                    role={installedParakeetModel ? 'button' : undefined}
-                    tabIndex={installedParakeetModel ? 0 : undefined}
-                    aria-pressed={uiProvider === 'parakeet'}
-                    onClick={() => {
-                        if (installedParakeetModel && !isSavingLive) {
-                            void saveLiveConfig('parakeet', installedParakeetModel.name);
-                        }
-                    }}
-                    onKeyDown={(event) => {
-                        if (installedParakeetModel && !isSavingLive && (event.key === 'Enter' || event.key === ' ')) {
-                            event.preventDefault();
-                            void saveLiveConfig('parakeet', installedParakeetModel.name);
-                        }
-                    }}
+                <ProviderCard
+                    name="Parakeet"
+                    purpose="live"
+                    selected={uiProvider === 'parakeet'}
+                    busy={isSavingLive}
+                    onSelect={installedParakeetModel && (() => void saveLiveConfig('parakeet', installedParakeetModel.name))}
+                    badge="Recommended for live"
+                    labsBadge={labs.parakeetGpu ? 'GPU · Labs' : undefined}
+                    description="Fast, low-latency transcription with vocabulary hints. Uses fewer resources during meetings."
                 >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
-                            <Zap className="mt-0.5 h-5 w-5 shrink-0 text-af-warning" />
-                            <div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <h4 className="font-semibold">Parakeet</h4>
-                                    <span className="rounded-full bg-af-success/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-success">
-                                        Recommended for live
-                                    </span>
-                                    {labs.parakeetGpu && (
-                                        <span className="rounded-full border border-af-accent/30 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-accent">
-                                            GPU · Labs
-                                        </span>
-                                    )}
-                                </div>
-                                <p className="mt-1 text-sm text-[var(--af-text-2)]">
-                                    Best for live meetings: lower latency, lighter resource use, strong real-time accuracy, and contextual vocabulary hints.
-                                </p>
-                            </div>
-                        </div>
-                        {uiProvider === 'parakeet' ? (
-                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-af-accent/40 bg-af-accent/10 px-2.5 py-1 text-xs font-medium text-af-accent">
-                                <CheckCircle2 className="h-3.5 w-3.5" /> Selected for live
-                            </span>
-                        ) : installedParakeetModel ? (
-                            <span className="rounded-full border border-[var(--af-border-strong)] px-2.5 py-1 text-xs font-medium text-[var(--af-text-2)]">
-                                Click to select
-                            </span>
-                        ) : (
-                            <span className="text-xs text-[var(--af-text-3)]">Download below</span>
-                        )}
-                    </div>
-                    <div className={isSavingLive ? 'pointer-events-none opacity-70' : ''} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
-                        <ParakeetModelManager
-                            selectedModel={uiProvider === 'parakeet' ? transcriptModelConfig.model : undefined}
-                            onModelSelect={handleParakeetModelSelect}
-                            autoSave={false}
-                        />
-                    </div>
-                </div>
+                    <ParakeetModelManager
+                        selectedModel={uiProvider === 'parakeet' ? transcriptModelConfig.model : undefined}
+                        onModelSelect={handleParakeetModelSelect}
+                        saving={isSavingLive}
+                        autoSave={false}
+                    />
+                </ProviderCard>
 
-                <div
-                    className={`space-y-4 rounded-xl border p-4 transition-colors ${liveWhisperModel && !isSavingLive ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${uiProvider === 'localWhisper'
-                    ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
-                    : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
-                    role={liveWhisperModel ? 'button' : undefined}
-                    tabIndex={liveWhisperModel ? 0 : undefined}
-                    aria-pressed={uiProvider === 'localWhisper'}
-                    onClick={() => {
-                        if (liveWhisperModel && !isSavingLive) {
-                            void saveLiveConfig('localWhisper', liveWhisperModel.name);
-                        }
-                    }}
-                    onKeyDown={(event) => {
-                        if (liveWhisperModel && !isSavingLive && (event.key === 'Enter' || event.key === ' ')) {
-                            event.preventDefault();
-                            void saveLiveConfig('localWhisper', liveWhisperModel.name);
-                        }
-                    }}
+                <ProviderCard
+                    name="Whisper"
+                    purpose="live"
+                    selected={uiProvider === 'localWhisper'}
+                    busy={isSavingLive}
+                    onSelect={liveWhisperModel && (() => void saveLiveConfig('localWhisper', liveWhisperModel.name))}
+                    badge="Better for post-call"
+                    labsBadge={labs.whisperSilenceGuard ? 'Silence guard · Labs' : undefined}
+                    description="Supports more languages and manual language selection. Slower and more demanding during live meetings."
                 >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
-                            <Languages className="mt-0.5 h-5 w-5 shrink-0 text-af-accent" />
-                            <div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <h4 className="font-semibold">Whisper</h4>
-                                    <span className="rounded-full bg-af-accent/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-accent">
-                                        Better for post-call
-                                    </span>
-                                    {labs.whisperSilenceGuard && (
-                                        <span className="rounded-full border border-af-accent/30 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-accent">
-                                            Silence guard · Labs
-                                        </span>
-                                    )}
-                                </div>
-                                <p className="mt-1 text-sm text-[var(--af-text-2)]">
-                                    Best as a post-call second pass. Whisper is slower and heavier during live meetings, but supports manual language selection and broad multilingual transcription.
-                                </p>
-                            </div>
-                        </div>
-                        {uiProvider === 'localWhisper' ? (
-                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-af-accent/40 bg-af-accent/10 px-2.5 py-1 text-xs font-medium text-af-accent">
-                                <CheckCircle2 className="h-3.5 w-3.5" /> Selected for live
-                            </span>
-                        ) : liveWhisperModel ? (
-                            <span className="rounded-full border border-[var(--af-border-strong)] px-2.5 py-1 text-xs font-medium text-[var(--af-text-2)]">
-                                Click to select
-                            </span>
-                        ) : null}
-                    </div>
                     {liveWhisperModel ? (
-                        <p className="text-xs text-[var(--af-text-3)]">
-                            Uses Whisper: {liveWhisperModel.name}. Change the installed model under Manage Whisper models below.
+                        <p className="text-xs text-af-text-3 [overflow-wrap:anywhere]">
+                            Model: {liveWhisperModel.name}. Manage Whisper models below.
                         </p>
                     ) : (
-                        <Button type="button" variant="outline" className="w-full" onClick={(event) => {
-                            event.stopPropagation();
-                            openWhisperManager();
-                        }}>
+                        <Button type="button" variant="outline" className="w-full" onClick={openWhisperManager}>
                             Install Whisper for post-call or live use
                         </Button>
                     )}
-                </div>
+                </ProviderCard>
 
                 {/* Faster Transcription Toggle */}
                 <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--af-border-strong)] bg-[var(--af-panel)] p-4">
@@ -448,13 +420,14 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                             Faster transcription
                         </div>
                         <p className="mt-1 text-xs text-[var(--af-text-2)]">
-                            Streams transcript chunks frequently (~3.5s with rapid 350ms pause detection) for lower latency.
+                            Show transcript updates about every 3.5 seconds, with 350 ms pause detection.
                         </p>
                         <p className="mt-1.5 text-xs text-af-warning font-medium">
-                            Disclaimer: This may cause additional speakers to show up when using diarization.
+                            Speaker identification may split one voice into multiple speakers.
                         </p>
                     </div>
                     <Switch
+                        aria-label="Faster transcription"
                         checked={realTimeTranscription}
                         onCheckedChange={handleToggleRealTime}
                         className="shrink-0"
@@ -473,136 +446,49 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     </div>
                 </div>
 
-                <div
-                    className={`space-y-3 rounded-xl border p-4 transition-colors ${postCallWhisperModel && !isLoadingPostCall && !isSavingPostCall ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${effectivePostCallProvider === 'whisper'
-                    ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
-                    : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
-                    role={postCallWhisperModel ? 'button' : undefined}
-                    tabIndex={postCallWhisperModel ? 0 : undefined}
-                    aria-pressed={effectivePostCallProvider === 'whisper'}
-                    onClick={() => {
-                        if (postCallWhisperModel && !isLoadingPostCall && !isSavingPostCall) {
-                            void savePostCallConfig({ provider: 'whisper', model: postCallWhisperModel.name });
-                        }
-                    }}
-                    onKeyDown={(event) => {
-                        if (postCallWhisperModel && !isLoadingPostCall && !isSavingPostCall && (event.key === 'Enter' || event.key === ' ')) {
-                            event.preventDefault();
-                            void savePostCallConfig({ provider: 'whisper', model: postCallWhisperModel.name });
-                        }
-                    }}
+                <ProviderCard
+                    name="Whisper"
+                    purpose="post-call"
+                    selected={effectivePostCallProvider === 'whisper'}
+                    busy={isLoadingPostCall || isSavingPostCall}
+                    onSelect={postCallWhisperModel && (() => void savePostCallConfig({ provider: 'whisper', model: postCallWhisperModel.name }))}
+                    badge="Recommended for post-call"
+                    labsBadge={labs.whisperSilenceGuard ? 'Silence guard · Labs' : undefined}
+                    description="Use a second pass for difficult audio, with manual language control and global vocabulary as an initial prompt. Takes longer and uses more resources."
                 >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
-                            <Languages className="mt-0.5 h-5 w-5 shrink-0 text-af-accent" />
-                            <div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <h4 className="font-semibold">Whisper</h4>
-                                    <span className="rounded-full bg-af-accent/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-accent">
-                                        Recommended for post-call
-                                    </span>
-                                        <span className="rounded-full bg-af-accent/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-accent">
-                                            Prompt-based hints
-                                    </span>
-                                    {labs.whisperSilenceGuard && (
-                                        <span className="rounded-full border border-af-accent/30 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-accent">
-                                            Silence guard · Labs
-                                        </span>
-                                    )}
-                                </div>
-                                <p className="mt-1 text-sm text-[var(--af-text-2)]">
-                                    Whisper is slower and uses more resources, but offers a different post-call pass for difficult audio and manual language control. It uses your global vocabulary as an initial prompt.
-                                </p>
-                            </div>
-                        </div>
-                        {effectivePostCallProvider === 'whisper' ? (
-                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-af-accent/40 bg-af-accent/10 px-2.5 py-1 text-xs font-medium text-af-accent">
-                                <CheckCircle2 className="h-3.5 w-3.5" /> Selected for post-call
-                            </span>
-                        ) : postCallWhisperModel ? (
-                            <span className="rounded-full border border-[var(--af-border-strong)] px-2.5 py-1 text-xs font-medium text-[var(--af-text-2)]">
-                                Click to select
-                            </span>
-                        ) : null}
-                    </div>
                     {isWhisperDownloading ? (
                         <div className="space-y-2 border-t border-af-border pt-3">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-medium">
                                 <span>{whisperJob.status === 'activating' ? 'Enabling model…' : 'Downloading Whisper…'}</span>
                                 <span className="tabular-nums">{Math.round(whisperJob.progress)}%</span>
                             </div>
-                            <div role="progressbar" aria-label="Whisper download progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={whisperJob.progress} className="h-1.5 overflow-hidden rounded-full bg-af-hover">
-                                <div className="h-full rounded-full bg-af-accent transition-[width] duration-150" style={{ width: `${whisperJob.progress}%` }} />
-                            </div>
+                            <Progress aria-label="Whisper download progress" value={whisperJob.progress} />
                         </div>
                     ) : postCallWhisperModel ? (
-                        <p className="text-xs text-[var(--af-text-3)]">
-                            Uses Whisper: {postCallWhisperModel.name}. Change the specific model under Manage Whisper models below.
+                        <p className="text-xs text-af-text-3 [overflow-wrap:anywhere]">
+                            Model: {postCallWhisperModel.name}. Manage Whisper models below.
                         </p>
                     ) : (
-                        <Button type="button" variant="outline" className="w-full" onClick={(event) => {
-                            event.stopPropagation();
-                            openWhisperManager();
-                        }}>
+                        <Button type="button" variant="outline" className="w-full" onClick={openWhisperManager}>
                             Install a Whisper model
                         </Button>
                     )}
-                </div>
+                </ProviderCard>
 
-                <div
-                    className={`space-y-3 rounded-xl border p-4 transition-colors ${installedParakeetModel && !isLoadingPostCall && !isSavingPostCall ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${effectivePostCallProvider === 'parakeet'
-                    ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
-                    : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
-                    role={installedParakeetModel ? 'button' : undefined}
-                    tabIndex={installedParakeetModel ? 0 : undefined}
-                    aria-pressed={effectivePostCallProvider === 'parakeet'}
-                    onClick={() => {
-                        if (installedParakeetModel && !isLoadingPostCall && !isSavingPostCall) {
-                            void savePostCallConfig({ provider: 'parakeet', model: installedParakeetModel.name });
-                        }
-                    }}
-                    onKeyDown={(event) => {
-                        if (installedParakeetModel && !isLoadingPostCall && !isSavingPostCall && (event.key === 'Enter' || event.key === ' ')) {
-                            event.preventDefault();
-                            void savePostCallConfig({ provider: 'parakeet', model: installedParakeetModel.name });
-                        }
-                    }}
+                <ProviderCard
+                    name="Parakeet"
+                    purpose="post-call"
+                    selected={effectivePostCallProvider === 'parakeet'}
+                    busy={isLoadingPostCall || isSavingPostCall}
+                    onSelect={installedParakeetModel && (() => void savePostCallConfig({ provider: 'parakeet', model: installedParakeetModel.name }))}
+                    badge="Fast and accurate"
+                    labsBadge={labs.parakeetGpu ? 'GPU · Labs' : undefined}
+                    description="Finish sooner with fewer resources. Uses both global and meeting vocabulary to recognize names and terms."
                 >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-start gap-3">
-                            <Zap className="mt-0.5 h-5 w-5 shrink-0 text-af-warning" />
-                            <div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <h4 className="font-semibold">Parakeet</h4>
-                                    <span className="rounded-full bg-af-success/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-success">
-                                        Fast and accurate
-                                    </span>
-                                    {labs.parakeetGpu && (
-                                        <span className="rounded-full border border-af-accent/30 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-af-accent">
-                                            GPU · Labs
-                                        </span>
-                                    )}
-                                </div>
-                                <p className="mt-1 text-sm text-[var(--af-text-2)]">
-                                    Finishes post-call enhancement sooner and uses fewer resources while maintaining strong accuracy. It applies global and meeting vocabulary through contextual biasing.
-                                </p>
-                            </div>
-                        </div>
-                        {effectivePostCallProvider === 'parakeet' ? (
-                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-af-accent/40 bg-af-accent/10 px-2.5 py-1 text-xs font-medium text-af-accent">
-                                <CheckCircle2 className="h-3.5 w-3.5" /> Selected for post-call
-                            </span>
-                        ) : installedParakeetModel ? (
-                            <span className="rounded-full border border-[var(--af-border-strong)] px-2.5 py-1 text-xs font-medium text-[var(--af-text-2)]">
-                                Click to select
-                            </span>
-                        ) : (
-                            <span className="text-xs text-[var(--af-text-3)]">Install Parakeet above</span>
-                        )}
-                    </div>
-                </div>
+                    {!installedParakeetModel && <p className="text-xs text-af-text-3">Install Parakeet above</p>}
+                </ProviderCard>
 
-                <div className="min-h-5 text-xs">
+                <div role="status" className="min-h-5 text-xs [overflow-wrap:anywhere]">
                     {postCallError ? (
                         <span className="text-af-danger">{postCallError}</span>
                     ) : postCallSaved ? (
@@ -621,10 +507,11 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         <span>Install or manage Whisper models</span>
                         <ChevronDown className="h-4 w-4 text-muted-foreground transition-transform group-open:rotate-180" />
                     </summary>
-                    <div className={`border-t border-[var(--af-border)] bg-[var(--af-panel-2)] px-4 py-4 ${isSavingPostCall ? 'pointer-events-none opacity-70' : ''}`}>
+                    <div className="min-w-0 border-t border-af-border p-4">
                         <ModelManager
                             selectedModel={effectivePostCallProvider === 'whisper' ? effectivePostCallModel : undefined}
                             onModelSelect={handlePostCallWhisperSelect}
+                            saving={isSavingPostCall}
                             autoSave={false}
                         />
                     </div>

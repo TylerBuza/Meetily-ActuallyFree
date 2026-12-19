@@ -130,28 +130,28 @@ export function MeetingHeader({
   }, [expected, isNemotron, meetingId, onTranscriptChanged]);
 
   return (
-    <header className="shrink-0 border-b border-af-border px-5 pb-3 pt-4">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <EditableTitle value={title} onCommit={onRename} label="Meeting title" />
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-af-text-3">
+    <header className="shrink-0 border-b border-af-border px-4 py-2.5 pane-md:px-6 pane-md:py-3">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1">
+        <div className="contents">
+          <EditableTitle value={title} onCommit={onRename} label="Meeting title" className="pane-md:text-xl" />
+          <div className="col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-af-text-3">
             {when && <span className="tabular-nums">{when}</span>}
             {durationSeconds ? <span className="tabular-nums">{formatDuration(durationSeconds)}</span> : null}
             <GroupPicker value={groupId} onChange={onGroupChange} placeholder="Add to group" />
           </div>
           {people.length > 0 && (
-            <ul aria-label="People in this meeting" className="-ml-1 mt-2 flex flex-wrap items-center gap-0.5">
+            <ul aria-label="People in this meeting" className="col-span-full -ml-1 flex min-w-0 items-center gap-1 overflow-x-auto px-1 py-1">
               {people.map((label) => {
                 const unnamed = isUnnamedSpeaker(label);
                 return (
-                  <li key={label}>
+                  <li key={label} className="flex min-w-[4.25rem]">
                     <button
                       type="button"
                       onClick={(event) => onPersonClick(label, event.currentTarget)}
                       aria-label={isUserSpeaker(label) ? 'You' : label}
-                      title={unnamed ? 'Review lines or name this speaker' : undefined}
+                      title={unnamed ? 'Review lines or name this speaker' : label}
                       className={cn(
-                        'inline-flex h-7 max-w-[14rem] items-center gap-1.5 rounded-full py-0.5 pl-0.5 pr-2.5 text-[13px] transition-colors hover:bg-af-hover',
+                        'inline-flex h-7 min-w-0 max-w-[14rem] items-center gap-1.5 rounded-full bg-af-panel-2 py-0.5 pl-0.5 pr-2.5 text-xs font-medium hover:bg-af-active',
                         unnamed ? 'text-af-text-3 hover:text-af-text-2' : 'text-af-text-2 hover:text-af-text',
                       )}
                     >
@@ -170,7 +170,7 @@ export function MeetingHeader({
             </ul>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="col-start-2 row-start-1 flex shrink-0 items-center gap-1.5">
           {identifying && (
             <span className="mr-1 flex items-center gap-1.5 text-xs text-af-text-3">
               <Spinner size={13} /> Identifying…

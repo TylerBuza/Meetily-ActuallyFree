@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Switch } from '@/components/ui/switch';
 import { AlertTriangle, FolderCog, FolderOpen } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -53,68 +53,45 @@ interface RecordingSettingsProps {
 
 export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   const { updateRecordingsLocation } = useConfig();
-  const [preferences, setPreferences] = useState<RecordingPreferences>({
-    save_folder: '',
-    auto_save: true,
-    file_format: 'mp4',
-    preferred_mic_device: null,
-    preferred_system_device: null,
-    mic_gain: 1.0,
-    system_gain: 1.0,
-    real_time_transcription: false,
-  });
+  const [preferences, setPreferences] = useState<RecordingPreferences | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [isChoosingFolder, setIsChoosingFolder] = useState(false);
-  const [showRecordingNotification, setShowRecordingNotification] = useState(true);
 
   // This snapshot belongs to the form. ConfigProvider owns device choices;
   // this read can be older than a switch even if it finishes after the save.
-  useEffect(() => {
-    const loadPreferences = async () => {
-      try {
-        const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
-        setPreferences(prefs);
-      } catch (error) {
-        console.error('Failed to load recording preferences:', error);
-        // If loading fails, get default folder path
-        try {
-          const defaultPath = await invoke<string>('get_default_recordings_folder_path');
-          setPreferences(prev => ({ ...prev, save_folder: defaultPath }));
-        } catch (defaultError) {
-          console.error('Failed to get default folder path:', defaultError);
-        }
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    loadPreferences();
+  const loadPreferences = useCallback(async () => {
+    setLoading(true);
+    try {
+      setPreferences(await invoke<RecordingPreferences>('get_recording_preferences'));
+    } catch {
+      // If the read fails we don't know whether audio is being saved.
+      setPreferences(null);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  // Load recording notification preference
-  useEffect(() => {
-    const loadNotificationPref = async () => {
-      try {
-        const { Store } = await import('@tauri-apps/plugin-store');
-        const store = await Store.load('preferences.json');
-        const show = await store.get<boolean>('show_recording_notification') ?? true;
-        setShowRecordingNotification(show);
-      } catch (error) {
-        console.error('Failed to load notification preference:', error);
-      }
-    };
-    loadNotificationPref();
-  }, []);
+  useEffect(() => { void loadPreferences(); }, [loadPreferences]);
 
   const handleAutoSaveToggle = async (enabled: boolean) => {
-    setPreferences((current) => ({ ...current, auto_save: enabled }));
-    await savePreferences({ auto_save: enabled });
-
-    // Track auto-save setting change
-    await Analytics.track('auto_save_recording_toggled', {
-      enabled: enabled.toString()
-    });
+    if (saving || isChoosingFolder || !preferences) return;
+    setSaving(true);
+    setPreferences({ ...preferences, auto_save: enabled });
+    try {
+      // Merge only this switch with the most recent device and capture scope.
+      const saved = await patchRecordingPreferences({ auto_save: enabled });
+      setPreferences(saved);
+      onSave?.(saved);
+      toast.success('Recording settings saved');
+      void Analytics.track('auto_save_recording_toggled', { enabled: String(enabled) }).catch(console.error);
+    } catch (error) {
+      // Never leave the switch promising that a failed privacy change applied.
+      setPreferences(preferences);
+      toast.error('Could not save recording settings', { description: String(error) });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleOpenFolder = async () => {
@@ -152,48 +129,20 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     }
   };
 
-  const handleNotificationToggle = async (enabled: boolean) => {
-    try {
-      setShowRecordingNotification(enabled);
-      const { Store } = await import('@tauri-apps/plugin-store');
-      const store = await Store.load('preferences.json');
-      await store.set('show_recording_notification', enabled);
-      await store.save();
-      toast.success('Preference saved');
-      await Analytics.track('recording_notification_preference_changed', {
-        enabled: enabled.toString()
-      });
-    } catch (error) {
-      console.error('Failed to save notification preference:', error);
-      toast.error('Failed to save preference');
-    }
-  };
-
-  // Saved over the latest stored preferences, so choices made in the record
-  // card (devices, sensitivity, which apps to record) are never overwritten.
-  const savePreferences = async (patch: Partial<RecordingPreferences>) => {
-    setSaving(true);
-    try {
-      const prefs = await patchRecordingPreferences(patch);
-      setPreferences(prefs);
-      onSave?.(prefs);
-
-      toast.success('Recording settings saved');
-    } catch (error) {
-      console.error('Failed to save recording preferences:', error);
-      toast.error('Could not save recording settings', {
-        description: error instanceof Error ? error.message : String(error)
-      });
-    } finally {
-      setSaving(false);
-    }
-  };
-
   if (loading) {
     return (
-      <div className="space-y-3">
+      <div className="space-y-3" aria-busy="true" aria-label="Loading recording settings">
         <div className="af-skeleton h-20 rounded-2xl" />
         <div className="af-skeleton h-28 rounded-2xl" />
+      </div>
+    );
+  }
+
+  if (!preferences) {
+    return (
+      <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-af-danger/30 bg-af-danger/10 p-4 text-sm text-af-danger">
+        Couldn’t load recording settings.
+        <Button variant="secondary" size="sm" onClick={loadPreferences}>Retry</Button>
       </div>
     );
   }
@@ -202,12 +151,18 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     <div className="min-w-0 max-w-full space-y-5">
       <div className="flex min-w-0 items-center justify-between gap-4 rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
         <div className="min-w-0 flex-1">
-          <h3 className="text-[15px] font-semibold text-af-text">Save audio</h3>
-          <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">
+          <h3 className="text-[15px] font-semibold text-af-text"><label htmlFor="save-audio">Save audio</label></h3>
+          <p id="save-audio-help" className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">
             Keep each meeting's audio so you can play it back, fix who said what, and transcribe it again later.
           </p>
         </div>
-        <Switch checked={preferences.auto_save} onCheckedChange={handleAutoSaveToggle} disabled={saving} className="shrink-0" />
+        <Switch
+          id="save-audio"
+          aria-describedby="save-audio-help"
+          checked={preferences.auto_save}
+          onCheckedChange={handleAutoSaveToggle}
+          aria-disabled={saving || isChoosingFolder}
+        />
       </div>
 
       {preferences.auto_save ? (
@@ -218,7 +173,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <Button variant="secondary" size="sm" onClick={handleChangeFolder} disabled={isChoosingFolder || saving} loading={isChoosingFolder}>
-              <FolderCog />
+              {!isChoosingFolder && <FolderCog />}
               Change folder
             </Button>
             <Button variant="ghost" size="sm" onClick={handleOpenFolder} disabled={isChoosingFolder}>

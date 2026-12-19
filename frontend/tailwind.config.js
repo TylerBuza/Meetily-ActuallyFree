@@ -40,6 +40,7 @@ module.exports = {
           'accent-hover': token('accent-hover'),
           'on-accent': token('on-accent'),
           record: token('record'),
+          'record-fill': token('record-fill'),
           danger: token('danger'),
           'on-danger': token('on-danger'),
           success: token('success'),
@@ -90,7 +91,7 @@ module.exports = {
           to: { height: '0' },
         },
         'af-rise': {
-          from: { opacity: '0', transform: 'translateY(6px)' },
+          from: { opacity: '0.65', transform: 'translateY(3px)' },
           to: { opacity: '1', transform: 'none' },
         },
         'af-pop': {
@@ -102,8 +103,8 @@ module.exports = {
           to: { backgroundPosition: '-200% 0' },
         },
         'af-flash': {
-          '0%': { backgroundColor: 'rgb(var(--af-accent-rgb) / 0.28)' },
-          '100%': { backgroundColor: 'rgb(var(--af-accent-rgb) / 0)' },
+          '0%, 35%': { boxShadow: 'inset 3px 0 var(--af-accent)' },
+          '100%': { boxShadow: 'inset 3px 0 transparent' },
         },
         'af-breathe': {
           '0%, 100%': { opacity: '1' },
@@ -113,10 +114,10 @@ module.exports = {
       animation: {
         'accordion-down': 'accordion-down 0.2s ease-out',
         'accordion-up': 'accordion-up 0.2s ease-out',
-        'af-rise': 'af-rise 260ms cubic-bezier(0.22, 1, 0.36, 1) both',
-        'af-pop': 'af-pop 180ms cubic-bezier(0.22, 1, 0.36, 1) both',
+        'af-rise': 'af-rise 140ms var(--af-ease)',
+        'af-pop': 'af-pop 120ms var(--af-ease)',
         'af-shimmer': 'af-shimmer 1.6s linear infinite',
-        'af-flash': 'af-flash 2.4s ease-out 1',
+        'af-flash': 'af-flash 1.5s ease-out 1',
         'af-breathe': 'af-breathe 1.8s ease-in-out infinite',
       },
       typography: () => {
@@ -166,5 +167,14 @@ module.exports = {
       },
     },
   },
-  plugins: [require('tailwindcss-animate'), require('@tailwindcss/typography')],
+  plugins: [
+    require('tailwindcss-animate'),
+    require('@tailwindcss/typography'),
+    // The sidebar can take 64–384px. Lists and settings need the space left
+    // inside the workspace rather than a breakpoint on the entire window.
+    ({ addVariant }) => {
+      addVariant('pane-md', '@container workspace (min-width: 44rem)');
+      addVariant('pane-lg', '@container workspace (min-width: 54rem)');
+    },
+  ],
 };

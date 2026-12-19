@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
-import { useSidebar } from './Sidebar/SidebarProvider';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
 import { useOllamaDownload } from '@/contexts/OllamaDownloadContext';
 import { BuiltInModelManager } from '@/components/BuiltInModelManager';
 import { Input } from '@/components/ui/input';
@@ -16,7 +16,6 @@ import {
 } from '@/components/ui/select';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Switch } from '@/components/ui/switch';
 import { Lock, Unlock, Eye, EyeOff, RefreshCw, CheckCircle2, XCircle, ChevronDown, ChevronUp, Download, ExternalLink, Check, ChevronsUpDown } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
@@ -142,8 +141,6 @@ export function ModelSettingsModal({
   const [apiKey, setApiKey] = useState<string | null>(modelConfig.apiKey || null);
   const [showApiKey, setShowApiKey] = useState<boolean>(false);
   const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(!!modelConfig.apiKey?.trim());
-  const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
-  const { serverAddress } = useSidebar();
   const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
   const [openRouterError, setOpenRouterError] = useState<string>('');
   const [isLoadingOpenRouter, setIsLoadingOpenRouter] = useState<boolean>(false);
@@ -152,9 +149,6 @@ export function ModelSettingsModal({
   const [lastFetchedEndpoint, setLastFetchedEndpoint] = useState<string>(modelConfig.ollamaEndpoint || '');
   const [endpointValidationState, setEndpointValidationState] = useState<'valid' | 'invalid' | 'none'>('none');
   const [hasAutoFetched, setHasAutoFetched] = useState<boolean>(false);
-  const hasSyncedFromParent = useRef<boolean>(false);
-  const hasLoadedInitialConfig = useRef<boolean>(false);
-  const [autoGenerateEnabled, setAutoGenerateEnabled] = useState<boolean>(true); // Default to true
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isEndpointSectionCollapsed, setIsEndpointSectionCollapsed] = useState<boolean>(true); // Collapsed by default
   const [ollamaNotInstalled, setOllamaNotInstalled] = useState<boolean>(false); // Track if Ollama is not installed
@@ -286,11 +280,7 @@ export function ModelSettingsModal({
 
   useEffect(() => {
     const fetchModelConfig = async () => {
-      // If parent component manages config, skip fetch and just mark as loaded
-      if (skipInitialFetch) {
-        hasLoadedInitialConfig.current = true;
-        return;
-      }
+      if (skipInitialFetch) return;
 
       try {
         const data = (await invoke('api_get_model_config')) as any;
@@ -315,7 +305,6 @@ export function ModelSettingsModal({
             setOllamaEndpoint(data.ollamaEndpoint);
             // Don't set lastFetchedEndpoint here - it will be set after successful model fetch
           }
-          hasLoadedInitialConfig.current = true; // Mark that initial config is loaded
 
           // Sync the Claude Code CLI path when that provider is already active
           if (data.provider === 'claude-cli') {
@@ -342,28 +331,11 @@ export function ModelSettingsModal({
         }
       } catch (error) {
         console.error('Failed to fetch model config:', error);
-        hasLoadedInitialConfig.current = true; // Mark as loaded even on error
       }
     };
 
     fetchModelConfig();
   }, [skipInitialFetch]);
-
-  // Fetch auto-generate setting on mount
-  useEffect(() => {
-    const fetchAutoGenerateSetting = async () => {
-      try {
-        const enabled = (await invoke('api_get_auto_generate_setting')) as boolean;
-        setAutoGenerateEnabled(enabled);
-        console.log('Auto-generate setting loaded:', enabled);
-      } catch (err) {
-        console.error('Failed to fetch auto-generate setting:', err);
-        // Keep default value (true) on error
-      }
-    };
-
-    fetchAutoGenerateSetting();
-  }, []);
 
   // Sync ollamaEndpoint state when modelConfig.ollamaEndpoint changes from parent
   useEffect(() => {
@@ -372,21 +344,11 @@ export function ModelSettingsModal({
       setOllamaEndpoint(endpoint);
       // Don't set lastFetchedEndpoint here - only after successful model fetch
     }
-    // Only mark as synced if we have a valid provider (prevents race conditions during init)
-    if (modelConfig.provider) {
-      hasSyncedFromParent.current = true; // Mark that we've received prop value
-    }
   }, [modelConfig.ollamaEndpoint, modelConfig.provider]);
 
   // Sync custom OpenAI state from modelConfig (context or props)
   useEffect(() => {
     if (modelConfig.provider === 'custom-openai') {
-      console.log('Syncing custom OpenAI fields from ConfigContext:', {
-        endpoint: modelConfig.customOpenAIEndpoint,
-        model: modelConfig.customOpenAIModel,
-        hasApiKey: !!modelConfig.customOpenAIApiKey,
-      });
-
       // Always sync from modelConfig (which comes from context if available)
       setCustomOpenAIEndpoint(modelConfig.customOpenAIEndpoint || '');
       setCustomOpenAIModel(modelConfig.customOpenAIModel || '');
@@ -725,7 +687,6 @@ export function ModelSettingsModal({
       model: modelConfig.provider === 'custom-openai' ? customOpenAIModel.trim() : modelConfig.model,
     };
     setModelConfig(updatedConfig);
-    console.log('ModelSettingsModal - handleSave - Updated ModelConfig:', updatedConfig);
 
     // Persist confirmed model choice to per-provider cache
     if (updatedConfig.model) {
@@ -762,13 +723,6 @@ export function ModelSettingsModal({
       toast.error(errorMsg);
     } finally {
       setIsTestingConnection(false);
-    }
-  };
-
-  const handleInputClick = () => {
-    if (isApiKeyLocked) {
-      setIsLockButtonVibrating(true);
-      setTimeout(() => setIsLockButtonVibrating(false), 500);
     }
   };
 
@@ -879,12 +833,13 @@ export function ModelSettingsModal({
     <div>
       <div className="space-y-4">
         <div>
-          <Label>Summarization Model</Label>
-          <div className="flex space-x-2 mt-1">
+          <Label htmlFor="summary-provider">Summarization Model</Label>
+          <div className="mt-1 flex flex-wrap gap-2">
             <Select
               value={modelConfig.provider}
               onValueChange={(value) => {
                 const provider = value as ModelConfig['provider'];
+                setShowApiKey(false);
 
                 // Clear error state when switching providers
                 setError('');
@@ -951,7 +906,7 @@ export function ModelSettingsModal({
                 }
               }}
             >
-              <SelectTrigger>
+              <SelectTrigger id="summary-provider" className="min-w-0 flex-1 basis-52">
                 <SelectValue placeholder="Select provider" />
               </SelectTrigger>
               <SelectContent className="max-h-64 overflow-y-auto">
@@ -973,7 +928,8 @@ export function ModelSettingsModal({
                     variant="outline"
                     role="combobox"
                     aria-expanded={modelComboboxOpen}
-                    className="flex-1 max-w-[200px] justify-between font-normal"
+                    aria-label={`Summary model: ${modelConfig.model || 'Select model'}`}
+                    className="min-w-0 flex-1 basis-40 justify-between font-normal"
                   >
                     <span className="truncate">
                       {modelConfig.model || "Select model..."}
@@ -1071,17 +1027,19 @@ export function ModelSettingsModal({
 
             {/* Advanced Options (Collapsible) */}
             <div>
-              <div
-                className="flex items-center justify-between cursor-pointer py-2"
+              <button
+                type="button"
+                aria-expanded={isCustomOpenAIAdvancedOpen}
+                className="flex w-full items-center justify-between rounded-md py-2 text-sm font-medium hover:text-af-accent"
                 onClick={() => setIsCustomOpenAIAdvancedOpen(!isCustomOpenAIAdvancedOpen)}
               >
-                <Label className="cursor-pointer">Advanced Options</Label>
+                Advanced Options
                 {isCustomOpenAIAdvancedOpen ? (
                   <ChevronUp className="h-4 w-4 text-muted-foreground" />
                 ) : (
                   <ChevronDown className="h-4 w-4 text-muted-foreground" />
                 )}
-              </div>
+              </button>
 
               {isCustomOpenAIAdvancedOpen && (
                 <div className="space-y-3 pl-2 border-l-2 border-muted mt-2">
@@ -1154,9 +1112,10 @@ export function ModelSettingsModal({
 
         {requiresApiKey && (
           <div>
-            <Label>API Key</Label>
+            <Label htmlFor="summary-api-key">API Key</Label>
             <div className="relative mt-1">
               <Input
+                id="summary-api-key"
                 type={showApiKey ? 'text' : 'password'}
                 value={apiKey || ''}
                 onChange={(e) => setApiKey(e.target.value)}
@@ -1164,20 +1123,15 @@ export function ModelSettingsModal({
                 placeholder="Enter your API key"
                 className="pr-24"
               />
-              {isApiKeyLocked && apiKey?.trim() && (
-                <div
-                  onClick={handleInputClick}
-                  className="absolute inset-0 flex items-center justify-center bg-muted/50 rounded-md cursor-not-allowed"
-                />
-              )}
               <div className="absolute inset-y-0 right-0 pr-1 flex items-center space-x-1">
                 {apiKey?.trim() && (
                   <Button
                     type="button"
                     variant="ghost"
-                    size="icon"
+                    size="icon-sm"
                     onClick={() => setIsApiKeyLocked(!isApiKeyLocked)}
-                    className={isLockButtonVibrating ? 'animate-vibrate text-af-danger' : ''}
+                    aria-label={isApiKeyLocked ? 'Unlock API key to edit' : 'Lock API key'}
+                    className={isApiKeyLocked ? 'text-af-accent' : ''}
                     title={isApiKeyLocked ? 'Unlock to edit' : 'Lock to prevent editing'}
                   >
                     {isApiKeyLocked ? <Lock /> : <Unlock />}
@@ -1186,7 +1140,8 @@ export function ModelSettingsModal({
                 <Button
                   type="button"
                   variant="ghost"
-                  size="icon"
+                  size="icon-sm"
+                  aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
                   onClick={() => setShowApiKey(!showApiKey)}
                 >
                   {showApiKey ? <EyeOff /> : <Eye />}
@@ -1223,17 +1178,19 @@ export function ModelSettingsModal({
 
         {modelConfig.provider === 'ollama' && (
           <div>
-            <div
-              className="flex items-center justify-between cursor-pointer py-2"
+            <button
+              type="button"
+              aria-expanded={!isEndpointSectionCollapsed}
+              className="flex w-full items-center justify-between rounded-md py-2 text-sm font-medium hover:text-af-accent"
               onClick={() => setIsEndpointSectionCollapsed(!isEndpointSectionCollapsed)}
             >
-              <Label className="cursor-pointer">Custom Endpoint (optional)</Label>
+              Custom Endpoint (optional)
               {isEndpointSectionCollapsed ? (
                 <ChevronDown className="h-4 w-4 text-muted-foreground" />
               ) : (
                 <ChevronUp className="h-4 w-4 text-muted-foreground" />
               )}
-            </div>
+            </button>
 
             {!isEndpointSectionCollapsed && (
               <>
@@ -1244,6 +1201,7 @@ export function ModelSettingsModal({
                   <div className="relative flex-1">
                     <Input
                       type="url"
+                      aria-label="Ollama endpoint"
                       value={ollamaEndpoint}
                       onChange={(e) => {
                         setOllamaEndpoint(e.target.value);
@@ -1306,7 +1264,7 @@ export function ModelSettingsModal({
               {lastFetchedEndpoint && models.length > 0 && (
                 <div className="flex items-center gap-2 text-sm">
                   <span className="text-muted-foreground">Using:</span>
-                  <code className="px-2 py-1 bg-muted rounded text-xs">
+                  <code className="min-w-0 rounded bg-muted px-2 py-1 text-xs [overflow-wrap:anywhere]">
                     {lastFetchedEndpoint || 'http://localhost:11434'}
                   </code>
                 </div>
@@ -1315,6 +1273,7 @@ export function ModelSettingsModal({
             {models.length > 0 && (
               <div className="mb-4">
                 <Input
+                  aria-label="Search Ollama models"
                   placeholder="Search models..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -1367,7 +1326,7 @@ export function ModelSettingsModal({
                           size="sm"
                           onClick={downloadRecommendedModel}
                           disabled={isDownloading('gemma3:1b')}
-                          className="w-full"
+                          className="h-auto min-h-8 w-full whitespace-normal py-1.5"
                         >
                           {isDownloading('gemma3:1b') ? (
                             <>
@@ -1391,12 +1350,7 @@ export function ModelSettingsModal({
                                 {Math.round(getProgress('gemma3:1b')!)}%
                               </span>
                             </div>
-                            <div className="w-full h-2 bg-af-hover rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-af-panel-2 rounded-full transition-all duration-300"
-                                style={{ width: `${getProgress('gemma3:1b')}%` }}
-                              />
-                            </div>
+                            <Progress aria-label="Downloading gemma3:1b" value={getProgress('gemma3:1b')} className="h-2" />
                           </div>
                         )}
                       </div>
@@ -1413,32 +1367,24 @@ export function ModelSettingsModal({
                     </AlertDescription>
                   </Alert>
                 ) : (
-                  <div className="grid gap-4">
+                  <div className="grid min-w-0 grid-cols-1 gap-2">
                     {filteredModels.map((model) => {
                       const progress = getProgress(model.name);
                       const modelIsDownloading = isDownloading(model.name);
 
                       return (
-                        <div
-                          key={model.id}
-                          className={cn(
-                            'bg-card p-2 m-0 rounded-md border transition-colors',
-                            modelConfig.model === model.name
-                              ? 'ring-1 ring-af-accent/50 border-af-accent/40 background-blue-100'
-                              : 'hover:bg-muted/50',
-                            !modelIsDownloading && 'cursor-pointer'
-                          )}
-                          onClick={() => {
-                            if (!modelIsDownloading) {
-                              setModelConfig((prev: ModelConfig) => ({ ...prev, model: model.name }))
-                            }
-                          }}
-                        >
-                          <div>
-                            <b className="font-bold">{model.name}&nbsp;</b>
-                            <span className="text-muted-foreground">with a size of </span>
-                            <span className="font-mono font-bold text-sm">{model.size}</span>
-                          </div>
+                        <div key={model.id}>
+                          <button
+                            type="button"
+                            disabled={modelIsDownloading}
+                            aria-pressed={modelConfig.model === model.name}
+                            onClick={() => setModelConfig((prev: ModelConfig) => ({ ...prev, model: model.name }))}
+                            className="flex w-full items-center gap-3 rounded-lg border border-af-border-strong bg-af-panel px-3 py-2.5 text-left text-sm hover:bg-af-hover disabled:cursor-wait aria-pressed:border-af-accent aria-pressed:bg-af-accent/10"
+                          >
+                            <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{model.name}</span>
+                            <span className="text-xs tabular-nums text-af-text-3">{model.size}</span>
+                            {modelConfig.model === model.name && <Check size={16} className="shrink-0 text-af-accent" />}
+                          </button>
 
                           {/* Progress bar for downloading models */}
                           {modelIsDownloading && progress !== undefined && (
@@ -1447,12 +1393,7 @@ export function ModelSettingsModal({
                                 <span className="text-sm font-medium text-af-accent">Downloading...</span>
                                 <span className="text-sm font-semibold text-af-accent">{Math.round(progress)}%</span>
                               </div>
-                              <div className="w-full h-2 bg-af-hover rounded-full overflow-hidden">
-                                <div
-                                  className="h-full bg-af-panel-2 rounded-full transition-all duration-300"
-                                  style={{ width: `${progress}%` }}
-                                />
-                              </div>
+                              <Progress aria-label={`Downloading ${model.name}`} value={progress} className="h-2" />
                             </div>
                           )}
                         </div>
@@ -1489,34 +1430,8 @@ export function ModelSettingsModal({
         )}
       </div>
 
-      {/* Auto-generate summaries toggle */}
-      {/* <div className="mt-6 pt-6 border-t border-af-border">
-        <div className="flex items-center justify-between">
-          <div className="flex-1">
-            <Label htmlFor="auto-generate" className="text-base font-medium">
-              Auto-generate summaries
-            </Label>
-            <p className="text-sm text-muted-foreground mt-1">
-              Automatically generate summary when opening meetings without one
-            </p>
-          </div>
-          <Switch
-            id="auto-generate"
-            checked={autoGenerateEnabled}
-            onCheckedChange={setAutoGenerateEnabled}
-          />
-        </div>
-      </div> */}
-
       <div className="mt-6 flex justify-end">
-        <Button
-          className={cn(
-            'px-4 text-sm font-medium text-white rounded-md focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-af-accent/50',
-            isDoneDisabled ? 'bg-af-active cursor-not-allowed' : 'bg-af-accent hover:bg-af-accent-hover'
-          )}
-          onClick={handleSave}
-          disabled={isDoneDisabled}
-        >
+        <Button type="button" onClick={handleSave} disabled={isDoneDisabled}>
           Save
         </Button>
       </div>

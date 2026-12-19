@@ -12,176 +12,159 @@
    derived `--af-*` colors below; nothing should hard-code a palette
    value. <html data-theme="…"> selects the theme and dark themes also
    carry the `dark` class for `dark:` variants and BlockNote.
-   The shadcn HSL variables mirror the same palette for BlockNote.
+   Theme previews use the same channels locally. The HSL variables
+   mirror the palette for BlockNote's shadcn menus.
    ============================================================ */
 
 /* Midnight (default) */
 :root,
-:root[data-theme='midnight'] {
+:root[data-theme='midnight'],
+[data-af-preview='midnight'] {
   color-scheme: dark;
-  --af-bg-rgb: 10 12 16;
-  --af-panel-rgb: 15 18 24;
-  --af-panel-2-rgb: 21 25 34;
-  --af-elevated-rgb: 24 29 39;
-  --af-hover-rgb: 26 31 41;
-  --af-active-rgb: 34 40 53;
-  --af-raised-rgb: 40 47 62;
-  --af-border-rgb: 31 37 48;
-  --af-border-strong-rgb: 44 52 66;
-  --af-text-rgb: 230 237 245;
-  --af-text-2-rgb: 162 174 192;
-  --af-text-3-rgb: 119 132 154;
-  --af-text-4-rgb: 82 93 109;
-  --af-accent-rgb: 59 124 240;
-  --af-accent-hover-rgb: 90 147 247;
-  --af-on-accent-rgb: 255 255 255;
-  --af-record-rgb: 239 68 68;
-  --af-danger-rgb: 224 70 63;
-  --af-on-danger-rgb: 255 255 255;
-  --af-success-rgb: 79 201 138;
-  --af-warning-rgb: 242 184 75;
+  --af-bg-rgb: 12 17 27;
+  --af-panel-rgb: 18 25 37;
+  --af-panel-2-rgb: 25 35 51;
+  --af-elevated-rgb: 30 42 60;
+  --af-hover-rgb: 34 47 67;
+  --af-active-rgb: 43 58 80;
+  --af-raised-rgb: 50 67 92;
+  --af-border-rgb: 41 54 73;
+  --af-border-strong-rgb: 64 81 105;
+  --af-text-rgb: 238 244 255;
+  --af-text-2-rgb: 196 208 227;
+  --af-text-3-rgb: 166 181 204;
+  --af-text-4-rgb: 148 165 191;
+  --af-accent-rgb: 136 184 255;
+  --af-accent-hover-rgb: 165 204 255;
+  --af-on-accent-rgb: 12 32 59;
+  --af-record-rgb: 255 131 136;
+  --af-danger-rgb: 255 143 139;
+  --af-on-danger-rgb: 52 18 20;
+  --af-success-rgb: 107 215 172;
+  --af-warning-rgb: 247 195 109;
   --af-shadow-rgb: 0 0 0;
   --af-soft: 0.15;
   --af-scrim: 0.62;
-  --background: 220 23.1% 7.6%;
-  --foreground: 212 42.9% 93.1%;
-  --card: 220 23.1% 7.6%;
-  --card-foreground: 212 42.9% 93.1%;
-  --popover: 220 23.8% 12.4%;
-  --popover-foreground: 212 42.9% 93.1%;
-  --primary: 218 85.8% 58.6%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 222 23.6% 10.8%;
-  --secondary-foreground: 212 42.9% 93.1%;
-  --muted: 222 23.6% 10.8%;
-  --muted-foreground: 218 14.8% 53.5%;
-  --accent: 220 22.4% 13.1%;
-  --accent-foreground: 212 42.9% 93.1%;
-  --destructive: 3 72.2% 56.3%;
-  --destructive-foreground: 0 0% 100%;
-  --border: 219 21.5% 15.5%;
-  --input: 218 20% 21.6%;
-  --ring: 218 85.8% 58.6%;
+  --background: 218 35% 11%;
+  --foreground: 219 100% 97%;
+  --popover: 216 33% 18%;
+  --primary: 216 100% 77%;
+  --primary-foreground: 214 66% 14%;
+  --secondary: 217 34% 15%;
+  --muted-foreground: 216 27% 73%;
+  --accent: 216 33% 20%;
+  --destructive: 2 100% 77%;
+  --destructive-foreground: 356 49% 14%;
+  --border: 216 28% 22%;
+  --input: 215 24% 33%;
 
   /* Group colors, tuned for dark surfaces. */
   --af-c-slate: #94a3b8;
-  --af-c-red: #f87171;
+  --af-c-red: #ff8885;
   --af-c-orange: #fb923c;
   --af-c-amber: #fbbf24;
   --af-c-green: #4ade80;
   --af-c-teal: #2dd4bf;
   --af-c-sky: #38bdf8;
   --af-c-blue: #60a5fa;
-  --af-c-violet: #a78bfa;
+  --af-c-violet: #bda4ff;
   --af-c-pink: #f472b6;
 }
 
 /* Vanilla */
-:root[data-theme='vanilla'] {
+:root[data-theme='vanilla'],
+[data-af-preview='vanilla'] {
   color-scheme: light;
-  --af-bg-rgb: 239 232 220;
-  --af-panel-rgb: 250 246 239;
-  --af-panel-2-rgb: 243 237 227;
-  --af-elevated-rgb: 255 252 247;
-  --af-hover-rgb: 236 228 214;
-  --af-active-rgb: 227 216 198;
-  --af-raised-rgb: 255 253 249;
-  --af-border-rgb: 228 218 203;
-  --af-border-strong-rgb: 207 193 170;
-  --af-text-rgb: 42 35 25;
-  --af-text-2-rgb: 88 77 64;
-  --af-text-3-rgb: 123 111 96;
-  --af-text-4-rgb: 166 155 139;
-  --af-accent-rgb: 47 94 207;
-  --af-accent-hover-rgb: 38 78 178;
+  --af-bg-rgb: 241 237 229;
+  --af-panel-rgb: 253 251 246;
+  --af-panel-2-rgb: 246 242 235;
+  --af-elevated-rgb: 255 254 250;
+  --af-hover-rgb: 238 232 221;
+  --af-active-rgb: 231 223 209;
+  --af-raised-rgb: 255 255 255;
+  --af-border-rgb: 229 222 208;
+  --af-border-strong-rgb: 201 190 173;
+  --af-text-rgb: 42 40 37;
+  --af-text-2-rgb: 81 76 71;
+  --af-text-3-rgb: 96 88 79;
+  --af-text-4-rgb: 109 100 89;
+  --af-accent-rgb: 35 79 167;
+  --af-accent-hover-rgb: 27 60 131;
   --af-on-accent-rgb: 255 255 255;
-  --af-record-rgb: 220 58 50;
-  --af-danger-rgb: 194 59 43;
+  --af-record-rgb: 172 34 49;
+  --af-danger-rgb: 173 41 51;
   --af-on-danger-rgb: 255 255 255;
-  --af-success-rgb: 45 132 83;
-  --af-warning-rgb: 168 109 18;
-  --af-shadow-rgb: 74 56 33;
+  --af-success-rgb: 32 103 71;
+  --af-warning-rgb: 123 73 11;
+  --af-shadow-rgb: 49 39 29;
   --af-soft: 0.1;
   --af-scrim: 0.32;
-  --background: 38 52.4% 95.9%;
-  --foreground: 35 25.4% 13.1%;
-  --card: 38 52.4% 95.9%;
-  --card-foreground: 35 25.4% 13.1%;
-  --popover: 38 100% 98.4%;
-  --popover-foreground: 35 25.4% 13.1%;
-  --primary: 222 63% 49.8%;
+  --background: 43 64% 98%;
+  --foreground: 36 6% 15%;
+  --popover: 48 100% 99%;
+  --primary: 220 65% 40%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 38 40% 92.2%;
-  --secondary-foreground: 35 25.4% 13.1%;
-  --muted: 38 40% 92.2%;
-  --muted-foreground: 33 12.3% 42.9%;
-  --accent: 38 36.7% 88.2%;
-  --accent-foreground: 35 25.4% 13.1%;
-  --destructive: 6 63.7% 46.5%;
+  --secondary: 38 38% 94%;
+  --muted-foreground: 32 10% 34%;
+  --accent: 39 33% 90%;
+  --destructive: 355 62% 42%;
   --destructive-foreground: 0 0% 100%;
-  --border: 36 31.6% 84.5%;
-  --input: 37 27.8% 73.9%;
-  --ring: 222 63% 49.8%;
+  --border: 40 29% 86%;
+  --input: 36 21% 73%;
 
   /* Group colors, deepened to stay legible on cream. */
-  --af-c-slate: #5b6778;
-  --af-c-red: #c0392b;
-  --af-c-orange: #c2570c;
-  --af-c-amber: #a86a06;
-  --af-c-green: #2e7d46;
-  --af-c-teal: #0f7a70;
-  --af-c-sky: #0b6fa4;
-  --af-c-blue: #2f5ecf;
-  --af-c-violet: #6d3fd1;
-  --af-c-pink: #b8306f;
+  --af-c-slate: #445066;
+  --af-c-red: #a22927;
+  --af-c-orange: #933708;
+  --af-c-amber: #814905;
+  --af-c-green: #206039;
+  --af-c-teal: #0c6255;
+  --af-c-sky: #095684;
+  --af-c-blue: #224994;
+  --af-c-violet: #6233b3;
+  --af-c-pink: #9e235d;
 }
 
 /* Charcoal */
-:root[data-theme='charcoal'] {
+:root[data-theme='charcoal'],
+[data-af-preview='charcoal'] {
   color-scheme: dark;
-  --af-bg-rgb: 20 18 17;
-  --af-panel-rgb: 27 25 23;
-  --af-panel-2-rgb: 33 30 28;
-  --af-elevated-rgb: 38 35 33;
-  --af-hover-rgb: 41 38 36;
-  --af-active-rgb: 50 46 43;
-  --af-raised-rgb: 57 53 50;
-  --af-border-rgb: 44 41 38;
-  --af-border-strong-rgb: 61 57 53;
-  --af-text-rgb: 240 237 233;
-  --af-text-2-rgb: 199 193 187;
-  --af-text-3-rgb: 150 143 136;
-  --af-text-4-rgb: 110 104 98;
-  --af-accent-rgb: 222 132 98;
-  --af-accent-hover-rgb: 231 150 118;
-  --af-on-accent-rgb: 28 21 18;
-  --af-record-rgb: 232 84 74;
-  --af-danger-rgb: 226 92 80;
-  --af-on-danger-rgb: 255 255 255;
-  --af-success-rgb: 132 190 146;
-  --af-warning-rgb: 224 176 96;
+  --af-bg-rgb: 23 21 20;
+  --af-panel-rgb: 32 30 28;
+  --af-panel-2-rgb: 41 38 35;
+  --af-elevated-rgb: 48 44 41;
+  --af-hover-rgb: 55 49 46;
+  --af-active-rgb: 64 56 52;
+  --af-raised-rgb: 72 62 57;
+  --af-border-rgb: 56 51 48;
+  --af-border-strong-rgb: 81 74 68;
+  --af-text-rgb: 248 242 237;
+  --af-text-2-rgb: 220 211 202;
+  --af-text-3-rgb: 190 178 167;
+  --af-text-4-rgb: 175 163 153;
+  --af-accent-rgb: 247 166 126;
+  --af-accent-hover-rgb: 255 192 157;
+  --af-on-accent-rgb: 52 26 15;
+  --af-record-rgb: 255 144 138;
+  --af-danger-rgb: 255 151 144;
+  --af-on-danger-rgb: 51 22 21;
+  --af-success-rgb: 145 215 170;
+  --af-warning-rgb: 245 193 121;
   --af-shadow-rgb: 0 0 0;
   --af-soft: 0.14;
   --af-scrim: 0.6;
-  --background: 30 8% 9.8%;
-  --foreground: 34 18.9% 92.7%;
-  --card: 30 8% 9.8%;
-  --card-foreground: 34 18.9% 92.7%;
-  --popover: 24 7% 13.9%;
-  --popover-foreground: 34 18.9% 92.7%;
-  --primary: 16 65.3% 62.7%;
-  --primary-foreground: 18 21.7% 9%;
-  --secondary: 24 8.2% 12%;
-  --secondary-foreground: 34 18.9% 92.7%;
-  --muted: 24 8.2% 12%;
-  --muted-foreground: 30 6.3% 56.1%;
-  --accent: 24 6.5% 15.1%;
-  --accent-foreground: 34 18.9% 92.7%;
-  --destructive: 5 71.6% 60%;
-  --destructive-foreground: 0 0% 100%;
-  --border: 30 7.3% 16.1%;
-  --input: 30 7% 22.4%;
-  --ring: 16 65.3% 62.7%;
+  --background: 30 7% 12%;
+  --foreground: 27 44% 95%;
+  --popover: 26 8% 17%;
+  --primary: 20 88% 73%;
+  --primary-foreground: 18 55% 13%;
+  --secondary: 30 8% 15%;
+  --muted-foreground: 29 15% 70%;
+  --accent: 20 9% 20%;
+  --destructive: 4 100% 78%;
+  --destructive-foreground: 2 42% 14%;
+  --border: 23 8% 20%;
+  --input: 28 9% 29%;
 
   --af-c-slate: #a8a29e;
   --af-c-red: #f28b82;
@@ -197,6 +180,15 @@
 
 /* Colors derived from the active theme's channels. */
 :root {
+  --card: var(--background);
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --secondary-foreground: var(--foreground);
+  --muted: var(--secondary);
+  --accent-foreground: var(--foreground);
+  --ring: var(--primary);
+  /* White-on-red actions need a deeper red than a status on a dark panel. */
+  --af-record-fill-rgb: 202 47 61;
   --af-bg: rgb(var(--af-bg-rgb));
   --af-panel: rgb(var(--af-panel-rgb));
   --af-panel-2: rgb(var(--af-panel-2-rgb));
@@ -224,10 +216,10 @@
   --af-scrim-color: rgb(var(--af-shadow-rgb) / var(--af-scrim));
 
   /* Layered shadows read as depth; a single heavy blur reads as a smudge. */
-  --af-shadow-sm: 0 1px 2px rgb(var(--af-shadow-rgb) / 0.18);
-  --af-shadow-md: 0 2px 6px rgb(var(--af-shadow-rgb) / 0.2), 0 1px 2px rgb(var(--af-shadow-rgb) / 0.16);
-  --af-shadow-lg: 0 12px 32px rgb(var(--af-shadow-rgb) / 0.28), 0 2px 8px rgb(var(--af-shadow-rgb) / 0.16);
-  --af-shadow-xl: 0 24px 64px rgb(var(--af-shadow-rgb) / 0.38), 0 4px 16px rgb(var(--af-shadow-rgb) / 0.2);
+  --af-shadow-sm: 0 1px 2px rgb(var(--af-shadow-rgb) / 0.1);
+  --af-shadow-md: 0 3px 8px rgb(var(--af-shadow-rgb) / 0.12), 0 1px 2px rgb(var(--af-shadow-rgb) / 0.08);
+  --af-shadow-lg: 0 10px 24px rgb(var(--af-shadow-rgb) / 0.17), 0 2px 6px rgb(var(--af-shadow-rgb) / 0.1);
+  --af-shadow-xl: 0 18px 48px rgb(var(--af-shadow-rgb) / 0.26), 0 4px 12px rgb(var(--af-shadow-rgb) / 0.12);
 
   --af-radius: 12px;
   --af-radius-sm: 9px;
@@ -305,18 +297,18 @@
     color: var(--af-text);
   }
 
-  /* A soft accent ring for keyboard users; mouse clicks show nothing. */
+  /* Base focus for unstyled actions. The component rings use the same ink. */
   :where(:focus-visible) {
-    outline: 2px solid rgb(var(--af-accent-rgb) / 0.7);
+    outline: 2px solid var(--af-accent);
     outline-offset: 2px;
   }
 
   /* Calm, uniform state changes. Components can still override the
      transition with their own utility classes. */
   :where(button, a, [role='button'], [role='menuitem'], [role='option'], [role='tab'], input, textarea, select) {
-    transition-property: color, background-color, border-color, box-shadow, opacity, transform;
-    transition-duration: 140ms;
-    transition-timing-function: ease;
+    transition-property: color, background-color, border-color;
+    transition-duration: 120ms;
+    transition-timing-function: var(--af-ease);
   }
 
   /* Draggable window regions */
@@ -335,7 +327,7 @@
    Windows scrollbars would be a constant distraction. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgb(var(--af-text-rgb) / 0.16) transparent;
+  scrollbar-color: rgb(var(--af-text-rgb) / 0.24) transparent;
 }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -356,8 +348,23 @@
    ============================================================ */
 [data-sonner-toaster][data-x-position='center'] {
   left: calc(50% + (var(--af-sidebar-width, 0px) / 2)) !important;
-  transition: left 300ms var(--af-ease);
 }
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-sidebar-drag]) [data-sonner-toaster][data-x-position='center'] {
+    transition: left 160ms var(--af-ease) !important;
+  }
+}
+body:has(.onboarding-flow) [data-sonner-toaster][data-x-position='center'] {
+  left: 50% !important;
+}
+body:has(.af-recording-row) { --af-toast-top: 3.5rem; }
+
+/* Leave the three native-style window buttons (46px each) clear. On other
+   platforms the app has no drag strip, so reserve a row during downloads. */
+.af-custom-chrome .af-downloads { right: calc(3 * 46px + 8px); }
+body:has(.onboarding-flow) .af-downloads { z-index: 60; }
+:root:not(.af-custom-chrome) body:has(.af-downloads) { --af-downloads-h: 2rem; }
+:is(.af-workspace, .onboarding-flow > div) { padding-top: var(--af-downloads-h, 0px); }
 
 [data-sonner-toaster] [data-sonner-toast] {
   font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif !important;
@@ -367,6 +374,16 @@
   border-radius: 12px !important;
   box-shadow: var(--af-shadow-lg) !important;
   padding-right: 2.75rem !important;
+  transition-duration: 160ms;
+}
+[data-sonner-toaster] [data-sonner-toast][data-styled='true'] [data-icon] {
+  width: 20px;
+  justify-content: center;
+}
+[data-sonner-toast]:focus-visible,
+[data-sonner-toast] [data-close-button]:focus-visible {
+  outline: 2px solid var(--af-accent);
+  outline-offset: 2px;
 }
 
 [data-sonner-toast] [data-description] {
@@ -420,7 +437,7 @@ html[data-sidebar-drag] .af-rail > * {
 }
 
 .af-rail {
-  background: var(--af-panel);
+  background: var(--af-bg);
   border-right: 1px solid var(--af-border);
 }
 .af-rail:has(.af-rail-resize:hover),
@@ -430,57 +447,101 @@ html[data-sidebar-drag] .af-rail > * {
 
 .custom-scrollbar::-webkit-scrollbar { width: 6px; }
 
-/* Text that must leave the row slides closed instead of popping or wrapping. */
-.af-text-reveal {
-  display: grid;
-  grid-template-columns: 1fr;
-  opacity: 1;
-  transition:
-    grid-template-columns 220ms var(--af-ease),
-    opacity 180ms ease;
+/* The rail and the record card share the same duration, with no overshoot.
+   A drag writes the width directly (see data-sidebar-drag above). */
+.af-rail, .af-workspace, .af-recording-slot {
+  transition-duration: 160ms;
+  transition-timing-function: var(--af-ease);
 }
-.af-text-reveal[data-open='false'] {
-  grid-template-columns: 0fr;
-  opacity: 0;
+.af-rail { transition-property: width, border-color; }
+.af-workspace { transition-property: margin-left; }
+.af-recording-slot { transition-property: margin-left, margin-right; }
+
+/* The rail and tools panel can both narrow the card independently of the
+   window. Keep the mute targets intact and drop older samples before bars
+   shrink below two device-independent pixels. */
+@container recorder (max-width: 30rem) {
+  .af-recording-controls { gap: 8px; }
+  .af-recording-divider { display: none; }
+  .af-lane-mute { padding-inline: 6px; }
+  .af-lane-mute > [role='group'] { margin-left: 4px; }
 }
-.af-text-reveal > * {
-  overflow: hidden;
-  min-width: 0;
-  white-space: nowrap;
+.af-meter-history { container: history / inline-size; }
+@container history (max-width: 52px) {
+  .af-meter-history > :nth-last-child(n+13) { display: none; }
+}
+@container history (max-width: 34px) {
+  .af-meter-history > :nth-last-child(n+9) { display: none; }
+}
+@container history (max-width: 22px) {
+  .af-meter-history > :nth-last-child(n+5) { display: none; }
+}
+.af-live-lane { container: lane / inline-size; }
+@container lane (max-width: 9.5rem) {
+  .af-lane-mute:has(.af-meter-alert) > svg,
+  .af-lane-mute:has(.af-meter-alert) .af-meter-history {
+    height: 12px;
+    translate: 0 -6px;
+  }
+  .af-lane-mute .af-meter-alert {
+    position: absolute;
+    inset: auto 0 4px;
+    margin: 0;
+    text-align: center;
+    font-size: 10px;
+  }
 }
 
-@keyframes af-settle {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: none; }
+@container themes (max-width: 37rem) {
+  .af-theme-options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .af-theme-swatch { height: 60px; }
+  .af-theme-preview > span { padding: 7px; gap: 4px; }
 }
-.af-settle { animation: af-settle 180ms var(--af-ease); }
 
-/* A page fading in as it opens (MainContent). Opacity only, so fixed
-   children such as the record card never shift. */
-@keyframes af-page-enter {
-  from { opacity: 0; }
+/* Leave a usable seek target even when Labs adds another playback control
+   and both timestamps include hours in a narrow split. */
+@container transcript (max-width: 28rem) {
+  .af-playback {
+    height: auto;
+    flex-wrap: wrap;
+    justify-content: center;
+    padding-block: 4px 8px;
+    column-gap: 6px;
+  }
+  .af-playback-time, .af-playback-track { order: -1; }
+  .af-playback-time { margin: 0; }
+  .af-playback-track { min-width: 55%; height: 26px; }
 }
-.af-page-enter { animation: af-page-enter 200ms var(--af-ease) backwards; }
 
-/* Content that arrives after its page (lists replacing skeletons) rises in,
-   one row after another. Set --af-i on each row for the stagger. */
-.af-appear {
-  animation: af-settle 260ms var(--af-ease) backwards;
-  animation-delay: calc(min(var(--af-i, 0), 10) * 28ms);
+/* Lists should be readable from their first frame, even after a fast filter. */
+@keyframes af-appear { from { opacity: 0.72; } }
+.af-appear { animation: af-appear 120ms ease-out; }
+
+/* The dialog's centering transform stays intact throughout entry and exit. */
+@keyframes af-dialog-in { from { opacity: 0; translate: 0 3px; } }
+@keyframes af-dialog-out { to { opacity: 0; } }
+.af-dialog[data-state='open'] { animation: af-dialog-in 140ms var(--af-ease); }
+.af-dialog[data-state='closed'] { animation: af-dialog-out 100ms ease-in; }
+
+/* Avoid interpolating foregrounds against the previous palette on a switch. */
+html[data-theme-changing] *,
+html[data-theme-changing] *::before,
+html[data-theme-changing] *::after {
+  transition: none !important;
 }
 
 @keyframes af-spin { to { transform: rotate(360deg); } }
 .af-spinner { animation: af-spin 0.7s linear infinite; }
 
 .af-record-button {
-  background: var(--af-record);
+  background-color: rgb(var(--af-record-fill-rgb));
   color: #fff;
 }
 .af-record-button:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--af-record) 86%, black);
+  background-color: color-mix(in srgb, rgb(var(--af-record-fill-rgb)) 89%, black);
 }
 .af-record-button[data-loading='true'] {
-  background: color-mix(in srgb, var(--af-record) 62%, var(--af-panel));
+  background-color: color-mix(in srgb, rgb(var(--af-record-fill-rgb)) 85%, black);
 }
 
 /* Skeleton shimmer for loading placeholders. */
@@ -499,13 +560,11 @@ html[data-sidebar-drag] .af-rail > * {
   to { background-position: -200% 0; }
 }
 
-/* A transcript bubble from someone else: a faint wash of the speaker's colour
-   (--chip, from speakerColorValue). In the components layer so the playing
-   line's highlight still wins. */
+/* Use a faint wash of the speaker colour while keeping text in one reading
+   column. Hover and the playback highlight override this in the utility layer. */
 @layer components {
   .af-speaker-bubble {
-    background-color: color-mix(in srgb, var(--chip, var(--af-text-4)) 7%, var(--af-panel-2));
-    border-color: color-mix(in srgb, var(--chip, var(--af-text-4)) 24%, var(--af-border));
+    background-color: color-mix(in srgb, var(--chip, var(--af-text-4)) 4%, var(--af-panel));
   }
 }
 
@@ -546,17 +605,6 @@ html[data-sidebar-drag] .af-rail > * {
 .af-volume::-moz-range-track { height: 4px; border: 0; border-radius: 999px; background: var(--af-border-strong); }
 .af-volume::-moz-range-progress { height: 4px; border-radius: 999px; background: var(--af-accent); }
 .af-volume::-moz-range-thumb { height: 14px; width: 14px; border: 0; border-radius: 999px; background: var(--af-text); }
-
-@keyframes af-name-scroll {
-  from { transform: translateX(0); }
-  to { transform: translateX(calc(-1 * var(--af-shift, 0px))); }
-}
-.af-name-scroll {
-  animation-name: af-name-scroll;
-  animation-timing-function: linear;
-  animation-iteration-count: infinite;
-  animation-direction: normal;
-}
 
 /* Inputs that live inside their own styled container (e.g. the Ask-AI bar)
    must not paint a second field surface. */
@@ -609,7 +657,7 @@ html.minibar-window body {
   background-color: var(--af-panel-2) !important;
   border: 1px solid var(--af-border-strong) !important;
   box-shadow: var(--af-shadow-sm) !important;
-  transition: all 0.2s var(--af-ease);
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
 .af-select-card:hover {
   background-color: var(--af-hover) !important;
@@ -662,74 +710,27 @@ html.minibar-window body {
 /* BlockNote draws its own menus (the + and drag handle beside a line, the block
    menu, slash menu and formatting toolbar) from shadcn variables scoped to
    .bn-shadcn. Point them at the active theme. */
-:root .bn-shadcn,
-:root .bn-shadcn.dark,
-:root[data-theme='midnight'] .bn-shadcn {
-  --background: 220.0 23.1% 7.6%;
-  --foreground: 212.0 42.9% 93.1%;
-  --card: 220.0 23.8% 12.4%;
-  --card-foreground: 212.0 42.9% 93.1%;
-  --popover: 220.0 23.8% 12.4%;
-  --popover-foreground: 212.0 42.9% 93.1%;
-  --primary: 218.5 85.8% 58.6%;
-  --primary-foreground: 0.0 0.0% 100.0%;
-  --secondary: 221.5 23.6% 10.8%;
-  --secondary-foreground: 212.0 42.9% 93.1%;
-  --muted: 221.5 23.6% 10.8%;
-  --muted-foreground: 217.7 14.8% 53.5%;
-  --accent: 220.0 22.4% 13.1%;
-  --accent-foreground: 212.0 42.9% 93.1%;
-  --destructive: 2.6 72.2% 56.3%;
-  --destructive-foreground: 0.0 0.0% 100.0%;
-  --border: 218.2 20.0% 21.6%;
-  --input: 218.2 20.0% 21.6%;
-  --ring: 218.5 85.8% 58.6%;
-  --radius: 0.625rem;
-}
-:root[data-theme='vanilla'] .bn-shadcn,
-:root[data-theme='vanilla'] .bn-shadcn.dark {
-  --background: 38.2 52.4% 95.9%;
-  --foreground: 35.3 25.4% 13.1%;
-  --card: 37.5 100.0% 98.4%;
-  --card-foreground: 35.3 25.4% 13.1%;
-  --popover: 37.5 100.0% 98.4%;
-  --popover-foreground: 35.3 25.4% 13.1%;
-  --primary: 222.4 63.0% 49.8%;
-  --primary-foreground: 0.0 0.0% 100.0%;
-  --secondary: 37.5 40.0% 92.2%;
-  --secondary-foreground: 35.3 25.4% 13.1%;
-  --muted: 37.5 40.0% 92.2%;
-  --muted-foreground: 33.3 12.3% 42.9%;
-  --accent: 38.2 36.7% 88.2%;
-  --accent-foreground: 35.3 25.4% 13.1%;
-  --destructive: 6.4 63.7% 46.5%;
-  --destructive-foreground: 0.0 0.0% 100.0%;
-  --border: 37.3 27.8% 73.9%;
-  --input: 37.3 27.8% 73.9%;
-  --ring: 222.4 63.0% 49.8%;
-  --radius: 0.625rem;
-}
-:root[data-theme='charcoal'] .bn-shadcn,
-:root[data-theme='charcoal'] .bn-shadcn.dark {
-  --background: 30.0 8.0% 9.8%;
-  --foreground: 34.3 18.9% 92.7%;
-  --card: 24.0 7.0% 13.9%;
-  --card-foreground: 34.3 18.9% 92.7%;
-  --popover: 24.0 7.0% 13.9%;
-  --popover-foreground: 34.3 18.9% 92.7%;
-  --primary: 16.5 65.3% 62.7%;
-  --primary-foreground: 18.0 21.7% 9.0%;
-  --secondary: 24.0 8.2% 12.0%;
-  --secondary-foreground: 34.3 18.9% 92.7%;
-  --muted: 24.0 8.2% 12.0%;
-  --muted-foreground: 30.0 6.3% 56.1%;
-  --accent: 24.0 6.5% 15.1%;
-  --accent-foreground: 34.3 18.9% 92.7%;
-  --destructive: 4.9 71.6% 60.0%;
-  --destructive-foreground: 0.0 0.0% 100.0%;
-  --border: 30.0 7.0% 22.4%;
-  --input: 30.0 7.0% 22.4%;
-  --ring: 16.5 65.3% 62.7%;
+:root[data-theme] .bn-shadcn,
+:root[data-theme] .bn-shadcn.dark {
+  --background: inherit;
+  --foreground: inherit;
+  --card: var(--popover);
+  --card-foreground: inherit;
+  --popover: inherit;
+  --popover-foreground: inherit;
+  --primary: inherit;
+  --primary-foreground: inherit;
+  --secondary: inherit;
+  --secondary-foreground: inherit;
+  --muted: inherit;
+  --muted-foreground: inherit;
+  --accent: inherit;
+  --accent-foreground: inherit;
+  --destructive: inherit;
+  --destructive-foreground: inherit;
+  --border: var(--input);
+  --input: inherit;
+  --ring: inherit;
   --radius: 0.625rem;
 }
 
@@ -892,21 +893,18 @@ html.minibar-window body {
    Reduced motion
    ============================================================ */
 @media (prefers-reduced-motion: reduce) {
-  .af-text-reveal { transition: none; }
-  .af-settle { animation: none; }
-  .af-page-enter,
-  .af-appear { animation: none; }
-  .af-name-scroll { animation: none !important; }
-  .af-spinner { animation-duration: 1.4s; }
-  .af-skeleton { animation: none; }
-  .bn-container.bn-shadcn .bn-side-menu,
-  .bn-container.bn-shadcn .bn-suggestion-menu,
-  .bn-container.bn-shadcn .bn-toolbar { animation: none; }
+  *, *::before, *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+  /* A search result must still stand out without the timed highlight. */
+  .animate-af-flash { box-shadow: inset 3px 0 var(--af-accent); }
 }
 
 /* Notes editor: keep the block handles in a slim gutter left of the text so
    the text lines up with the headings around it. Parents leave >= 36px. */
-.af-notes-editor { margin-left: -36px; margin-right: -4px; }
+.af-notes-editor { margin-left: -36px; }
 .af-notes-editor .bn-editor { padding-inline: 36px 4px !important; padding-block: 2px !important; }
 .af-notes-editor .bn-block-content { font-size: 14px; line-height: 1.65; }
 .af-notes-editor [data-content-type='heading'] { letter-spacing: -0.012em; }

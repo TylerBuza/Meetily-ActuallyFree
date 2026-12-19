@@ -9,6 +9,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { Cpu, HardDrive, RefreshCw, Trash2, Zap, Shield, Network } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import {
   formatWhisperBackend,
   getWhisperBackend,
@@ -231,29 +232,28 @@ export function LocalStackStatus() {
       </div>
 
       <div className="flex flex-wrap gap-2">
-        <button
+        <Button
           type="button"
+          variant="outline"
           onClick={() => void refresh()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--af-border-strong)] px-3 py-2 text-sm text-[var(--af-text-2)] hover:bg-[var(--af-hover)]"
         >
           <RefreshCw size={14} /> Refresh
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
+          variant="outline"
           disabled={busy || !!status?.recording}
           onClick={() => void unloadStt()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--af-border-strong)] px-3 py-2 text-sm text-[var(--af-text-2)] hover:bg-[var(--af-hover)] disabled:opacity-40"
         >
           <Trash2 size={14} /> Unload STT
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           disabled={busy || !!status?.recording}
           onClick={() => void freeAll()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--af-accent)] px-3 py-2 text-sm font-medium text-white hover:brightness-110 disabled:opacity-40"
         >
           <Trash2 size={14} /> Free all memory
-        </button>
+        </Button>
       </div>
     </div>
   );

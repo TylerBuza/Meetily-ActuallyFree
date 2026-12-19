@@ -59,6 +59,7 @@ mock.module('@/components/ui/select', () => ({
   Select, SelectTrigger: Item, SelectContent: Item, SelectItem: Item, SelectValue: () => null,
 }));
 const { ConfigProvider, useConfig } = await import('../../src/contexts/ConfigContext');
+const { LanguageSelection } = await import('../../src/components/LanguageSelection');
 const { default: Settings } = await import('../../src/app/settings/page');
 const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
 const { launchRecording } = await import('../../src/lib/recording-launch');
@@ -71,7 +72,9 @@ function Page() {
 }
 const app = () => <ConfigProvider><Page /></ConfigProvider>;
 let root: ReactTestRenderer;
-const select = () => root.root.findByType(Select).props;
+// Compact Settings also has a section picker. Scope the assertions to Whisper.
+const language = () => root.root.findByType(LanguageSelection);
+const select = () => language().findByType(Select).props;
 async function mount() {
   await act(async () => { root = create(app()); });
 }
@@ -98,7 +101,7 @@ test('idle Settings saves once, rehydrates Mandarin, and keeps Auto distinct fro
   await mount();
   expect(select().disabled).toBe(false);
   expect(sync.mock.calls).toEqual([['auto']]);
-  const options = root.root.findAllByType(Item).filter(item => item.props.value);
+  const options = language().findAllByType(Item).filter(item => item.props.value);
   expect(options.slice(0, 4).map(item => [item.props.value, item.props.children[0]])).toEqual([
     ['auto', 'Auto Detect (Original Language)'], ['auto-translate', 'Auto Detect (Translate to English)'],
     ['en', 'English'], ['zh', 'Mandarin Chinese'],

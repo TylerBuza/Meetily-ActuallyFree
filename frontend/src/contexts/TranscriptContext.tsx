@@ -622,7 +622,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     }
   }, [currentMeetingId]);
 
-  const value: TranscriptContextType = {
+  // Recording state also publishes clock ticks. Only wake transcript readers
+  // when a line, speaker edit, title or recovery action actually changes.
+  const value = useMemo<TranscriptContextType>(() => ({
     transcripts,
     transcriptsRef,
     addTranscript,
@@ -638,7 +640,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     renameSpeaker,
     reassignSegment,
     mergeSpeakers,
-  };
+  }), [
+    transcripts, addTranscript, copyTranscript, flushBuffer, meetingTitle, clearTranscripts,
+    currentMeetingId, markMeetingAsSaved, detectedSpeakers, speakerMap, renameSpeaker,
+    reassignSegment, mergeSpeakers,
+  ]);
 
   return (
     <TranscriptContext.Provider value={value}>

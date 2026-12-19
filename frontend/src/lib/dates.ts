@@ -2,6 +2,15 @@
 
 const DAY_MS = 86_400_000;
 
+// Reuse the locale rules across the rows of both meeting lists. Calling
+// toLocaleString with options per cell constructs a formatter each time.
+const month = new Intl.DateTimeFormat(undefined, { month: 'long' });
+const monthYear = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
+const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const shortDateYear = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const meetingDateTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
@@ -19,22 +28,19 @@ export function dateSection(date: Date, now: Date = new Date()): string {
   if (days === 1) return 'Yesterday';
   if (days < 7) return 'Previous 7 days';
   if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth()) return 'Earlier this month';
-  return date.toLocaleDateString(undefined, {
-    month: 'long',
-    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
-  });
+  return (date.getFullYear() === now.getFullYear() ? month : monthYear).format(date);
 }
 
 export function formatTime(date: Date): string {
-  return date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return clock.format(date);
 }
 
 export function formatShortDate(date: Date, now: Date = new Date()): string {
-  return date.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
-  });
+  return (date.getFullYear() === now.getFullYear() ? shortDate : shortDateYear).format(date);
+}
+
+export function formatMeetingDateTime(date: Date): string {
+  return meetingDateTime.format(date);
 }
 
 /** "Today, 2:30 PM", "Yesterday, 9:00 AM", "Sep 12, 4:15 PM". */

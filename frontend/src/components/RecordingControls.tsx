@@ -2,8 +2,8 @@
 
 /**
  * The record card on the recorder page. One card for idle and recording: the
- * red button becomes stop, the label becomes the timer, the device chevrons
- * become level meters, and pause/shrink ease in beside the timer.
+ * red button becomes Stop, the label becomes the timer, and each mute
+ * button gains a level meter beside its device settings.
  *
  * The floating compact bar (app/minibar) is the same control set in its own
  * window. Keep the two aligned.
@@ -60,7 +60,7 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 
 /** Round secondary control beside the timer (pause, shrink). */
 const sideButton =
-  'flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-af-panel-2 text-af-text-2 ring-1 ring-inset ring-af-border transition-[background-color,color,transform] duration-150 hover:bg-af-hover hover:text-af-text active:scale-95 disabled:opacity-40';
+  'flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-af-panel text-af-text ring-1 ring-inset ring-af-border-strong hover:bg-af-active disabled:opacity-40';
 
 /** "No group ▾" under "Start recording": which group the next meeting is filed in. */
 function NextGroupPicker() {
@@ -74,7 +74,7 @@ function NextGroupPicker() {
       trigger={
         <button
           type="button"
-          className="mt-0.5 inline-flex max-w-[10rem] items-center gap-1.5 rounded-md text-[11px] font-medium text-af-text-3 transition-colors hover:text-af-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/60"
+          className="mt-0.5 inline-flex h-5 max-w-[9rem] items-center gap-1.5 rounded-sm text-xs font-medium text-af-text-2 hover:text-af-accent"
         >
           <Layers className="h-3 w-3 shrink-0" />
           <span className="truncate">{pending ? pending.name : 'No group'}</span>
@@ -346,8 +346,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   return (
     <div
       className={cn(
-        'pointer-events-auto relative flex items-center rounded-[26px] border border-af-border-strong bg-af-elevated/95 px-4 py-3 text-af-text shadow-2xl backdrop-blur-xl',
-        isRecording || isProcessing ? 'w-full min-w-0 gap-3' : 'w-max gap-4',
+        'pointer-events-auto relative flex max-w-full items-center rounded-[22px] border bg-af-elevated px-3.5 py-3 text-af-text shadow-lg',
+        isRecording || isProcessing ? 'w-full min-w-0' : 'w-max',
+        isRecording && '[container:recorder_/_inline-size]',
+        isPaused ? 'border-af-warning/50' : 'border-af-border-strong',
       )}
     >
       {outputSwitch && (outputLost || outputSwitch.restoring || outputSwitch.status === 'pending') && (
@@ -372,8 +374,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           )}
         </div>
       )}
-      <div className={cn('flex min-w-0 items-center gap-4', isRecording || isProcessing ? 'w-full' : 'w-max')}>
-        <div className="flex shrink-0 items-center pl-0.5">
+      <div className={cn('af-recording-controls flex min-w-0 items-center gap-3', isRecording || isProcessing ? 'w-full' : 'w-max')}>
+        <div className="flex shrink-0 items-center">
           <Hint label={isRecording ? 'Stop recording' : 'Start recording'}>
             <button
               type="button"
@@ -393,56 +395,40 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
               }
               aria-label={isRecording ? 'Stop recording' : 'Start recording'}
               data-loading={busy ? 'true' : undefined}
-              className="af-record-button relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full transition-[background,transform] duration-200 active:scale-95 disabled:active:scale-100"
+              aria-busy={busy}
+              className="af-record-button relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full shadow-sm transition-[background-color,transform] duration-150 motion-safe:enabled:active:scale-95 disabled:cursor-wait"
             >
               {isRecording && !isPaused && !isStopping && !isProcessing && (
-                <span className="pointer-events-none absolute -inset-1 animate-pulse rounded-full border border-af-record/50" />
+                <span className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-af-record/60 ring-offset-2 ring-offset-af-elevated" />
               )}
               {busy ? (
                 <Spinner size={20} className="text-white" />
-              ) : (
-                <span className="relative flex h-5 w-5 items-center justify-center">
-                  <Mic
-                    size={20}
-                    className={cn('absolute transition-all duration-300', isRecording ? 'scale-75 opacity-0' : 'scale-100 opacity-100')}
-                  />
-                  <Square
-                    size={13}
-                    fill="currentColor"
-                    className={cn('absolute transition-all duration-300', isRecording ? 'scale-100 opacity-100' : 'scale-75 opacity-0')}
-                  />
-                </span>
-              )}
+              ) : isRecording ? <Square size={15} fill="currentColor" /> : <Mic size={22} />}
             </button>
           </Hint>
 
-          <div className={cn('ml-3 shrink-0 whitespace-nowrap text-left leading-tight', isRecording ? 'w-[5.25rem]' : 'min-w-[7.75rem]')}>
-            <div className="text-sm font-semibold tabular-nums tracking-tight text-af-text">
+          <div className={cn('ml-3 shrink-0 whitespace-nowrap text-left leading-tight', isRecording ? 'w-[4.75rem]' : 'min-w-[7.25rem]')}>
+            <div className={cn('font-semibold tabular-nums tracking-tight text-af-text', isRecording ? 'text-base' : 'text-sm')}>
               {isRecording ? elapsed : isProcessing ? 'Processing…' : isStarting ? 'Starting…' : 'Start recording'}
             </div>
             {isRecording ? (
               <div
                 className={cn(
-                  'text-[11px] font-medium transition-colors duration-300',
+                  'text-xs font-semibold',
                   isStopping ? 'text-af-text-3' : isPaused ? 'text-af-warning' : 'text-af-record',
                 )}
               >
                 {isStopping ? 'Stopping…' : isPaused ? 'Paused' : 'Recording'}
               </div>
             ) : busy ? (
-              <div className="max-w-[11rem] truncate text-[11px] text-af-text-3">{startupMessage || 'One moment'}</div>
+              <div role="status" className="max-w-[9rem] truncate text-xs text-af-text-3" title={startupMessage || undefined}>{startupMessage || 'One moment'}</div>
             ) : (
               <NextGroupPicker />
             )}
           </div>
 
-          <div
-            className={cn(
-              'grid overflow-hidden transition-[grid-template-columns,opacity,margin] duration-500 ease-af motion-reduce:transition-none',
-              isRecording ? 'ml-2 grid-cols-[1fr] opacity-100' : 'pointer-events-none ml-0 grid-cols-[0fr] opacity-0',
-            )}
-          >
-            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+          {isRecording && (
+            <div className="ml-1 flex items-center gap-1.5">
               <Hint label={isPaused ? 'Resume recording' : 'Pause recording'}>
                 <button
                   type="button"
@@ -452,9 +438,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                   }}
                   disabled={isPausing || isResuming || isStopping}
                   aria-label={isPaused ? 'Resume recording' : 'Pause recording'}
-                  className={sideButton}
+                  className={cn(sideButton, isPaused && 'bg-af-warning/15 text-af-warning ring-af-warning/60')}
                 >
-                  {isPaused ? <Play size={14} /> : <Pause size={14} />}
+                  {isPaused ? <Play size={15} fill="currentColor" /> : <Pause size={15} fill="currentColor" />}
                 </button>
               </Hint>
               <Hint label="Shrink to floating bar">
@@ -465,14 +451,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                   aria-label="Shrink to floating bar"
                   className={sideButton}
                 >
-                  <Minimize2 size={14} />
+                  <Minimize2 size={16} />
                 </button>
               </Hint>
             </div>
-          </div>
+          )}
         </div>
 
-        <div className="h-8 w-px shrink-0 self-center bg-af-border" />
+        <div className="af-recording-divider h-8 w-px shrink-0 self-center bg-af-border-strong" />
 
         <div className={cn('flex items-center gap-2', isRecording ? 'min-w-0 flex-1' : 'shrink-0')}>
           <RecordingVoiceLane

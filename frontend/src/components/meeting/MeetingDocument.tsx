@@ -87,8 +87,8 @@ const SUGGESTIONS = ['Focus on decisions and owners', 'Keep it to five bullets',
 function SectionTitle({ icon: Icon, children, aside }: { icon: typeof FileText; children: React.ReactNode; aside?: React.ReactNode }) {
   return (
     <div className="mb-2 flex items-center justify-between gap-3">
-      <h2 className="flex items-center gap-2 text-[13px] font-semibold text-af-text">
-        <Icon className="h-4 w-4 text-af-text-3" />
+      <h2 className="flex items-center gap-2 text-sm font-semibold text-af-text">
+        <Icon className="h-4 w-4 text-af-accent" />
         {children}
       </h2>
       {aside}
@@ -143,7 +143,7 @@ export function MeetingDocument(props: MeetingDocumentProps) {
   return (
     <Tabs value={tab} onValueChange={(value) => setTab(value as 'notes' | 'ask')} className="flex h-full min-h-0 flex-col">
       <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-af-border px-4">
-        <TabsList className="h-8">
+        <TabsList className="h-8" aria-label="Meeting tools">
           <TabsTrigger value="notes" className="text-xs">
             <NotebookPen className="!size-3.5" />
             Notes
@@ -349,7 +349,7 @@ function NotesTab({
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-3xl space-y-8 px-10 pb-16 pt-6">
+      <div className="mx-auto max-w-3xl space-y-6 pb-16 pl-10 pr-5 pt-4 pane-md:pt-5">
         <YourNotes key={meetingId} meetingId={meetingId} visible={visible} />
 
         {/* Action items */}
@@ -389,7 +389,7 @@ function NotesTab({
         <section>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
-              <h2 className="flex items-center gap-2 text-[13px] font-semibold text-af-text">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-af-text">
                 <Sparkles className="h-4 w-4 text-af-accent" />
                 AI summary
                 {userEdited && hasSummary && (

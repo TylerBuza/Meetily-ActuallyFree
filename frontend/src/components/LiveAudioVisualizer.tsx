@@ -7,9 +7,8 @@
  * per source) — the webview cannot read system audio, so these meters are
  * intentionally Rust-driven rather than computed in JS.
  *
- * `fill` makes the bar row flex to fill its container (used by the stacked
- * Mic/System meters in RecordingControls and the minibar); without it the
- * component renders at its intrinsic width.
+ * `fill` makes the bar row flex to fill its container. Narrow mute buttons
+ * display the most recent samples that fit without changing the history.
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -47,6 +46,8 @@ interface LiveAudioVisualizerProps {
   feedTick?: number;
   /** Multiplies the drawn level. Preview meters use this so the slider changes the graph immediately. */
   displayGain?: number;
+  /** A mute button owns focus, the tooltip and live region for an embedded meter. */
+  onAdviceChange?: (advice: string | null) => void;
 }
 
 const SILENCE_DB = -50;
@@ -59,8 +60,8 @@ function amplitudeOf(rms: number, peak: number): number {
 
 /**
  * Map amplitude to a 0..1 meter using a speech-range decibel scale.
- * -56 dB sits on the floor. About -30 dB (normal speech) is mid-meter.
- * -9 dB is full. `gain` is the volume slider, applied before the decibel
+ * -50 dB sits on the floor and -16 dB is full.
+ * `gain` is the volume slider, applied before the decibel
  * conversion so the bars show output level, not the raw input.
  */
 function visualLevel(amplitude: number, gain = 1): number {
@@ -88,14 +89,15 @@ export function LiveAudioVisualizer({
   feedPeak,
   feedTick,
   displayGain = 1,
+  onAdviceChange,
 }: LiveAudioVisualizerProps) {
   const previewMode = feedTick !== undefined;
   const [levels, setLevels] = useState<number[]>(() => new Array(bars).fill(0));
   const [limiterWarning, setLimiterWarning] = useState(false);
   const [lowWarning, setLowWarning] = useState(false);
-  const lowMonitorRef = useRef(new SystemAudioLevelMonitor());
+  const [lowMonitor] = useState(() => new SystemAudioLevelMonitor());
   const lowClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const levelsRef = useRef<number[]>(new Array(bars).fill(0));
+  const levelsRef = useRef(levels);
   const limiterStartedAtRef = useRef<number | null>(null);
   const limiterLastHitAtRef = useRef<number | null>(null);
   const limiterClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -119,7 +121,7 @@ export function LiveAudioVisualizer({
   useEffect(() => {
     if (previewMode) return;
     if (!active) {
-      lowMonitorRef.current.reset();
+      lowMonitor.reset();
       setLowWarning(false);
       const idle = new Array(bars).fill(0);
       levelsRef.current = idle;
@@ -153,11 +155,11 @@ export function LiveAudioVisualizer({
           if (source === 'system') {
             // Native recording levels already include system gain. displayGain
             // belongs to the device preview and must not amplify this check twice.
-            setLowWarning(lowMonitorRef.current.update(payload.rms, payload.peak, performance.now()));
+            setLowWarning(lowMonitor.update(payload.rms, payload.peak, performance.now()));
             if (lowClearTimerRef.current) clearTimeout(lowClearTimerRef.current);
             // Some backends stop sending events during silence or device loss.
             lowClearTimerRef.current = setTimeout(() => {
-              lowMonitorRef.current.reset();
+              lowMonitor.reset();
               setLowWarning(false);
             }, 1000);
           }
@@ -202,14 +204,17 @@ export function LiveAudioVisualizer({
         clearTimeout(lowClearTimerRef.current);
         lowClearTimerRef.current = null;
       }
-      lowMonitorRef.current.reset();
+      lowMonitor.reset();
       setLowWarning(false);
       if (limiterClearTimerRef.current) {
         clearTimeout(limiterClearTimerRef.current);
         limiterClearTimerRef.current = null;
       }
+      limiterStartedAtRef.current = null;
+      limiterLastHitAtRef.current = null;
+      setLimiterWarning(false);
     };
-  }, [active, source, bars, previewMode]);
+  }, [active, source, bars, previewMode, lowMonitor]);
 
   // Your voice in the accent color, everyone else in violet, amber when clipping.
   const barColor = !active
@@ -219,34 +224,47 @@ export function LiveAudioVisualizer({
       : source === 'mic'
         ? 'var(--af-accent)'
         : 'var(--af-c-violet)';
-  const warningText = 'System audio is hitting the limiter. Lower system gain or playback volume.';
-  const warning = !previewMode && active && (limiterWarning || lowWarning);
-  const advice = limiterWarning ? warningText : LOW_SYSTEM_AUDIO_MESSAGE;
+  const warning = source === 'system' && !previewMode && active && (limiterWarning || lowWarning);
+  const advice = !warning ? null : limiterWarning
+    ? 'System audio is hitting the limiter. Lower System volume in Output settings or reduce playback volume.'
+    : LOW_SYSTEM_AUDIO_MESSAGE;
+
+  // Keep the parent out of sample updates. Only the onset, change or end of
+  // advice needs to update a mute button's description.
+  useEffect(() => { onAdviceChange?.(advice); }, [onAdviceChange, advice]);
+  useEffect(() => () => onAdviceChange?.(null), [onAdviceChange]);
 
   return (
-    <div
-      className={`flex items-end gap-[2px] h-4 ${fill ? 'w-full' : ''} ${className}`}
+    <span
+      className={`flex h-4 items-center ${fill ? 'w-full' : ''} ${className}`}
       role="group"
       aria-label={`${source === 'mic' ? 'Microphone' : 'System'} audio level${warning ? limiterWarning ? '. Too loud.' : '. Very quiet.' : ''}`}
-      title={warning ? advice : undefined}
+      title={!onAdviceChange && advice ? advice : undefined}
     >
-      {levels.map((level, index) => {
-        const shown = visualLevel(level, displayGain);
-        return (
-        <div
-          key={index}
-          className={`${fill ? 'flex-1 min-w-[2px]' : 'w-[3px]'} rounded-sm transition-[height,opacity,background-color] duration-100 ease-out`}
-          style={{
-            backgroundColor: barColor,
-            height: `${Math.max(4, shown * 100)}%`,
-            opacity: active ? 0.45 + shown * 0.55 : 0.45,
-          }}
-        />
-        );
-      })}
-      {warning && <span role="status" tabIndex={0} title={advice} aria-label={advice} className="shrink-0 self-center whitespace-nowrap text-[10px] font-medium text-[var(--af-warning)]">
-        {limiterWarning ? 'Too loud' : 'Low audio'}
-      </span>}
-    </div>
+      <span aria-hidden className={`flex h-full items-end ${fill ? 'af-meter-history min-w-0 flex-1 gap-px' : 'gap-[2px]'}`}>
+        {levels.map((level, index) => {
+          const shown = visualLevel(level, displayGain);
+          return (
+            <span
+              key={index}
+              className={`${fill ? 'min-w-0 flex-1' : 'w-[3px]'} h-full origin-bottom rounded-sm transition-[transform,opacity] duration-75 ease-out`}
+              style={{
+                backgroundColor: barColor,
+                transform: `scaleY(${Math.max(0.09, shown)})`,
+                opacity: active ? 0.45 + shown * 0.55 : 0.45,
+              }}
+            />
+          );
+        })}
+      </span>
+      {advice && (
+        <span
+          {...(onAdviceChange ? { 'aria-hidden': true } : { role: 'status', tabIndex: 0, 'aria-label': advice, title: advice })}
+          className="af-meter-alert ml-1.5 shrink-0 whitespace-nowrap text-[11px] font-semibold leading-3 text-af-warning"
+        >
+          {limiterWarning ? 'Too loud' : 'Low audio'}
+        </span>
+      )}
+    </span>
   );
 }

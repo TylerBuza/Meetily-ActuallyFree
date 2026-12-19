@@ -43,6 +43,7 @@ const CommandDialog = ({
   return (
     <Dialog {...props}>
       <DialogContent
+        aria-describedby={undefined}
         className={cn("gap-0 overflow-hidden p-0", contentClassName)}
         showCloseButton={showCloseButton}
         anchor={anchor}

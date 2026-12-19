@@ -1,7 +1,8 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ChevronRight, Mic, Volume2 } from 'lucide-react';
 import { LiveAudioVisualizer } from './LiveAudioVisualizer';
-import { toDeviceOptionValue, deviceDisplayName } from '@/lib/audio-devices';
+import { Popover, PopoverAnchor, PopoverContent } from './ui/popover';
+import { toDeviceOptionValue } from '@/lib/audio-devices';
 
 export interface AudioDevice {
   name: string;
@@ -76,12 +77,13 @@ export function AudioDeviceCard({
   /** The device is not used, e.g. while only chosen apps are recorded. */
   hideDevice?: boolean;
 }) {
-  const popoverRef = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const choices = useRef<HTMLDivElement>(null);
+  const focusOnOpen = useRef(false);
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
   const closeTimer = useRef<number | null>(null);
   const openTimer = useRef<number | null>(null);
-  const [place, setPlace] = useState<'right' | 'below' | 'above'>('right');
   const Icon = kind === 'mic' ? Mic : Volume2;
   const showVolume = typeof gain === 'number' && onGainLive && onGainCommit;
 
@@ -100,19 +102,30 @@ export function AudioDeviceCard({
   const scheduleClose = () => {
     cancelOpen();
     cancelClose();
-    closeTimer.current = window.setTimeout(() => onOpenChangeRef.current(false), 160);
+    closeTimer.current = window.setTimeout(() => {
+      if (!choices.current?.contains(document.activeElement)) onOpenChangeRef.current(false);
+    }, 150);
+  };
+  const focusChoice = () => {
+    const menu = choices.current;
+    (menu?.querySelector<HTMLButtonElement>('[aria-checked=true]') ?? menu?.querySelector('button'))?.focus();
   };
   const revealMenu = (immediate = false) => {
     if (disabled) return;
     cancelClose();
     if (immediate) {
       cancelOpen();
-      onOpenChangeRef.current(true);
+      if (open) focusChoice();
+      else {
+        focusOnOpen.current = true;
+        onOpenChangeRef.current(true);
+      }
       return;
     }
-    if (openTimer.current !== null) return;
+    if (open || openTimer.current !== null) return;
     openTimer.current = window.setTimeout(() => {
       openTimer.current = null;
+      focusOnOpen.current = false;
       onOpenChangeRef.current(true);
     }, 90);
   };
@@ -122,97 +135,91 @@ export function AudioDeviceCard({
     cancelOpen();
   }, []);
 
-  useLayoutEffect(() => {
-    if (!open || !popoverRef.current) return;
-    const rect = popoverRef.current.getBoundingClientRect();
-    const spaceRight = window.innerWidth - rect.right;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    if (spaceRight >= 296) setPlace('right');
-    else if (spaceBelow >= 200) setPlace('below');
-    else setPlace('above');
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDocClick = (event: MouseEvent) => {
-      if (!popoverRef.current?.contains(event.target as Node)) onOpenChangeRef.current(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onOpenChangeRef.current(false);
-    };
-    document.addEventListener('mousedown', onDocClick);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDocClick);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
-
   return (
-    <div className="w-full max-w-[320px] rounded-2xl border border-af-border bg-af-elevated">
+    <div className="w-full max-w-[320px] rounded-2xl border border-af-border-strong bg-af-elevated">
       {!hideDevice && (
-      <div
-        ref={popoverRef}
-        className="relative"
-        onMouseEnter={() => revealMenu(false)}
-        onMouseLeave={(event) => {
-          const next = event.relatedTarget;
-          if (next instanceof Node && popoverRef.current?.contains(next)) return;
-          scheduleClose();
-        }}
-      >
-      <div className="overflow-hidden rounded-t-[15px]">
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => revealMenu(true)}
-        onFocus={() => revealMenu(true)}
-        className="flex w-full cursor-pointer items-center gap-3 px-3.5 py-3 text-left transition-colors duration-150 hover:bg-[var(--af-hover)] disabled:cursor-default disabled:hover:bg-transparent"
-      >
-        <span className="min-w-0 flex-1">
-          <span className="block text-[12px] font-medium text-[var(--af-text-3)]">{label}</span>
-          <span className="mt-0.5 line-clamp-2 text-[13px] leading-snug text-[var(--af-text)]">{deviceName}</span>
-        </span>
-        <ChevronRight size={16} className="shrink-0 text-[var(--af-text-3)]" />
-      </button>
-      </div>
-
-      {open && !disabled && (
-        <div
-          role="dialog"
-          aria-label={`${label} devices`}
-          onMouseEnter={cancelClose}
-          className={`absolute z-50 ${
-            place === 'below'
-              ? 'left-0 top-full pt-2'
-              : place === 'above'
-                ? 'bottom-full left-0 pb-2'
-                : 'left-full top-0 pl-2'
-          }`}
-        >
-          <div className="w-[280px] overflow-hidden rounded-xl border border-[var(--af-border-strong)] bg-[var(--af-panel)] py-1 shadow-[var(--af-shadow-lg)]">
-          <div className="max-h-72 overflow-y-auto" role="radiogroup" aria-label={label}>
-            {devices.length === 0 && (
-              <p className="px-3 py-3 text-[13px] text-[var(--af-text-3)]">No devices found</p>
-            )}
-            {devices.map((device) => {
-              const value = toDeviceOptionValue(device);
-              const selected = selectedValue === value;
-              return (
-                <DeviceChoice
-                  key={value}
-                  name={device.name}
-                  selected={selected}
-                  onSelect={() => onSelect(value)}
-                  icon={<Icon size={14} className="shrink-0 text-[var(--af-text-3)]" />}
-                />
-              );
-            })}
-          </div>
-          </div>
-        </div>
-      )}
-      </div>
+        // A separate portal lets the list flip to the left or scroll without
+        // widening the volume panel or being clipped by its scroll container.
+        <Popover open={open && !disabled} onOpenChange={onOpenChange}>
+          <PopoverAnchor asChild>
+            <button
+              ref={trigger}
+              type="button"
+              disabled={disabled}
+              aria-expanded={open}
+              aria-haspopup="dialog"
+              onMouseEnter={() => revealMenu()}
+              onMouseLeave={scheduleClose}
+              onClick={() => revealMenu(true)}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowRight' && event.key !== 'ArrowDown') return;
+                event.preventDefault();
+                revealMenu(true);
+              }}
+              className="flex w-full items-center gap-3 rounded-t-[15px] px-3.5 py-3 text-left hover:bg-af-hover focus-visible:outline-offset-[-3px] disabled:cursor-default disabled:hover:bg-transparent aria-expanded:bg-af-hover"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block text-xs font-medium text-af-text-3">{label}</span>
+                <span className="mt-0.5 block text-[13px] font-medium text-af-text [overflow-wrap:anywhere]">{deviceName}</span>
+              </span>
+              {!disabled && <ChevronRight size={16} className="shrink-0 text-af-text-3" />}
+            </button>
+          </PopoverAnchor>
+          {open && !disabled && (
+            <PopoverContent
+              side="right"
+              align="start"
+              collisionPadding={12}
+              aria-label={`${label} devices`}
+              className="max-h-[min(18rem,var(--radix-popover-content-available-height))] w-[280px] max-w-[var(--radix-popover-content-available-width)] overflow-y-auto overscroll-contain p-1"
+              onMouseEnter={cancelClose}
+              onMouseLeave={scheduleClose}
+              onOpenAutoFocus={(event) => {
+                event.preventDefault();
+                if (focusOnOpen.current) focusChoice();
+              }}
+              onCloseAutoFocus={(event) => event.preventDefault()}
+              onEscapeKeyDown={() => trigger.current?.focus()}
+              onInteractOutside={(event) => {
+                if (trigger.current?.contains(event.target as Node)) event.preventDefault();
+              }}
+            >
+              <div ref={choices} role="radiogroup" aria-label={label}>
+                {devices.length === 0 && <p className="px-3 py-3 text-[13px] text-af-text-3">No devices found</p>}
+                {devices.map((device) => {
+                  const value = toDeviceOptionValue(device);
+                  const selected = selectedValue === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        trigger.current?.focus();
+                        onSelect(value);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                        event.preventDefault();
+                        const row = event.currentTarget;
+                        const next = event.key === 'ArrowUp'
+                          ? row.previousElementSibling ?? row.parentElement?.lastElementChild
+                          : row.nextElementSibling ?? row.parentElement?.firstElementChild;
+                        if (next instanceof HTMLButtonElement) next.focus();
+                      }}
+                      className="flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-af-hover focus-visible:outline-offset-[-2px] aria-checked:bg-af-accent/10 aria-checked:text-af-accent"
+                    >
+                      <Icon size={15} className="shrink-0 text-af-text-3" />
+                      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{device.name}</span>
+                      <span className={`h-4 w-4 shrink-0 rounded-full ${selected ? 'border-[5px] border-af-accent' : 'border border-af-text-3'}`} />
+                    </button>
+                  );
+                })}
+              </div>
+            </PopoverContent>
+          )}
+        </Popover>
       )}
 
       {source && (
@@ -224,8 +231,11 @@ export function AudioDeviceCard({
 
       {showVolume && (
         <div className="border-t border-[var(--af-border)] px-3.5 py-3">
-          <div className="mb-2 text-[12px] font-medium text-[var(--af-text-3)]">{volumeLabel}</div>
-          <SmoothGainSlider
+          <div className="mb-2 flex justify-between text-xs font-medium text-af-text-3">
+            {volumeLabel}
+            <span className="tabular-nums text-af-text">{gain.toFixed(1)}×</span>
+          </div>
+          <GainSlider
             value={gain}
             label={volumeLabel}
             disabled={disabled}
@@ -267,124 +277,7 @@ export function AudioDeviceCard({
   );
 }
 
-const NAME_GAP = 32;
-
-function textWidth(sample: HTMLElement, text: string) {
-  const cs = getComputedStyle(sample);
-  const probe = document.createElement('span');
-  probe.textContent = text;
-  probe.style.cssText = [
-    'position:fixed',
-    'left:-9999px',
-    'top:0',
-    'visibility:hidden',
-    'white-space:nowrap',
-    'width:auto',
-    'max-width:none',
-    `font:${cs.font}`,
-    `letter-spacing:${cs.letterSpacing}`,
-  ].join(';');
-  document.body.appendChild(probe);
-  const width = probe.getBoundingClientRect().width;
-  probe.remove();
-  return width;
-}
-
-function DeviceChoice({
-  name,
-  selected,
-  onSelect,
-  icon,
-}: {
-  name: string;
-  selected: boolean;
-  onSelect: () => void;
-  icon: React.ReactNode;
-}) {
-  const [hovered, setHovered] = useState(false);
-  return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={selected}
-      onClick={onSelect}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      className={`mx-1 flex h-11 w-[calc(100%-8px)] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left ${
-        selected ? 'bg-[var(--af-hover)]' : 'hover:bg-[var(--af-hover)]'
-      }`}
-    >
-      {icon}
-      <ScrollName text={name} active={hovered} />
-      <span
-        className={`h-4 w-4 shrink-0 rounded-full border-2 ${
-          selected ? 'border-[var(--af-accent)] bg-[var(--af-accent)]' : 'border-[var(--af-text-3)] bg-transparent'
-        }`}
-      />
-    </button>
-  );
-}
-
-function ScrollName({ text, active }: { text: string; active: boolean }) {
-  const outerRef = useRef<HTMLSpanElement>(null);
-  const textRef = useRef<HTMLSpanElement>(null);
-  const [distance, setDistance] = useState(0);
-
-  useLayoutEffect(() => {
-    const outer = outerRef.current;
-    const sample = textRef.current;
-    if (!outer || !sample) return;
-    const measure = () => {
-      const available = outer.clientWidth;
-      if (available <= 0) return;
-      const width = textWidth(sample, text);
-      setDistance(width - available > 1 ? width + NAME_GAP : 0);
-    };
-    measure();
-    const frame = requestAnimationFrame(measure);
-    return () => cancelAnimationFrame(frame);
-  }, [text]);
-
-  const reduceMotion = typeof window !== 'undefined'
-    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const scrolling = active && distance > 0 && !reduceMotion;
-  const duration = Math.max(1.5, distance / 52);
-
-  // One structure for both states, so the name never moves when scrolling
-  // starts: a block-level flex row (an inline box would sit on the text
-  // baseline and drop a few pixels) whose first copy stays put and only stops
-  // truncating, with a second copy after the gap while it scrolls.
-  return (
-    <span ref={outerRef} className="block h-5 min-w-0 flex-1 overflow-hidden">
-      <span
-        className={`flex h-5 items-center ${scrolling ? 'af-name-scroll w-max' : 'w-full'}`}
-        style={
-          scrolling
-            ? {
-                ['--af-shift' as string]: `${distance}px`,
-                animationDuration: `${duration}s`,
-                animationDelay: '40ms',
-              }
-            : undefined
-        }
-      >
-        <span
-          ref={textRef}
-          className={`whitespace-nowrap text-[13px] leading-5 text-[var(--af-text)] ${scrolling ? 'shrink-0' : 'min-w-0 truncate'}`}
-        >
-          {text}
-        </span>
-        {scrolling && (
-          <span aria-hidden className="shrink-0 whitespace-nowrap text-[13px] leading-5 text-[var(--af-text)]" style={{ paddingLeft: NAME_GAP }}>
-            {text}
-          </span>
-        )}
-      </span>
-    </span>
-  );
-}
-
-function SmoothGainSlider({
+function GainSlider({
   value,
   label,
   disabled,
@@ -398,36 +291,8 @@ function SmoothGainSlider({
   onCommit: (value: number) => void;
 }) {
   const trackRef = useRef<HTMLDivElement>(null);
-  const shownRef = useRef(value);
   const dragging = useRef(false);
-  const over = useRef(false);
-  const [shown, setShown] = useState(value);
-  const [tip, setTip] = useState(false);
-
-  useEffect(() => {
-    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduce) {
-      shownRef.current = value;
-      setShown(value);
-      return;
-    }
-    let frame = 0;
-    const tick = () => {
-      const delta = value - shownRef.current;
-      if (Math.abs(delta) < 0.003) {
-        shownRef.current = value;
-        setShown(value);
-        return;
-      }
-      shownRef.current += delta * 0.35;
-      setShown(shownRef.current);
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [value]);
-
-  const pct = ((shown - 0.5) / 2.5) * 100;
+  const pct = ((value - 0.5) / 2.5) * 100;
 
   const valueFromX = (clientX: number) => {
     const rect = trackRef.current?.getBoundingClientRect();
@@ -442,14 +307,13 @@ function SmoothGainSlider({
     onCommit(next);
   };
 
-  const showTip = (nextDragging: boolean) => setTip(over.current || nextDragging);
-
   return (
     <div
       ref={trackRef}
       role="slider"
       tabIndex={disabled ? -1 : 0}
       aria-label={label}
+      aria-disabled={disabled}
       aria-valuemin={0.5}
       aria-valuemax={3}
       aria-valuenow={value}
@@ -464,20 +328,9 @@ function SmoothGainSlider({
           nudge(-1);
         }
       }}
-      onPointerEnter={() => {
-        over.current = true;
-        showTip(dragging.current);
-      }}
-      onPointerLeave={() => {
-        over.current = false;
-        showTip(dragging.current);
-      }}
-      onFocus={() => setTip(true)}
-      onBlur={() => { if (!dragging.current) setTip(false); }}
       onPointerDown={(event) => {
-        if (disabled) return;
+        if (disabled || event.button !== 0) return;
         dragging.current = true;
-        setTip(true);
         event.currentTarget.setPointerCapture(event.pointerId);
         onLive(valueFromX(event.clientX));
       }}
@@ -491,22 +344,16 @@ function SmoothGainSlider({
         const next = valueFromX(event.clientX);
         onLive(next);
         onCommit(next);
-        showTip(false);
       }}
-      className={`relative flex h-5 items-center outline-none ${disabled ? 'cursor-default opacity-50' : 'cursor-pointer'}`}
+      onLostPointerCapture={() => { dragging.current = false; }}
+      className={`relative mx-1.5 flex h-5 touch-none items-center rounded-sm ${disabled ? 'cursor-default opacity-50' : 'cursor-pointer'}`}
     >
-      <span className="pointer-events-none absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-[var(--af-border)]" />
+      <span className="pointer-events-none absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-af-border-strong" />
       <span className="pointer-events-none absolute left-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-[var(--af-accent)]" style={{ width: `${pct}%` }} />
       <span
-        className="pointer-events-none absolute top-1/2 z-10 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full"
-        style={{ left: `${pct}%`, backgroundColor: '#ffffff', boxShadow: '0 0 0 1px rgba(0,0,0,0.28)' }}
-      >
-        {tip && (
-          <span className="absolute bottom-full left-1/2 z-20 mb-2.5 -translate-x-1/2 whitespace-nowrap rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground">
-            {label} {value.toFixed(1)}×
-          </span>
-        )}
-      </span>
+        className="pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-af-accent shadow-sm"
+        style={{ left: `${pct}%` }}
+      />
     </div>
   );
 }

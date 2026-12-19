@@ -4,7 +4,7 @@
  * The right-hand panel while recording: who is talking (and naming them),
  * notes typed during the call, and Ask AI about the call so far.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { NotebookPen, Sparkles, UserCheck, Users } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -66,33 +66,33 @@ function SpeakersTab({
           const you = speaker.isUser || isUserSpeaker(speaker.name);
           const share = total > 0 ? Math.round((speaker.segmentCount / total) * 100) : 0;
           return (
-            <li key={speaker.id} className="group/speaker relative">
+            <li key={speaker.id} className="group/speaker flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => onIdentify(speaker.name)}
-                className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-af-hover"
+                className="flex min-w-0 flex-1 items-center gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-af-hover"
               >
                 <span className={cn('h-2.5 w-2.5 shrink-0 rounded-full', speakerDot(speaker.name, speaker.colorIndex))} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px] font-medium text-af-text">{displaySpeaker(speaker.name, userName)}</span>
+                  <span className="block truncate text-sm font-medium text-af-text">{displaySpeaker(speaker.name, userName)}</span>
                   <span className="mt-1 flex items-center gap-2">
                     <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-af-border">
                       <span
-                        className="block h-full rounded-full bg-af-text-4 transition-[width] duration-500 ease-af"
-                        style={{ width: `${Math.max(4, share)}%` }}
+                        className={cn('block h-full origin-left rounded-full transition-transform duration-150 ease-af', speakerDot(speaker.name, speaker.colorIndex))}
+                        style={{ transform: `scaleX(${Math.max(4, share) / 100})` }}
                       />
                     </span>
-                    <span className="shrink-0 text-[11px] tabular-nums text-af-text-4">{share}%</span>
+                    <span className="w-9 shrink-0 text-right text-xs tabular-nums text-af-text-3">{share}%</span>
                   </span>
                 </span>
               </button>
-              {!you && (
+              {you ? <span className="w-8" /> : (
                 <Hint label="This is me">
                   <button
                     type="button"
                     onClick={() => onMarkMe(speaker.name)}
                     aria-label={`${speaker.name} is me`}
-                    className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg bg-af-panel text-af-text-3 opacity-0 shadow-sm ring-1 ring-af-border transition-[opacity,color] hover:text-af-accent focus-visible:opacity-100 group-hover/speaker:opacity-100"
+                    className="flex h-8 w-8 items-center justify-center rounded-md text-af-text-3 opacity-0 transition-[opacity,color,background-color] hover:bg-af-hover hover:text-af-accent focus-visible:opacity-100 group-hover/speaker:opacity-100"
                   >
                     <UserCheck className="h-3.5 w-3.5" />
                   </button>
@@ -102,14 +102,14 @@ function SpeakersTab({
           );
         })}
       </ul>
-      <p className="shrink-0 border-t border-af-border px-4 py-3 text-[11px] leading-relaxed text-af-text-4">
-        Click a speaker to name them from your contacts or add someone new. Names are saved as contacts when the recording ends.
+      <p className="shrink-0 border-t border-af-border px-4 py-3 text-xs leading-relaxed text-af-text-3">
+        Select a speaker to name them. New names are saved as contacts when recording ends.
       </p>
     </div>
   );
 }
 
-function NotesTab({ isStopping }: { isStopping: boolean }) {
+const NotesTab = memo(function NotesTab({ isStopping }: { isStopping: boolean }) {
   // Read once: the editor owns the content after that.
   const [initial] = useState(() => readLiveNotes());
   useEffect(() => flushLiveNotes, []);
@@ -125,7 +125,7 @@ function NotesTab({ isStopping }: { isStopping: boolean }) {
       />
     </div>
   );
-}
+});
 
 export function LivePanel({
   tab,
@@ -181,7 +181,7 @@ export function LivePanel({
   return (
     <Tabs value={tab} onValueChange={(value) => onTabChange(value as LivePanelTab)} className="flex h-full min-h-0 flex-col">
       <div className="shrink-0 border-b border-af-border px-3 py-2.5">
-        <TabsList className="grid w-full grid-cols-3">
+        <TabsList aria-label="Live meeting tools" className="grid w-full grid-cols-[1.3fr_1fr_1fr] [&>button]:px-1">
           <TabsTrigger value="speakers">
             <Users />
             Speakers

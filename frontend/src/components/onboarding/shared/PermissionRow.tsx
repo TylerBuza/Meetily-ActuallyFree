@@ -20,7 +20,7 @@ export function PermissionRow({ icon, title, description, status, isPending = fa
     <div
       className={cn(
         'flex items-center justify-between rounded-2xl border px-6 py-5',
-        'transition-all duration-200',
+        'transition-colors duration-150',
         isAuthorized ? 'border-af-border-strong bg-af-panel-2' : isDenied ? 'border-af-danger/35 bg-af-danger/10' : 'bg-af-panel border-af-border'
       )}
     >

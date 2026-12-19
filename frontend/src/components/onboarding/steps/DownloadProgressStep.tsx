@@ -8,7 +8,7 @@ import { OnboardingContainer } from '../OnboardingContainer';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { OptionalModelDownloads } from '@/components/OptionalModelDownloads';
 import { toast } from 'sonner';
-import { motion, AnimatePresence } from 'framer-motion';
+import { Progress } from '@/components/ui/progress';
 import { getSummaryModelSizeLabel, getSummaryModelSizeMb } from '@/lib/onboarding-summary-model';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
@@ -34,10 +34,7 @@ export function DownloadProgressStep() {
     summaryModelDownloaded,
     setSummaryModelDownloaded,
     startBackgroundDownloads,
-    completeOnboarding,
   } = useOnboarding();
-
-  const [isMac, setIsMac] = useState(false);
 
   const [parakeetState, setParakeetState] = useState<DownloadState>({
     status: parakeetDownloaded ? 'completed' : 'waiting',
@@ -55,7 +52,6 @@ export function DownloadProgressStep() {
     speedMbps: 0,
   });
 
-  const [isCompleting, setIsCompleting] = useState(false);
   const parakeetDownloadStartedRef = useRef(false);
   const summaryDownloadStartedRef = useRef(false);
   const retryingRef = useRef(false);
@@ -152,20 +148,6 @@ export function DownloadProgressStep() {
       }, 2000);
     }
   };
-
-  // Detect platform on mount
-  useEffect(() => {
-    const checkPlatform = async () => {
-      try {
-        const { platform } = await import('@tauri-apps/plugin-os');
-        setIsMac(platform() === 'macos');
-      } catch (e) {
-        setIsMac(navigator.userAgent.includes('Mac'));
-      }
-    };
-
-    checkPlatform();
-  }, []);
 
   // Start the required transcription model immediately; summary readiness must not block it.
   useEffect(() => {
@@ -338,56 +320,41 @@ export function DownloadProgressStep() {
     }
   };
 
-  const handleContinue = () => {
-    // Check if downloads are complete for toast notification
-    const downloadsComplete = parakeetState.status === 'completed' &&
-      summaryState.status === 'completed';
-
-    // Show toast if downloads still in progress
-    if (!downloadsComplete) {
-      toast.info('Downloads will continue in the background', {
-        description: 'You can start using the app. Recording will be available once speech recognition is ready.',
-        duration: 5000,
-      });
-    }
-
-    // Continue to Your Name → Audio Test (all platforms). Downloads keep going
-    // in the background if still running.
-    goNext();
-  };
-
   const renderDownloadCard = (
-    step: number,
     title: string,
     modelName: string,
     icon: React.ReactNode,
     state: DownloadState,
     modelSize: string,
+    retry: () => void,
     sizeUnit = 'MB'
   ) => (
-    <div className="bg-af-panel rounded-xl border border-af-border p-5">
-      <div className="flex items-center justify-between mb-4">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-full bg-af-panel-2 flex items-center justify-center">
+    <div className="space-y-3 rounded-xl border border-af-border bg-af-panel p-4">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-af-panel-2">
             {icon}
           </div>
-              <div>
-                <h3 className="font-medium text-af-text">Step {step}: {title}</h3>
-                <p className="mt-0.5 text-xs font-medium text-af-accent">{modelName}</p>
-                <p className="text-sm text-af-text-3">{modelSize}</p>
+          <div className="min-w-0">
+            <h3 className="font-medium text-af-text">{title}</h3>
+            <p className="mt-1 text-xs font-medium text-af-accent [overflow-wrap:anywhere]">
+              {modelName} <span className="whitespace-nowrap text-af-text-3">· {modelSize}</span>
+            </p>
           </div>
         </div>
-        <div>
+        <div className="flex min-h-8 shrink-0 items-center">
           {state.status === 'waiting' && (
-            <span className="text-sm text-af-text-3">
-              {step === 2 ? 'Waiting for Step 1' : 'Waiting...'}
+            <span className="text-xs text-af-text-3">
+              Waiting…
             </span>
           )}
           {state.status === 'downloading' && (
-            <Spinner className="w-5 h-5 text-af-text-2" />
+            <span className="grid h-8 w-8 place-items-center">
+              <Spinner className="h-5 w-5 text-af-text-2" />
+            </span>
           )}
           {state.status === 'completed' && (
-            <div className="w-6 h-6 rounded-full bg-af-success/10 flex items-center justify-center">
+            <div className="flex h-6 w-6 items-center justify-center rounded-full bg-af-success/10" role="img" aria-label="Downloaded">
               <Check className="w-4 h-4 text-af-success" />
             </div>
           )}
@@ -400,13 +367,8 @@ export function DownloadProgressStep() {
       {/* Progress Bar */}
       {state.status === 'downloading' && (
         <div className="space-y-2">
-          <div className="w-full h-2 bg-af-hover rounded-full overflow-hidden">
-            <div
-              className="h-full bg-af-panel-2 rounded-full transition-all duration-300"
-              style={{ width: `${state.progress}%` }}
-            />
-          </div>
-          <div className="flex items-center justify-between text-sm">
+          <Progress aria-label={`Downloading ${title}`} value={state.progress} className="h-2" />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
             <span className="text-af-text-2">
               {state.downloadedMb.toFixed(1)} {sizeUnit} / {state.totalMb.toFixed(1)} {sizeUnit}
             </span>
@@ -427,19 +389,10 @@ export function DownloadProgressStep() {
       {state.status === 'error' && state.error && (
         <div className="mt-2 p-3 bg-af-danger/10 border border-af-danger/35 rounded-md">
           <p className="text-sm text-af-danger font-medium">Download Error</p>
-          <p className="text-xs text-af-danger mt-1">{state.error}</p>
-          {(title === 'Transcription Engine' || title === 'Summary Engine') && (
-            <button
-              onClick={title === 'Transcription Engine' ? handleRetryDownload : handleRetrySummaryDownload}
-              className="mt-3 w-full h-9 px-4 bg-af-elevated hover:bg-af-elevated text-white text-sm font-medium rounded-md transition-colors flex items-center justify-center gap-2"
-            >
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                      d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-              </svg>
-              Try Again
-            </button>
-          )}
+          <p className="mt-1 text-xs text-af-danger [overflow-wrap:anywhere]">{state.error}</p>
+          <Button onClick={retry} className="mt-3 w-full" aria-label={`Retry ${title} download`}>
+            Try again
+          </Button>
         </div>
       )}
     </div>
@@ -450,67 +403,46 @@ export function DownloadProgressStep() {
       title="Getting things ready"
       description="Finish setup while models download in the background. Recording becomes available when the transcription engine is ready."
       step={3}
-      totalSteps={isMac ? 4 : 3}
     >
-      <div className="flex flex-col items-center space-y-6">
+      <div className="flex flex-col items-center space-y-4">
         {/* Download Cards */}
         <div className="w-full max-w-lg space-y-4">
           {renderDownloadCard(
-            1,
-            'Transcription Engine',
+            'Transcription model',
             PARAKEET_MODEL,
             <Mic className="w-5 h-5 text-af-text-2" />,
             parakeetState,
-            '~670 MB'
+            '~670 MB',
+            handleRetryDownload
           )}
 
           {renderDownloadCard(
-            2,
-            'Summary Engine',
+            'Summary model',
             selectedSummaryModel || recommendedSummaryModel || 'Selecting recommended model...',
             <Sparkles className="w-5 h-5 text-af-text-2" />,
             summaryState,
             getSummaryModelSizeLabel(selectedSummaryModel || recommendedSummaryModel),
+            handleRetrySummaryDownload,
             'MiB'
           )}
           <OptionalModelDownloads activeOnly />
         </div>
 
         {/* Info Message - Only show when Parakeet is downloaded */}
-        <AnimatePresence>
-          {parakeetDownloaded && !summaryModelDownloaded && (
-            <motion.div
-              initial={{ opacity: 0, y: -10 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
-              transition={{ duration: 0.3, ease: 'easeOut' }}
-              className="w-full max-w-lg bg-af-panel-2 rounded-lg p-4 text-sm text-af-text"
-            >
-              <div className="flex items-start gap-3">
-                <Download className="w-5 h-5 text-af-text-2 flex-shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-medium">You can continue while this finishes</p>
-                  <p className="text-af-text-2 mt-1">
-                    Download will continue in the background.
-                  </p>
-                </div>
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {parakeetDownloaded && !summaryModelDownloaded && (
+          <p role="status" className="flex w-full max-w-lg items-center gap-3 rounded-lg bg-af-success/10 p-4 text-sm text-af-success">
+            <Download className="h-4 w-4 shrink-0" />
+            You can continue while the summary model downloads.
+          </p>
+        )}
 
         {/* Continue Button */}
         <div className="w-full max-w-xs">
           <Button
-            onClick={handleContinue}
-            disabled={isCompleting}
-            className="w-full h-11 bg-af-elevated hover:bg-af-elevated text-white disabled:opacity-50 disabled:cursor-not-allowed"
+            onClick={goNext}
+            className="h-11 w-full"
           >
-            {isCompleting ? (
-              <Spinner className="w-4 h-4 mr-2 " />
-            ) : (
-              'Continue — downloads run in background'
-            )}
+            Continue
           </Button>
         </div>
       </div>

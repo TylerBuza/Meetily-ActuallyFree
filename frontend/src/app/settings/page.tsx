@@ -13,6 +13,7 @@ import { cn } from '@/lib/utils';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { Button } from '@/components/ui/button';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { RecordingSettings } from '@/components/RecordingSettings';
 import { TranscriptSettings } from '@/components/TranscriptSettings';
@@ -78,7 +79,10 @@ function SettingsInner() {
   const pathname = usePathname();
   const params = useSearchParams();
   const { transcriptModelConfig, setTranscriptModelConfig } = useConfig();
-  const [active, setActive] = useState<SectionId>('general');
+  const [active, setActive] = useState<SectionId>(() => {
+    const requested = params.get('section');
+    return isSection(requested) ? requested : 'general';
+  });
 
   useEffect(() => {
     const requested = params.get('section');
@@ -115,10 +119,18 @@ function SettingsInner() {
   const section = SECTIONS.find((entry) => entry.id === active) ?? SECTIONS[0];
 
   return (
-    <div className="flex h-full min-h-0 bg-af-panel">
-      <nav aria-label="Settings sections" className="w-60 shrink-0 overflow-y-auto border-r border-af-border px-3 pb-6 pt-8">
-        <h1 className="px-3 text-lg font-semibold tracking-tight text-af-text">Settings</h1>
-        <ul className="mt-4 space-y-0.5">
+    <div className="flex h-full min-h-0 flex-col bg-af-panel pane-lg:flex-row">
+      <nav aria-label="Settings sections" className="flex shrink-0 items-center justify-between gap-4 border-b border-af-border px-5 py-3 pane-lg:block pane-lg:w-56 pane-lg:overflow-y-auto pane-lg:border-b-0 pane-lg:border-r pane-lg:px-3 pane-lg:py-6">
+        <h1 className="text-lg font-semibold tracking-tight text-af-text pane-lg:px-3">Settings</h1>
+        <div className="w-52 pane-lg:hidden">
+          <Select value={active} onValueChange={(id) => { if (isSection(id)) choose(id); }}>
+            <SelectTrigger aria-label="Settings section"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {SECTIONS.map(({ id, label }) => <SelectItem key={id} value={id}>{label}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
+        <ul className="mt-4 hidden space-y-1 pane-lg:block">
           {SECTIONS.map(({ id, label, hint, icon: Icon }) => {
             const selected = id === active;
             return (
@@ -128,14 +140,14 @@ function SettingsInner() {
                   onClick={() => choose(id)}
                   aria-current={selected ? 'page' : undefined}
                   className={cn(
-                    'group/nav flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-[background-color,color] duration-150',
-                    selected ? 'bg-af-active text-af-text' : 'text-af-text-2 hover:bg-af-hover hover:text-af-text',
+                    'group/nav flex w-full items-start gap-2.5 rounded-lg px-3 py-2.5 text-left',
+                    selected ? 'bg-af-accent/[0.13] text-af-accent' : 'text-af-text-2 hover:bg-af-hover hover:text-af-text',
                   )}
                 >
-                  <Icon className={cn('h-4 w-4 shrink-0 transition-colors', selected ? 'text-af-accent' : 'text-af-text-3 group-hover/nav:text-af-text-2')} />
+                  <Icon className={cn('mt-0.5 h-4 w-4 shrink-0', selected ? 'text-af-accent' : 'text-af-text-3 group-hover/nav:text-af-text-2')} />
                   <span className="min-w-0">
-                    <span className="block truncate text-[13px] font-medium">{label}</span>
-                    <span className="block truncate text-[11px] text-af-text-4">{hint}</span>
+                    <span className="block text-[13px] font-semibold">{label}</span>
+                    <span className="mt-0.5 block text-[11px] leading-4 text-af-text-3">{hint}</span>
                   </span>
                 </button>
               </li>
@@ -144,11 +156,11 @@ function SettingsInner() {
         </ul>
       </nav>
 
-      <main className="min-w-0 flex-1 overflow-y-auto">
-        <div key={section.id} className="mx-auto w-full max-w-3xl px-8 pb-24 pt-10 animate-af-rise">
-          <header className="mb-6">
-            <h2 className="text-xl font-semibold tracking-tight text-af-text">{section.label}</h2>
-            <p className="mt-1 text-sm text-af-text-3">{section.description}</p>
+      <section key={section.id} aria-labelledby="settings-section" className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-3xl px-5 pb-12 pt-4 pane-lg:px-8 pane-lg:pt-6">
+          <header className="mb-4 pane-lg:mb-6">
+            <h2 id="settings-section" className="sr-only text-2xl font-semibold tracking-tight text-af-text pane-lg:not-sr-only">{section.label}</h2>
+            <p className="text-sm text-af-text-3 pane-lg:mt-1">{section.description}</p>
           </header>
           <div className="af-settings space-y-5">
             {active === 'general' && <PreferenceSettings />}
@@ -176,7 +188,7 @@ function SettingsInner() {
             {active === 'about' && <AboutSettings />}
           </div>
         </div>
-      </main>
+      </section>
     </div>
   );
 }

@@ -25,7 +25,6 @@ export function SetupOverviewStep() {
   const { jobs, startDownload } = useOptionalModelDownloads();
   const [installWhisper, setInstallWhisper] = useState(false);
   const [installNemotron, setInstallNemotron] = useState(false);
-  const [isMac, setIsMac] = useState(false);
   const [whisperBackend, setWhisperBackend] = useState<WhisperBackend | null | undefined>();
   const [cudaStatus, setCudaStatus] = useState<CudaReconfigurationStatus | null>(null);
   const [checkingAcceleration, setCheckingAcceleration] = useState(false);
@@ -49,15 +48,6 @@ export function SetupOverviewStep() {
   };
 
   useEffect(() => {
-    const checkPlatform = async () => {
-      try {
-        const { platform } = await import('@tauri-apps/plugin-os');
-        setIsMac(platform() === 'macos');
-      } catch (e) {
-        setIsMac(navigator.userAgent.includes('Mac'));
-      }
-    };
-    checkPlatform();
     void checkAcceleration();
   }, []);
 
@@ -65,12 +55,12 @@ export function SetupOverviewStep() {
     {
       number: 1,
       type: 'transcription',
-      title: 'Download Transcription Engine',
+      title: 'Transcription model',
     },
     {
       number: 2,
       type: 'summarization',
-      title: 'Download Summarization Engine',
+      title: 'Summary model',
     },
   ];
 
@@ -119,30 +109,30 @@ export function SetupOverviewStep() {
 
   return (
     <OnboardingContainer
-      title="Setup Overview"
-      description="Meetily requires that you download the Transcription & Summarization AI models for the software to work."
+      title="Setup overview"
+      description="Meetily downloads two models to transcribe and summarize meetings on your device."
       step={2}
-      totalSteps={isMac ? 4 : 3}
     >
-      <div className="flex flex-col items-center space-y-10">
+      <div className="flex flex-col items-center space-y-4">
         {/* Steps Card */}
-        <div className="w-full max-w-md bg-af-panel rounded-lg border border-af-border p-4">
-          <div className="space-y-4">
+        <div className="w-full max-w-lg rounded-xl border border-af-border bg-af-panel p-4">
+          <div className="space-y-2">
             {steps.map((step) => {
               return (
                 <div
                   key={step.number}
-                  className="flex items-start gap-4 p-1"
+                  className="flex items-center gap-3"
                 >
-                  <div className="flex-1 ml-1">
-                    <h3 className="font-medium text-af-text flex items-center gap-2">
-                        Step {step.number} :  {step.title}
+                  <span className="grid h-6 w-6 place-items-center rounded-full bg-af-accent/10 text-xs font-semibold text-af-accent">{step.number}</span>
+                  <div className="flex-1">
+                    <h3 className="flex items-center gap-2 text-sm font-medium text-af-text">
+                        {step.title}
 
                         {step.type === 'summarization' && (
                             <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
-                                <button className="text-af-text-4 hover:text-af-text-2">
+                                <button type="button" aria-label="Other summary providers" className="rounded-sm text-af-text-4 hover:text-af-text-2">
                                     <Info className="w-4 h-4" />
                                 </button>
                                 </TooltipTrigger>
@@ -161,7 +151,7 @@ export function SetupOverviewStep() {
           </div>
         </div>
 
-        <div className="w-full max-w-md rounded-lg border border-af-border bg-af-panel p-4">
+        <div className="w-full max-w-lg rounded-xl border border-af-border bg-af-panel p-4">
           <div className="flex items-start gap-3">
             <div className="rounded-full bg-af-accent/10 p-2 text-af-accent">
               {whisperBackend === 'CPU' ? <Cpu className="h-4 w-4" /> : <Zap className="h-4 w-4" />}
@@ -181,7 +171,7 @@ export function SetupOverviewStep() {
         {showCudaNotice && (
           <div
             role="status"
-            className="w-full max-w-md rounded-lg border border-af-warning/35 bg-af-warning/10 p-4 text-af-text"
+            className="w-full max-w-lg rounded-xl border border-af-warning/35 bg-af-warning/10 p-4 text-af-text"
           >
             <div className="flex items-start gap-3">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-af-warning" />
@@ -229,7 +219,7 @@ export function SetupOverviewStep() {
           </div>
         )}
 
-        <div className="w-full max-w-md space-y-3 rounded-lg border border-af-border bg-af-panel p-4 text-af-text">
+        <div className="w-full max-w-lg space-y-3 rounded-xl border border-af-border bg-af-panel p-4 text-af-text">
           <h3 className="text-sm font-medium">Optional upgrades</h3>
           <label className="flex cursor-pointer items-start gap-3 text-sm">
             <Checkbox checked={installWhisper} onCheckedChange={checked => setInstallWhisper(checked === true)} className="mt-0.5" />
@@ -250,7 +240,7 @@ export function SetupOverviewStep() {
         <div className="w-full max-w-xs space-y-4">
           <Button
             onClick={handleContinue}
-            className="w-full h-11 bg-af-elevated hover:bg-af-elevated text-white"
+            className="h-11 w-full"
           >
             Let's Go
           </Button>

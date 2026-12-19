@@ -7,26 +7,21 @@
  *
  * `/meetings?person=<id>` opens it filtered to one contact.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  ArrowUpRight,
-  Check,
   Download,
   FileAudio,
   FolderInput,
-  Layers,
   Library,
-  MoreHorizontal,
-  Pencil,
-  Plus,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useSidebar, type CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
+import { useMeetingList, type MeetingListActions } from '@/hooks/useMeetingList';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { Avatar } from '@/components/ui/avatar';
@@ -37,23 +32,13 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { EmptyState, PageHeader } from '@/components/ui/surface';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import { createGroupFromPicker, GroupChip, GroupDot, groupOptions } from '@/components/groups/GroupBits';
-import { openGroupEditor } from '@/components/groups/GroupEditor';
 import { ExportMeetingsDialog } from '@/components/meetings/ExportMeetingsDialog';
-import { dateSection, formatDuration, parseDate } from '@/lib/dates';
+import { MeetingRowMenu, MeetingRowTitle } from '@/components/meetings/MeetingRowControls';
+import { dateSection, formatDuration, formatMeetingDateTime, parseDate } from '@/lib/dates';
 import { displayTitle } from '@/lib/meeting-titles';
-import { deleteMeetings, moveMeetingsToGroup, renameMeeting } from '@/lib/meeting-actions';
-import { onWorkspaceChange } from '@/lib/workspace-api';
+import { deleteMeetings, moveMeetingsToGroup } from '@/lib/meeting-actions';
+import { onWorkspaceChange, type GroupSummary } from '@/lib/workspace-api';
 import type { PersonProfile } from '@/types';
 
 type Sort = 'newest' | 'oldest' | 'longest';
@@ -73,7 +58,7 @@ function totalDuration(meetings: CurrentMeeting[]): string {
 
 export default function MeetingsPage() {
   const router = useRouter();
-  const { meetings, setCurrentMeeting, currentMeeting } = useSidebar();
+  const { meetings, meetingsStatus, refetchMeetings } = useSidebar();
   const { groups, groupById, people } = useWorkspace();
   const { openImportDialog } = useImportDialog();
 
@@ -84,10 +69,6 @@ export default function MeetingsPage() {
   const [personMeetings, setPersonMeetings] = useState<Set<string> | null>(null);
   const [range, setRange] = useState<Range>('any');
   const [sort, setSort] = useState<Sort>('newest');
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [anchor, setAnchor] = useState<string | null>(null);
-  const [renaming, setRenaming] = useState<string | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
   const [exportIds, setExportIds] = useState<string[] | null>(null);
   const [moveOpen, setMoveOpen] = useState(false);
 
@@ -175,59 +156,16 @@ export default function MeetingsPage() {
     for (const meeting of filtered) {
       const date = parseDate(meeting.created_at);
       const title = date ? dateSection(date, now) : 'Undated';
-      map.set(title, [...(map.get(title) ?? []), meeting]);
+      const entries = map.get(title);
+      if (entries) entries.push(meeting);
+      else map.set(title, [meeting]);
     }
     return [...map.entries()].map(([title, items]) => ({ title, meetings: items }));
   }, [filtered, sort]);
 
   const orderedIds = useMemo(() => filtered.map((meeting) => meeting.id), [filtered]);
-  const selecting = selected.size > 0;
+  const { actions, selected, setSelected, selecting, renaming, pendingDelete, setPendingDelete } = useMeetingList(orderedIds);
   const filtersActive = query.trim() !== '' || groupFilter !== ALL_GROUPS || personFilter !== null || range !== 'any';
-
-  // Keep only selections that still exist in the library.
-  useEffect(() => {
-    const alive = new Set(meetings.map((meeting) => meeting.id));
-    setSelected((current) => {
-      const next = new Set([...current].filter((id) => alive.has(id)));
-      return next.size === current.size ? current : next;
-    });
-  }, [meetings]);
-
-  useEffect(() => {
-    if (!selecting) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSelected(new Set());
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [selecting]);
-
-  const toggle = useCallback(
-    (id: string, range: boolean) => {
-      setSelected((current) => {
-        const next = new Set(current);
-        if (range && anchor) {
-          const from = orderedIds.indexOf(anchor);
-          const to = orderedIds.indexOf(id);
-          if (from !== -1 && to !== -1) {
-            const [lo, hi] = from < to ? [from, to] : [to, from];
-            for (let index = lo; index <= hi; index++) next.add(orderedIds[index]);
-            return next;
-          }
-        }
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
-        return next;
-      });
-      setAnchor(id);
-    },
-    [anchor, orderedIds],
-  );
-
-  const open = (meeting: CurrentMeeting) => {
-    setCurrentMeeting({ id: meeting.id, title: meeting.title });
-    router.push(`/meeting-details?id=${encodeURIComponent(meeting.id)}`);
-  };
 
   const clearFilters = () => {
     setQuery('');
@@ -236,10 +174,13 @@ export default function MeetingsPage() {
     setRange('any');
   };
 
-  const exportList = (ids: string[]) =>
-    meetings
-      .filter((meeting) => ids.includes(meeting.id))
+  const exportList = useMemo(() => {
+    if (!exportIds) return [];
+    const selectedIds = new Set(exportIds);
+    return meetings
+      .filter((meeting) => selectedIds.has(meeting.id))
       .map((meeting) => ({ ...meeting, groupName: groupById(meeting.group_id)?.name ?? null }));
+  }, [meetings, exportIds, groupById]);
 
   const summaryLine = [
     `${meetings.length} meeting${meetings.length === 1 ? '' : 's'}`,
@@ -250,11 +191,11 @@ export default function MeetingsPage() {
     .join(' · ');
 
   return (
-    <div className="h-full overflow-y-auto bg-af-panel">
-      <div className="mx-auto w-full max-w-5xl px-8 pb-32 pt-10 animate-af-rise">
+    <div className="h-full overflow-y-auto scroll-pb-24 bg-af-panel">
+      <div className="mx-auto w-full max-w-5xl px-5 pb-32 pt-5 pane-md:px-8 pane-md:pt-7">
         <PageHeader
           title="All meetings"
-          description={summaryLine}
+          description={meetingsStatus === 'ready' ? summaryLine : '\u00a0'}
           actions={
             <Button variant="secondary" size="sm" onClick={() => openImportDialog()}>
               <FileAudio />
@@ -263,8 +204,8 @@ export default function MeetingsPage() {
           }
         />
 
-        <div className="mt-6 flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[14rem] flex-1">
+        <div className="mt-5 grid grid-cols-2 items-center gap-2 pane-md:grid-cols-4 pane-lg:grid-cols-[minmax(0,1.6fr)_repeat(2,minmax(0,1fr))_repeat(2,8.5rem)]">
+          <div className="relative col-span-full min-w-0 pane-lg:col-auto">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-af-text-4" />
             <Input
               value={query}
@@ -275,7 +216,7 @@ export default function MeetingsPage() {
             />
           </div>
           <Select value={groupFilter} onValueChange={setGroupFilter}>
-            <SelectTrigger className="w-44" aria-label="Group">
+            <SelectTrigger aria-label="Group">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -299,11 +240,11 @@ export default function MeetingsPage() {
             clearLabel="Anyone"
             searchPlaceholder="Find a contact"
             emptyText="No contacts with meetings yet"
-            triggerClassName="w-44 text-af-text"
+            triggerClassName="w-full text-af-text"
             aria-label="Contact"
           />
           <Select value={range} onValueChange={(value) => setRange(value as Range)}>
-            <SelectTrigger className="w-36" aria-label="Date range">
+            <SelectTrigger aria-label="Date range">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -314,7 +255,7 @@ export default function MeetingsPage() {
             </SelectContent>
           </Select>
           <Select value={sort} onValueChange={(value) => setSort(value as Sort)}>
-            <SelectTrigger className="w-36" aria-label="Sort">
+            <SelectTrigger aria-label="Sort">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -326,7 +267,19 @@ export default function MeetingsPage() {
         </div>
 
         <div className="mt-5">
-          {meetings.length === 0 ? (
+          {meetingsStatus === 'error' ? (
+            <EmptyState
+              icon={<Library />}
+              title="Couldn’t load meetings"
+              action={<Button variant="secondary" onClick={refetchMeetings}>Retry</Button>}
+            />
+          ) : meetingsStatus === 'loading' || personLoading ? (
+            <div className="space-y-2" aria-busy="true" aria-label="Loading meetings">
+              <div className="af-skeleton h-12 rounded-xl" />
+              <div className="af-skeleton h-12 rounded-xl" />
+              <div className="af-skeleton h-12 rounded-xl" />
+            </div>
+          ) : meetings.length === 0 ? (
             <EmptyState
               icon={<Library />}
               title="No meetings yet"
@@ -340,12 +293,6 @@ export default function MeetingsPage() {
                 </div>
               }
             />
-          ) : personLoading ? (
-            <div className="space-y-2" aria-busy="true">
-              <div className="af-skeleton h-12 rounded-xl" />
-              <div className="af-skeleton h-12 rounded-xl" />
-              <div className="af-skeleton h-12 rounded-xl" />
-            </div>
           ) : filtered.length === 0 ? (
             <EmptyState
               icon={<Search />}
@@ -359,7 +306,7 @@ export default function MeetingsPage() {
             />
           ) : (
             <>
-              <div className="flex items-center gap-3 px-3 pb-1 text-[11px] font-medium text-af-text-4">
+              <div className="flex items-center gap-3 px-3 pb-1 text-xs font-medium text-af-text-3">
                 <Checkbox
                   checked={selected.size > 0 && orderedIds.every((id) => selected.has(id)) ? true : selected.size > 0 ? 'indeterminate' : false}
                   onCheckedChange={(checked) => setSelected(checked === true ? new Set(orderedIds) : new Set())}
@@ -374,33 +321,22 @@ export default function MeetingsPage() {
                   </button>
                 )}
               </div>
-              {sections.map((section, sectionIndex) => (
+              {sections.map((section) => (
                 <section key={section.title} className="mt-3 first:mt-1">
-                  <h2 className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-[0.08em] text-af-text-4">
+                  <h2 className="px-3 pb-1.5 text-xs font-semibold text-af-text-2">
                     {section.title}
-                    <span className="ml-2 font-normal normal-case tracking-normal tabular-nums">{section.meetings.length}</span>
+                    <span className="ml-2 font-normal tabular-nums text-af-text-4">{section.meetings.length}</span>
                   </h2>
-                  <ul className="af-appear overflow-hidden rounded-xl border border-af-border bg-af-panel-2/40" style={{ '--af-i': sectionIndex } as React.CSSProperties}>
+                  <ul className="overflow-hidden rounded-xl border border-af-border bg-af-panel-2/50">
                     {section.meetings.map((meeting) => (
                       <LibraryRow
                         key={meeting.id}
                         meeting={meeting}
+                        group={groupById(meeting.group_id)}
                         selected={selected.has(meeting.id)}
-                        selecting={selecting}
                         renaming={renaming === meeting.id}
-                        onToggle={(rangeSelect) => toggle(meeting.id, rangeSelect)}
-                        onOpen={() => open(meeting)}
-                        onRenameStart={() => setRenaming(meeting.id)}
-                        onRenameEnd={async (title) => {
-                          setRenaming(null);
-                          if (title !== null && title.trim() && title.trim() !== meeting.title) {
-                            const ok = await renameMeeting(meeting.id, title);
-                            if (ok && currentMeeting?.id === meeting.id) setCurrentMeeting({ id: meeting.id, title: title.trim() });
-                          }
-                        }}
-                        onMove={(groupId, name) => moveMeetingsToGroup([meeting.id], groupId, name)}
-                        onExport={() => setExportIds([meeting.id])}
-                        onDelete={() => setPendingDelete([meeting.id])}
+                        actions={actions}
+                        onExport={setExportIds}
                       />
                     ))}
                   </ul>
@@ -413,7 +349,7 @@ export default function MeetingsPage() {
 
       {selecting && (
         <div className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center" style={{ paddingLeft: 'var(--af-sidebar-width, 16rem)' }}>
-          <div className="pointer-events-auto flex animate-af-rise items-center gap-1.5 rounded-2xl border border-af-border-strong bg-af-elevated/95 p-1.5 pl-4 shadow-2xl backdrop-blur-xl">
+          <div className="pointer-events-auto flex animate-af-rise items-center gap-1.5 rounded-2xl border border-af-border-strong bg-af-elevated p-1.5 pl-4 shadow-lg">
             <span className="mr-2 text-[13px] font-medium tabular-nums text-af-text">{selected.size} selected</span>
             <Combobox
               value={null}
@@ -430,9 +366,9 @@ export default function MeetingsPage() {
               createLabel={(name) => `Create group “${name}”`}
               side="top"
               trigger={
-                <Button variant="secondary" size="sm">
+                <Button variant="secondary" size="sm" aria-label="Move to group">
                   <FolderInput />
-                  Move to group
+                  <span className="hidden pane-md:inline">Move to group</span>
                 </Button>
               }
             />
@@ -451,7 +387,7 @@ export default function MeetingsPage() {
         </div>
       )}
 
-      <ExportMeetingsDialog open={exportIds !== null} onOpenChange={(next) => !next && setExportIds(null)} meetings={exportList(exportIds ?? [])} />
+      <ExportMeetingsDialog open={exportIds !== null} onOpenChange={(next) => !next && setExportIds(null)} meetings={exportList} />
 
       <ConfirmDialog
         open={pendingDelete !== null}
@@ -470,159 +406,63 @@ export default function MeetingsPage() {
   );
 }
 
-function LibraryRow({
+const LibraryRow = memo(function LibraryRow({
   meeting,
+  group,
   selected,
-  selecting,
   renaming,
-  onToggle,
-  onOpen,
-  onRenameStart,
-  onRenameEnd,
-  onMove,
+  actions,
   onExport,
-  onDelete,
 }: {
   meeting: CurrentMeeting;
+  group?: GroupSummary;
   selected: boolean;
-  selecting: boolean;
   renaming: boolean;
-  onToggle: (range: boolean) => void;
-  onOpen: () => void;
-  onRenameStart: () => void;
-  onRenameEnd: (title: string | null) => void;
-  onMove: (groupId: string | null, name?: string) => void;
-  onExport: () => void;
-  onDelete: () => void;
+  actions: MeetingListActions;
+  onExport: (ids: string[]) => void;
 }) {
-  const { groups, groupById } = useWorkspace();
-  const group = groupById(meeting.group_id);
   const date = parseDate(meeting.created_at);
+  const when = date ? formatMeetingDateTime(date) : '';
+  const duration = formatDuration(meeting.duration_seconds);
   const title = displayTitle(meeting.title, meeting.created_at);
-  const [draft, setDraft] = useState(meeting.title);
-
-  useEffect(() => {
-    if (renaming) setDraft(meeting.title);
-  }, [renaming, meeting.title]);
 
   return (
     <li
       className={cn(
-        'group/row grid cursor-pointer grid-cols-[1.25rem_minmax(0,1fr)_auto] items-center gap-3 border-b border-af-border px-3 py-2.5 transition-colors last:border-b-0 sm:grid-cols-[1.25rem_minmax(0,1fr)_10rem_9rem_3.5rem_1.75rem]',
-        selected ? 'bg-af-accent/[0.1]' : 'hover:bg-af-hover/70',
+        'group/row grid cursor-pointer grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-3 border-b border-af-border px-3 transition-colors last:border-b-0 pane-md:grid-cols-[1rem_minmax(0,1fr)_minmax(6rem,18%)_8rem_3rem_1.75rem]',
+        // Reserve both row heights explicitly. Chromium otherwise reuses a
+        // previously visible row's wide height after a resize, changing the
+        // scroll range as each two-line compact row enters the viewport.
+        'h-[3.625rem] pane-md:h-12 [content-visibility:auto]',
+        selected ? 'bg-af-accent/[0.12]' : 'hover:bg-af-hover focus-within:bg-af-hover',
       )}
-      onClick={(event) => {
-        if (renaming) return;
-        if (event.shiftKey || event.metaKey || event.ctrlKey || selecting) onToggle(event.shiftKey);
-        else onOpen();
-      }}
-      onDoubleClick={(event) => {
-        event.preventDefault();
-        onRenameStart();
-      }}
+      onClick={renaming ? undefined : (event) => actions.activate(meeting, event)}
     >
       <span onClick={(event) => event.stopPropagation()} className="flex items-center">
         <Checkbox
           checked={selected}
           onClick={(event) => {
             event.stopPropagation();
-            onToggle(event.shiftKey);
+            actions.toggle(meeting.id, event.shiftKey);
           }}
           aria-label={selected ? `Deselect ${title}` : `Select ${title}`}
-          className={cn('transition-opacity', selecting || selected ? 'opacity-100' : 'opacity-40 group-hover/row:opacity-100')}
         />
       </span>
 
       <div className="min-w-0">
-        {renaming ? (
-          <input
-            autoFocus
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') onRenameEnd(draft);
-              if (event.key === 'Escape') onRenameEnd(null);
-            }}
-            onBlur={() => onRenameEnd(draft)}
-            aria-label="Meeting title"
-            className="af-bare h-7 w-full rounded-md !border !border-af-accent !bg-af-panel-2 px-2 text-[13px] text-af-text outline-none"
-          />
-        ) : (
-          <p className="truncate text-[13px] font-medium text-af-text" title={title}>
-            {title}
-          </p>
-        )}
-        <p className="truncate text-[11px] text-af-text-4 sm:hidden">
-          {[group?.name, date?.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), formatDuration(meeting.duration_seconds)]
+        <MeetingRowTitle meeting={meeting} title={title} actions={actions} renaming={renaming} />
+        <p className="mt-0.5 truncate text-xs text-af-text-3 pane-md:hidden">
+          {[when, duration, group?.name]
             .filter(Boolean)
             .join(' · ')}
         </p>
       </div>
 
-      <div className="hidden min-w-0 sm:block">{group && <GroupChip group={group} size="xs" />}</div>
-      <span className="hidden truncate text-xs tabular-nums text-af-text-3 sm:block">
-        {date ? `${date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : ''}
-      </span>
-      <span className="hidden text-right text-xs tabular-nums text-af-text-3 sm:block">{formatDuration(meeting.duration_seconds)}</span>
+      <div className="hidden min-w-0 pane-md:block">{group && <GroupChip group={group} size="xs" />}</div>
+      <span className="hidden truncate text-xs tabular-nums text-af-text-3 pane-md:block">{when}</span>
+      <span className="hidden text-right text-xs tabular-nums text-af-text-3 pane-md:block">{duration}</span>
 
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button
-            type="button"
-            onClick={(event) => event.stopPropagation()}
-            aria-label={`Actions for ${title}`}
-            className="flex h-7 w-7 items-center justify-center rounded-md text-af-text-3 opacity-0 transition-[opacity,background-color] hover:bg-af-active hover:text-af-text focus-visible:opacity-100 group-hover/row:opacity-100 data-[state=open]:bg-af-active data-[state=open]:opacity-100"
-          >
-            <MoreHorizontal className="h-4 w-4" />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-52" onClick={(event) => event.stopPropagation()}>
-          <DropdownMenuItem onSelect={onOpen}>
-            <ArrowUpRight />
-            Open
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={onRenameStart}>
-            <Pencil />
-            Rename
-          </DropdownMenuItem>
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <Layers />
-              Move to group
-            </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent className="max-h-72 w-56 overflow-y-auto">
-              {groups.map((entry) => (
-                <DropdownMenuItem key={entry.id} onSelect={() => onMove(entry.id, entry.name)}>
-                  <GroupDot color={entry.color} />
-                  <span className="truncate">{entry.name}</span>
-                  {meeting.group_id === entry.id && <Check className="ml-auto !text-af-accent" />}
-                </DropdownMenuItem>
-              ))}
-              {groups.length > 0 && <DropdownMenuSeparator />}
-              <DropdownMenuItem onSelect={() => openGroupEditor({ assignMeetingIds: [meeting.id] })}>
-                <Plus />
-                New group…
-              </DropdownMenuItem>
-              {meeting.group_id && (
-                <DropdownMenuItem onSelect={() => onMove(null)}>
-                  <X />
-                  Remove from group
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
-          <DropdownMenuItem onSelect={onExport}>
-            <Download />
-            Export…
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem variant="danger" onSelect={onDelete}>
-            <Trash2 />
-            Delete…
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <MeetingRowMenu meeting={meeting} title={title} actions={actions} onExport={onExport} />
     </li>
   );
-}
+});

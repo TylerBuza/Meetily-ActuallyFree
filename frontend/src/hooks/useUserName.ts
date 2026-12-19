@@ -14,13 +14,14 @@ export function readUserName(): string {
   }
 }
 
-export function saveUserName(name: string) {
+export function saveUserName(name: string): boolean {
   try {
     localStorage.setItem(KEY, name);
   } catch {
-    // Storage unavailable; the name simply is not remembered.
+    return false;
   }
   window.dispatchEvent(new CustomEvent(EVENT));
+  return true;
 }
 
 /** The user's display name (Settings → General), kept live across screens. */
