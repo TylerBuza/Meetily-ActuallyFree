@@ -260,6 +260,67 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Opt-in offline issue #73 counterexample; simulated clocks only"]
+    fn issue_73_slow_clock_and_frame_loss_can_share_cpal_timestamps() {
+        // Twenty minutes at -100 ppm, in packets of 10 ms worth of nominal frames.
+        const PACKETS: u64 = 119_988;
+        let qpc = |s: f64| Duration::from_nanos((s * 1e7).round() as u64 * 100);
+        for (rate, expected_loss) in [(16_000u32, 1_920), (44_100, 5_292), (48_000, 5_760)] {
+            let hz = f64::from(rate);
+            let frames = u64::from(rate / 100);
+            let mut nominal_end = 0;
+            let mut missing = 0;
+            let mut exact_stamps_differ = false;
+            let mut previous = None;
+            let mut read = Duration::ZERO;
+            for packet in 0..PACKETS {
+                // A delivers every frame. B loses one frame per 9,999 delivered;
+                // round its cumulative loss to whole frames at packet boundaries.
+                let first = packet * frames;
+                let slow_time = first as f64 / (hz * 0.9999);
+                let nominal_first = first + (first + 4_999) / 9_999;
+                let gap = nominal_first - nominal_end;
+                assert!(gap <= 1);
+                missing += gap;
+                nominal_end = nominal_first + frames;
+
+                // Model a first-frame estimate rounded to the nearest nominal frame,
+                // then WASAPI's 100 ns units. Only the latter is an API guarantee.
+                let capture = qpc((slow_time * hz).round() / hz);
+                let nominal_capture = qpc(nominal_first as f64 / hz);
+                exact_stamps_differ |= qpc(slow_time) != nominal_capture;
+                assert_eq!(capture, nominal_capture, "{rate} Hz, packet {packet}");
+                assert!((capture.as_secs_f64() - slow_time).abs() <= 0.5 / hz + 1e-7);
+
+                // The same callback schedule is possible in both histories, including
+                // a 200 ms stall and burst every 1,000 packets. Check causality.
+                let wait = if packet % 1_000 == 400 { 200 } else { 0 };
+                let callback = (capture + Duration::from_millis(12 + wait))
+                    .max(read + Duration::from_micros(1));
+                assert!(callback.as_secs_f64() >= (first + frames) as f64 / (hz * 0.9999));
+                assert!(callback.as_secs_f64() >= nominal_end as f64 / hz);
+                let late_read = if packet % 1_000 == 700 { 128 } else { 0 };
+                read = callback + Duration::from_millis(late_read);
+                let mapped =
+                    wasapi_callback_time(&mut previous, callback, read, |a, b| a.checked_sub(*b));
+                assert_eq!(mapped, callback);
+                let end = capture_end_seconds(
+                    mapped.as_secs_f64(),
+                    frames as usize,
+                    1,
+                    rate,
+                    Some(callback - capture),
+                );
+                assert!((end - nominal_end as f64 / hz).abs() < 1e-7);
+            }
+            assert!(exact_stamps_differ);
+            assert_eq!(nominal_end, 1_200 * u64::from(rate));
+            assert_eq!(missing, expected_loss);
+            assert_eq!(missing * 1_000_000, nominal_end * 100);
+        }
+    }
+
+    #[test]
     fn stop_drains_audio_and_timestamps_with_callback_sender_still_alive() {
         let output = Arc::new(Mutex::new(Vec::new()));
         let collected = output.clone();
