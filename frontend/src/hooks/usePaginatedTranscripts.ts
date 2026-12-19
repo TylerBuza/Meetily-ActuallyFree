@@ -42,214 +42,129 @@ export function convertTranscriptsToSegments(transcripts: Transcript[]): Transcr
     }));
 }
 
-export function usePaginatedTranscripts({
-    meetingId,
-    initialTimestamp,
-}: UsePaginatedTranscriptsProps): UsePaginatedTranscriptsReturn {
-    const [metadata, setMetadata] = useState<MeetingMetadata | null>(null);
-    const [transcripts, setTranscripts] = useState<Transcript[]>([]);
-    const [totalCount, setTotalCount] = useState(0);
-    const [isLoading, setIsLoading] = useState(true);
-    const [isLoadingMore, setIsLoadingMore] = useState(false);
-    const [hasMore, setHasMore] = useState(false);
-    const [error, setError] = useState<string | null>(null);
+interface Snapshot {
+    metadata: MeetingMetadata | null;
+    transcripts: Transcript[];
+    totalCount: number;
+    nextOffset: number | null;
+    isLoading: boolean;
+    isLoadingMore: boolean;
+    error: string | null;
+}
 
-    const offsetRef = useRef(0);
-    const loadedMeetingIdRef = useRef<string | null>(null);
-    const isLoadingRef = useRef(false);
-    const lastLoadTimeRef = useRef(0); // Debounce protection
-    const requestGenerationRef = useRef(0);
-    const activeMeetingIdRef = useRef(meetingId);
-    activeMeetingIdRef.current = meetingId;
-
-    // Reset state when meeting changes
-    const reset = useCallback(() => {
-        requestGenerationRef.current += 1;
-        setMetadata(null);
-        setTranscripts([]);
-        setTotalCount(0);
-        setIsLoading(true);
-        setIsLoadingMore(false);
-        setHasMore(false);
-        setError(null);
-        offsetRef.current = 0;
-    }, []);
-
-    // Load meeting metadata
-    const loadMetadata = useCallback(async (
-        throwOnError = false,
-        reportError = true,
-        expectedGeneration = requestGenerationRef.current,
-    ): Promise<MeetingMetadata | null> => {
-        if (!meetingId) return null;
-        const requestMeetingId = meetingId;
-
-        try {
-            const data = await invoke<MeetingMetadata>('api_get_meeting_metadata', {
-                meetingId,
-            });
-            if (
-                activeMeetingIdRef.current !== requestMeetingId ||
-                requestGenerationRef.current !== expectedGeneration
-            ) return null;
-            setMetadata(data);
-            return data;
-        } catch (err) {
-            if (
-                activeMeetingIdRef.current !== requestMeetingId ||
-                requestGenerationRef.current !== expectedGeneration
-            ) return null;
-            console.error('Failed to load meeting metadata:', err);
-            if (reportError) setError('Failed to load meeting details');
-            if (throwOnError) throw err;
-            return null;
-        }
-    }, [meetingId]);
-
-    // Load transcripts at specific offset
-    const loadTranscriptsAtOffset = useCallback(async (
-        offset: number,
-        append: boolean = true,
-        throwOnError = false,
-        reportError = true,
-        expectedGeneration = requestGenerationRef.current,
-    ): Promise<Transcript[]> => {
-        if (!meetingId) return [];
-        const requestMeetingId = meetingId;
-
-        try {
-            const response = await invoke<PaginatedTranscriptsResponse>(
-                'api_get_meeting_transcripts',
-                {
-                    meetingId,
-                    limit: DEFAULT_PAGE_SIZE,
-                    offset,
-                }
-            );
-
-            if (
-                activeMeetingIdRef.current !== requestMeetingId ||
-                requestGenerationRef.current !== expectedGeneration
-            ) return [];
-
-            const newTranscripts = response.transcripts;
-
-            if (append) {
-                setTranscripts(prev => {
-                    // Deduplicate by id
-                    const existingIds = new Set(prev.map(t => t.id));
-                    const uniqueNew = newTranscripts.filter(t => !existingIds.has(t.id));
-                    // Sort by audio_start_time
-                    return [...prev, ...uniqueNew].sort((a, b) =>
-                        (a.audio_start_time ?? 0) - (b.audio_start_time ?? 0)
-                    );
-                });
-            } else {
-                setTranscripts(newTranscripts);
-            }
-
-            setHasMore(response.has_more);
-            setTotalCount(response.total_count);
-            offsetRef.current = offset + newTranscripts.length;
-
-            return newTranscripts;
-        } catch (err) {
-            if (
-                activeMeetingIdRef.current !== requestMeetingId ||
-                requestGenerationRef.current !== expectedGeneration
-            ) return [];
-            console.error('Failed to load transcripts:', err);
-            if (reportError) setError('Failed to load transcripts');
-            if (throwOnError) throw err;
-            return [];
-        }
-    }, [meetingId]);
-
-    // Load next page with debounce protection
-    const loadMore = useCallback(async () => {
-        const now = Date.now();
-        // Debounce: require at least 100ms between calls
-        if (now - lastLoadTimeRef.current < 100) {
-            return;
-        }
-
-        if (isLoadingRef.current || !hasMore || !meetingId || isLoading) return;
-
-        lastLoadTimeRef.current = now;
-        isLoadingRef.current = true;
-        setIsLoadingMore(true);
-        try {
-            await loadTranscriptsAtOffset(offsetRef.current, true);
-        } finally {
-            setIsLoadingMore(false);
-            isLoadingRef.current = false;
-        }
-    }, [hasMore, meetingId, loadTranscriptsAtOffset, isLoading]);
-
-    // Force refetch of data (e.g., after retranscription)
-    const refetch = useCallback(async () => {
-        if (!meetingId) return;
-
-        const expectedGeneration = requestGenerationRef.current + 1;
-        requestGenerationRef.current = expectedGeneration;
-        setIsLoading(true);
-        try {
-            const refreshedMetadata = await loadMetadata(true, false, expectedGeneration);
-            if (!refreshedMetadata || requestGenerationRef.current !== expectedGeneration) return;
-            await loadTranscriptsAtOffset(0, false, true, false, expectedGeneration);
-        } finally {
-            if (requestGenerationRef.current === expectedGeneration) {
-                setIsLoading(false);
-            }
-        }
-    }, [meetingId, loadMetadata, loadTranscriptsAtOffset]);
-
-    // Initial load
-    useEffect(() => {
-        if (!meetingId) {
-            reset();
-            return;
-        }
-
-        // Avoid reloading the same meeting
-        if (loadedMeetingIdRef.current === meetingId) return;
-        loadedMeetingIdRef.current = meetingId;
-
-        reset();
-        const expectedGeneration = requestGenerationRef.current;
-
-        const loadInitial = async () => {
-            setIsLoading(true);
-            try {
-                const initialMetadata = await loadMetadata(false, true, expectedGeneration);
-                if (!initialMetadata || requestGenerationRef.current !== expectedGeneration) return;
-                await loadTranscriptsAtOffset(0, false, false, true, expectedGeneration);
-            } finally {
-                if (requestGenerationRef.current === expectedGeneration) {
-                    setIsLoading(false);
-                }
-            }
-        };
-
-        loadInitial();
-    }, [meetingId, reset, loadMetadata, loadTranscriptsAtOffset]);
-
-    // Convert to segments (memoized)
-    const segments = useMemo(() =>
-        convertTranscriptsToSegments(transcripts),
-        [transcripts]
-    );
-
+function initialState(): Snapshot {
     return {
-        metadata,
+        metadata: null, transcripts: [], totalCount: 0, nextOffset: null,
+        isLoading: true, isLoadingMore: false, error: null,
+    };
+}
+
+function fetchPage(meetingId: string, offset: number) {
+    return invoke<PaginatedTranscriptsResponse>('api_get_meeting_transcripts', {
+        meetingId, limit: DEFAULT_PAGE_SIZE, offset,
+    });
+}
+
+function readPage(response: PaginatedTranscriptsResponse, previous?: Snapshot) {
+    // Native pages are already ordered by recording seconds and SQLite rowid.
+    // Preserve that order, including rows with equal or missing timestamps.
+    const transcripts = previous ? previous.transcripts.slice() : [];
+    const ids = new Set(transcripts.map(row => row.id));
+    const previousLength = transcripts.length;
+    for (const row of response.transcripts) {
+        if (ids.has(row.id)) continue;
+        ids.add(row.id);
+        transcripts.push(row);
+    }
+    // SQL OFFSET counts every returned row, even a duplicate. Stop if a page
+    // makes no progress. A new transcript after post-call edits starts at zero.
+    const offset = (previous?.nextOffset ?? 0) + response.transcripts.length;
+    const totalCount = previous ? Math.min(previous.totalCount, response.total_count) : response.total_count;
+    const more = response.has_more && transcripts.length > previousLength && offset < totalCount;
+    return { transcripts, totalCount, nextOffset: more ? offset : null };
+}
+
+export function usePaginatedTranscripts({ meetingId }: UsePaginatedTranscriptsProps): UsePaginatedTranscriptsReturn {
+    const [state, setState] = useState(initialState);
+    const snapshot = useRef(state);
+    const activeMeeting = useRef<string | null>(null);
+    const loadedMeeting = useRef<string | null>(null);
+
+    // Search, the scroll listener and the intersection observer can all request
+    // the same page before React renders. Claim its snapshot synchronously.
+    // Only its owner can publish rows or release the loading flag.
+    const publish = useCallback((next: Snapshot) => {
+        snapshot.current = next;
+        setState(next);
+    }, []);
+    const owns = useCallback((request: Snapshot) =>
+        snapshot.current === request && activeMeeting.current === meetingId, [meetingId]);
+    const reset = useCallback(() => publish(initialState()), [publish]);
+
+    const loadMore = useCallback(async () => {
+        if (!meetingId || !owns(state) || state.metadata?.id !== meetingId ||
+            state.isLoading || state.isLoadingMore || state.nextOffset === null) return;
+
+        const request = { ...state, isLoadingMore: true };
+        publish(request);
+        try {
+            const response = await fetchPage(meetingId, state.nextOffset);
+            if (!owns(request)) return;
+            publish({ ...state, ...readPage(response, state) });
+        } catch (err) {
+            if (!owns(request)) return;
+            console.error('Failed to load transcripts:', err);
+            publish({ ...state, nextOffset: null, error: 'Failed to load transcripts' });
+        }
+    }, [meetingId, owns, publish, state]);
+
+    const loadFirst = useCallback(async (refresh: boolean) => {
+        if (!meetingId || activeMeeting.current !== meetingId) return;
+        let request = refresh
+            ? { ...snapshot.current, isLoading: true, isLoadingMore: false }
+            : initialState();
+        publish(request);
+        let message = 'Failed to load meeting details';
+        try {
+            const metadata = await invoke<MeetingMetadata>('api_get_meeting_metadata', { meetingId });
+            if (!owns(request)) return;
+            // Open the header early. On refresh, keep the old roster and rows
+            // together until both replacements have arrived successfully.
+            if (!refresh) {
+                request = { ...request, metadata };
+                publish(request);
+            }
+            message = 'Failed to load transcripts';
+            const response = await fetchPage(meetingId, 0);
+            if (!owns(request)) return;
+            publish({ ...request, metadata, ...readPage(response), isLoading: false, error: null });
+        } catch (err) {
+            if (!owns(request)) return;
+            console.error(`${message}:`, err);
+            publish({ ...request, isLoading: false, error: refresh ? request.error : message });
+            if (refresh) throw err;
+        }
+    }, [meetingId, owns, publish]);
+    const refetch = useCallback(() => loadFirst(true), [loadFirst]);
+
+    useEffect(() => {
+        activeMeeting.current = meetingId;
+        // An effect replay on the same route can join the initial request.
+        if (loadedMeeting.current !== meetingId) {
+            loadedMeeting.current = meetingId;
+            if (meetingId) void loadFirst(false);
+            else reset();
+        }
+        return () => { activeMeeting.current = null; };
+    }, [meetingId, reset, loadFirst]);
+
+    const { nextOffset, ...data } = state;
+    const segments = useMemo(() => convertTranscriptsToSegments(state.transcripts), [state.transcripts]);
+    return {
+        ...data,
         segments,
-        transcripts,
-        isLoading,
-        isLoadingMore,
-        hasMore,
-        totalCount,
-        loadedCount: transcripts.length,
-        error,
+        hasMore: nextOffset !== null,
+        loadedCount: state.transcripts.length,
         loadMore,
         reset,
         refetch,
