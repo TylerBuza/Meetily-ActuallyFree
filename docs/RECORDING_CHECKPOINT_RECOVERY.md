@@ -64,6 +64,20 @@ recorder and other recovery commands, not arbitrary external filesystem races.
 
 ## Recovery dialog
 
+At `01b087ef`, a failed device preference read disabled Start and also hid
+interrupted meetings for as long as the read failed. An unsaved transcript
+could pass the seven-day retention limit without a recovery offer.
+
+`useRecordingStartup` now permits recovery after setup, crash handling and
+recording notice acknowledgement. This keeps the once-per-session offer
+out of the blocking dialogs. `RecordingStateProvider` combines that permission
+with an idle recorder (`IDLE` or `ERROR`, no recording, activity or pause)
+to expose `canRecoverTranscripts`. Both the home page and the recovery hook
+use it. A pending, failed or retried device read leaves that permission alone;
+the separate [Start checks](CAPTURE_STARTUP.md#launch-ownership-and-readiness)
+still require the saved devices. A new Start retires the offer at preflight,
+and recovery waits through the final transcript drain, save and navigation.
+
 `frontend/src/hooks/useTranscriptRecovery.ts` checks the native idle epoch
 before scanning IndexedDB and again before offering the result. Recorder
 preflight, capture, Stop, navigation and newer scans retire old callbacks.
@@ -143,6 +157,14 @@ From `frontend/`, separate Bun 1.3.10 invocations passed
 mock native and IndexedDB calls, covering media statuses, missing receipts,
 unknown state, reload during capture, stale scans and confirmations, changes
 during mux, database and cleanup awaits, and transcript speaker/timing retention.
+
+For the device preference regression, also run
+`bun test tests/hooks/meeting-startup.test.tsx` separately. It mounts the
+layout, home page, dialogs and recovery hook with synthetic IPC and IndexedDB
+rows. A transcript one minute from expiry can be previewed, saved and marked
+while device reads keep failing. Other cases cover a device reply during
+save, preflight, paused or live capture, and a detached Stop. The tests use
+simulated storage and do not change the retention policy.
 
 For the integrated native tests with the normal Windows build prerequisites
 and frontend export, run both filters together from the repository root:

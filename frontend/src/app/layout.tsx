@@ -153,7 +153,7 @@ export default function RootLayout({
   const isMinibar = (pathname ?? '').startsWith('/minibar')
   const {
     startupResolved, startupError, retryStartup, onboardingCompleted, pendingCrashReport, dismissReport,
-    acknowledgeRecordingNotice, savedDevices, retryDevices, startAllowed,
+    acknowledgeRecordingNotice, savedDevices, retryDevices, startAllowed, recoveryAllowed,
   } = useRecordingStartup(isMinibar)
   const showOnboarding = !onboardingCompleted
 
@@ -368,7 +368,7 @@ export default function RootLayout({
           </>
         ) : (
           <AnalyticsProvider>
-            <RecordingStateProvider startAllowed={startAllowed}>
+            <RecordingStateProvider startAllowed={startAllowed} recoveryAllowed={recoveryAllowed}>
               <TranscriptProvider>
                 <ConfigProvider savedDevices={savedDevices}>
                   <OllamaDownloadProvider>
