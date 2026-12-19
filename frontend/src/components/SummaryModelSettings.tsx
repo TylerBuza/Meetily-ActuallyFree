@@ -8,12 +8,14 @@ import { SummaryLanguageSettings } from '@/components/SummaryLanguageSettings';
 import { SummaryTimeoutSettings } from '@/components/SummaryTimeoutSettings';
 import { Switch } from './ui/switch';
 import { useConfig } from '@/contexts/ConfigContext';
+import { tNow, useI18n } from '@/i18n';
 
 interface SummaryModelSettingsProps {
   refetchTrigger?: number; // Change this to trigger refetch
 }
 
 export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsProps) {
+  const { t } = useI18n();
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
     provider: 'ollama',
     model: 'llama3.2:latest',
@@ -63,7 +65,7 @@ export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsPro
       }
     } catch (error) {
       console.error('Failed to fetch model config:', error);
-      toast.error('Failed to load model settings');
+      toast.error(tNow('summaries.failedToLoadModelSettings'));
     }
   }, []);
 
@@ -118,10 +120,10 @@ export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsPro
       const { emit } = await import('@tauri-apps/api/event');
       await emit('model-config-updated', config);
 
-      toast.success('Model settings saved successfully');
+      toast.success(tNow('summaries.modelSettingsSaved'));
     } catch (error) {
       console.error('Error saving model config:', error);
-      toast.error('Failed to save model settings');
+      toast.error(tNow('summaries.failedToSaveModelSettings'));
     }
   };
 
@@ -130,10 +132,10 @@ export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsPro
       <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <h3 className="text-[15px] font-semibold text-af-text">Summarize automatically</h3>
-            <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">Write a summary as soon as a recording is saved. When off, generate one from the meeting page whenever you like.</p>
+            <h3 className="text-[15px] font-semibold text-af-text">{t('summaries.summarizeAutomatically')}</h3>
+            <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">{t('summaries.summarizeAutomaticallyDescription')}</p>
           </div>
-          <Switch checked={isAutoSummary} onCheckedChange={toggleIsAutoSummary} className="shrink-0" />
+          <Switch aria-label={t('summaries.summarizeAutomatically')} checked={isAutoSummary} onCheckedChange={toggleIsAutoSummary} className="shrink-0" />
         </div>
       </div>
 
@@ -141,9 +143,9 @@ export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsPro
       <SummaryTimeoutSettings />
 
       <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
-        <h3 className="text-[15px] font-semibold text-af-text">Summary model</h3>
+        <h3 className="text-[15px] font-semibold text-af-text">{t('summaries.summaryModel')}</h3>
         <p className="mb-5 mt-0.5 text-[13px] leading-relaxed text-af-text-3">
-          Writes summaries and answers Ask AI. Local models keep everything on this computer; a cloud provider receives the parts of a meeting it needs.
+          {t('summaries.summaryModelDescription')}
         </p>
 
         <ModelSettingsModal

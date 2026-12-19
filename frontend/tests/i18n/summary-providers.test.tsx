@@ -33,12 +33,18 @@ const listen = mock(async (name: string, handler: (event: { payload: unknown }) 
   return () => listeners.delete(name)
 })
 const save = mock((_config: ModelConfig) => {})
+const emit = mock(async (_name: string, _config: ModelConfig) => {})
+const toggle = mock((_checked: boolean) => {})
 const toast = { info: mock(() => {}), error: mock((_text: string) => {}), success: mock((_text: string) => {}) }
 mock.module('sonner', () => ({ toast }))
 mock.module('@tauri-apps/api/core', () => ({ invoke }))
-mock.module('@tauri-apps/api/event', () => ({ listen }))
+mock.module('@tauri-apps/api/event', () => ({ listen, emit }))
 mock.module('@/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({}) }))
-mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => null }))
+mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ isAutoSummary: false, toggleIsAutoSummary: toggle }) }))
+mock.module('@/components/ui/switch', () => ({
+  Switch: ({ checked, onCheckedChange, ...props }: { checked: boolean; onCheckedChange: (checked: boolean) => void }) =>
+    <button role="switch" aria-checked={checked} onClick={() => onCheckedChange(!checked)} {...props} />,
+}))
 mock.module('@/components/BuiltInModelManager', () => ({ BuiltInModelManager: () => null }))
 const wrap = ({ children }: React.PropsWithChildren) => <>{children}</>
 const select = ({ children }: React.PropsWithChildren<{ value: string; onValueChange: (value: string) => void }>) => <>{children}</>
@@ -50,12 +56,13 @@ const commandInput = (props: React.InputHTMLAttributes<HTMLInputElement>) => <in
 mock.module('@/components/ui/select', () => ({
   Select: select, SelectContent: wrap, SelectItem: option, SelectTrigger: wrap, SelectValue: wrap,
 }))
-mock.module('@/components/ui/popover', () => ({ Popover: popover, PopoverTrigger: wrap, PopoverContent: content }))
+mock.module('@/components/ui/popover', () => ({ Popover: popover, PopoverTrigger: wrap, PopoverContent: content, floatingSurface: '' }))
 mock.module('@/components/ui/command', () => ({
   Command: wrap, CommandEmpty: wrap, CommandGroup: wrap, CommandInput: commandInput, CommandItem: option, CommandList: wrap,
 }))
 mock.module('@/components/ui/scroll-area', () => ({ ScrollArea: wrap }))
 const { ModelSettingsModal } = await import('../../src/components/ModelSettingsModal')
+const { SummaryModelSettings } = await import('../../src/components/SummaryModelSettings')
 const { OllamaDownloadProvider } = await import('../../src/contexts/OllamaDownloadContext')
 const { claudeCliBlockingReason } = await import('../../src/lib/claude-cli')
 
@@ -64,7 +71,7 @@ beforeEach(() => {
   const log = spyOn(console, 'log').mockImplementation(() => {})
   const error = spyOn(console, 'error').mockImplementation(() => {})
   restore = () => { log.mockRestore(); error.mockRestore() }
-  for (const fn of [invoke, listen, save, ...Object.values(toast)]) fn.mockClear()
+  for (const fn of [invoke, listen, save, emit, toggle, ...Object.values(toast)]) fn.mockClear()
   listeners.clear()
   replies.clear()
   replies.set('api_get_auto_generate_setting', false)
@@ -312,4 +319,79 @@ test('stalled Ollama transfer uses the same progress event and prevents a duplic
   expect(invoke.mock.calls).toEqual([['api_get_auto_generate_setting'], ['get_ollama_models', { endpoint: null }]])
   expect(listen).toHaveBeenCalledTimes(3)
   expect(save).not.toHaveBeenCalled()
+})
+
+function settings() {
+  const view = installWindow()
+  view.values.set('summaryLanguageDefault', 'zh-tw')
+  view.values.set('summaryLanguageRecents', '["zh-tw","en"]')
+  replies.set('get_ollama_models', [])
+  replies.set('api_get_summary_timeout', { minutes: 15 })
+  return renderLocalized(<OllamaDownloadProvider><SummaryModelSettings /></OllamaDownloadProvider>, 'en', view)
+}
+
+test('the summary settings panel does not refetch, toggle automatic summaries or save a timeout draft on a switch', async () => {
+  const read = pending<ModelConfig>()
+  const write = pending<void>()
+  replies.set('api_get_model_config', read.promise)
+  replies.set('api_save_model_config', write.promise)
+  const { root, button, change, text, view } = settings()
+  await settle()
+  const automatic = root.findByProps({ role: 'switch' })
+  expect(automatic.props['aria-label']).toBe('Summarize automatically')
+  expect(text()).toContain('If you choose a cloud provider, it receives meeting content')
+  const minutes = root.findByProps({ inputMode: 'numeric' })
+  edit(minutes, '44')
+  change('zh-CN')
+  expect(automatic.props['aria-label']).toBe('自动生成摘要')
+  expect(automatic.props['aria-checked']).toBe(false)
+  expect(text()).toContain('如果选择云服务商，相关会议内容会发送给该服务商处理')
+  expect(toggle).not.toHaveBeenCalled()
+  expect(emit).not.toHaveBeenCalled()
+  expect(view.storage.setItem).not.toHaveBeenCalled()
+  const config: ModelConfig = {
+    provider: 'ollama', model: literal, whisperModel: 'medium-q5_0', apiKey: null, ollamaEndpoint: null,
+    summaryMaxTokens: null, claudeCliPath: null,
+  }
+  await act(async () => read.resolve(config))
+  expect(button('保存').props.disabled).toBe(false)
+  await act(async () => { await button('保存').props.onClick() })
+  change('en')
+  expect(minutes.props.value).toBe('44')
+  expect(invoke.mock.calls.map(([name]) => name).sort()).toEqual([
+    'api_get_auto_generate_setting', 'api_get_model_config', 'api_get_summary_timeout', 'api_save_model_config', 'get_ollama_models',
+  ])
+  expect(invoke.mock.calls.at(-1)).toEqual(['api_save_model_config', config])
+  expect(emit).not.toHaveBeenCalled()
+  expect(toast.success).not.toHaveBeenCalled()
+  await act(async () => write.resolve())
+  expect(emit).toHaveBeenCalledTimes(1)
+  expect(emit.mock.calls[0][0]).toBe('model-config-updated')
+  expect(emit.mock.calls[0][1]).toMatchObject(config)
+  expect(toast.success.mock.calls).toEqual([['Model settings saved successfully']])
+  expect(view.values.get('summaryLanguageDefault')).toBe('zh-tw')
+  expect(view.values.get('summaryLanguageRecents')).toBe('["zh-tw","en"]')
+  expect(listen.mock.calls.filter(([name]) => name === 'model-config-updated')).toHaveLength(1)
+  act(() => automatic.props.onClick())
+  expect(toggle.mock.calls).toEqual([[true]])
+})
+
+test('failed summary settings reads and saves report in the language current at completion', async () => {
+  const read = pending<ModelConfig>()
+  const write = pending<void>()
+  replies.set('api_get_model_config', read.promise)
+  replies.set('api_save_model_config', write.promise)
+  const { button, change } = settings()
+  change('zh-CN')
+  await act(async () => read.reject(new Error(literal)))
+  expect(toast.error.mock.calls).toEqual([['无法加载模型设置']])
+  await act(async () => { await button('保存').props.onClick() })
+  change('en')
+  await act(async () => write.reject(new Error(literal)))
+  expect(toast.error.mock.calls).toEqual([['无法加载模型设置'], ['Failed to save model settings']])
+  expect(invoke.mock.calls.filter(([name]) => name === 'api_get_model_config')).toHaveLength(1)
+  expect(invoke.mock.calls.filter(([name]) => name === 'api_save_model_config')).toHaveLength(1)
+  expect(toggle).not.toHaveBeenCalled()
+  expect(emit).not.toHaveBeenCalled()
+  expect(toast.success).not.toHaveBeenCalled()
 })
