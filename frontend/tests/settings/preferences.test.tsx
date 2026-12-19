@@ -25,6 +25,8 @@ let loading: boolean;
 let root: ReactTestRenderer;
 
 mock.module('@/lib/analytics', () => ({ default: { track } }));
+// Automatic export has its own IPC fixture in auto-export.test.tsx.
+mock.module('@/components/AutoExportSettings', () => ({ AutoExportSettings: () => null }));
 mock.module('sonner', () => ({ toast: { error: failed, success: saved } }));
 mock.module('@tauri-apps/api/core', () => ({
   invoke: async (cmd: string, args: { preferences: object }) => {
