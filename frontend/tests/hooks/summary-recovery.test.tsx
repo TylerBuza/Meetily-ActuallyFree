@@ -2,6 +2,7 @@ import React from 'react';
 import { act, create, ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import type { SummarySnapshot } from '../../src/lib/summary-watch';
+import type { TemplateInfo } from '../../src/lib/summary-templates';
 
 const previous = { markdown: 'My edited notes' };
 const pending = { meeting_id: 'a', process_id: 'native-a', status: 'pending', data: previous, userEdited: true };
@@ -18,6 +19,8 @@ let read: (id: string) => Promise<SummarySnapshot>;
 let start: () => Promise<{ process_id: string }>;
 let cancel: () => Promise<boolean>;
 let fetchText: () => Promise<typeof transcript>;
+let listTemplates: () => Promise<TemplateInfo[]>;
+let saveDefault: () => Promise<void>;
 
 mock.module('@tauri-apps/api/core', () => ({ invoke: async (name: string, args: any) => {
   calls.push([name, args]);
@@ -25,34 +28,40 @@ mock.module('@tauri-apps/api/core', () => ({ invoke: async (name: string, args: 
   if (name === 'api_cancel_summary') return cancel();
   if (name === 'api_process_transcript') return start();
   if (name === 'api_get_meeting_transcripts') return fetchText();
+  if (name === 'api_get_meeting_summary_language') return { language: 'en', storage: 'metadata' };
+  if (name === 'api_list_templates') return listTemplates();
+  if (name === 'api_set_default_template') return saveDefault();
   throw new Error(`unexpected ${name}`);
 } }));
 mock.module('@tauri-apps/api/event', () => ({ listen: async (_: string, fn: (event: any) => void) => {
   events.add(fn);
   return () => { events.delete(fn); };
 } }));
-mock.module('@/lib/summary-language-preferences', () => ({
-  readMeetingSummaryLanguage: async () => ({ language: 'en' }),
-  readCachedDetectedSummaryLanguage: async () => null,
-  detectAndCacheSummaryLanguage: async () => null,
-}));
 const toast = (message: string) => toasts.push(message);
 mock.module('sonner', () => ({ toast: { info: toast, success: toast, error: toast, warning: toast } }));
 mock.module('@/lib/analytics', () => ({ default: {
   trackSummaryGenerationStarted: async () => {}, trackSummaryGenerationCompleted: async () => {},
+  trackCustomPromptUsed: async () => {},
 } }));
 const { useSummaryGeneration } = await import('../../src/hooks/meeting-details/useSummaryGeneration');
+const { useTemplates } = await import('../../src/hooks/meeting-details/useTemplates');
+const { setDefaultTemplate } = await import('../../src/lib/summary-templates');
 let current: ReturnType<typeof useSummaryGeneration>;
 const roots: ReactTestRenderer[] = [];
-function Probe({ id }: { id: string }) {
+function Probe({ id, templateOverride = null }: { id: string; templateOverride?: string | null }) {
   current = useSummaryGeneration({
     meeting: { id, created_at: '2026-09-18' }, transcripts: [],
     modelConfig: { provider: 'claude', model: 'test', whisperModel: 'base' },
-    isModelConfigLoading: false, selectedTemplate: 'standard',
+    isModelConfigLoading: false, templateOverride,
     setAiSummary: (value, auto) => updates.push({ value, auto }),
     onMeetingUpdated: async () => { refreshes++; },
   });
   return null;
+}
+let picker: ReturnType<typeof useTemplates>;
+function MeetingWithTemplates() {
+  picker = useTemplates('a');
+  return <Probe id="a" templateOverride={picker.templateOverride} />;
 }
 async function mount(id = 'a') {
   let root!: ReactTestRenderer;
@@ -80,6 +89,11 @@ beforeEach(() => {
   cancel = async () => { response = { ...pending, status: 'cancelled' }; return true; };
   start = async () => { response = pending; return { process_id: 'native-a' }; };
   fetchText = async () => transcript;
+  listTemplates = async () => [
+    { id: 'review', name: 'Review', description: 'Risks', isCustom: true, isDefault: true },
+    { id: 'daily_standup', name: 'Daily Standup', description: 'Daily', isCustom: false, isDefault: false },
+  ];
+  saveDefault = async () => {};
   calls.length = updates.length = toasts.length = refreshes = 0;
   globalThis.setTimeout = ((fn: any, delay: number, ...args: any[]) => {
     if (delay !== 5000) return schedule(fn, delay, ...args);
@@ -102,6 +116,80 @@ const tick = () => {
   expect(ticks.size).toBe(1);
   return [...ticks.values()][0]();
 };
+
+test('a cold start delegates to the native default without waiting for the picker; regeneration honors an override', async () => {
+  response = idle;
+  const rows = await listTemplates();
+  const late = deferred<TemplateInfo[]>();
+  listTemplates = () => late.promise;
+  await act(async () => { roots.push(create(<MeetingWithTemplates />)); });
+  expect(picker.availableTemplates).toHaveLength(0);
+  await act(async () => { expect(await current.handleGenerateSummary('')).toBe(true); });
+  const requests = () => calls.filter(([cmd]) => cmd === 'api_process_transcript').map(([, args]) => args);
+  expect(requests()).toEqual([expect.objectContaining({
+    meetingId: 'a', model: 'claude', modelName: 'test', summaryLanguage: 'en',
+    templateId: null, customPrompt: '', text: '10:10 Synthetic text',
+  })]);
+  await act(async () => { late.resolve(rows); });
+  expect(picker.selectedTemplate).toBe('review');
+  expect(picker.templateOverride).toBeNull();
+  expect(requests()).toHaveLength(1);
+  response = completed;
+  await act(async () => { emit('completed'); });
+  act(() => picker.handleTemplateSelection('daily_standup', 'Daily Standup'));
+  await act(async () => current.handleRegenerateSummary('Keep my instructions'));
+  expect(requests()[1]).toMatchObject({ templateId: 'daily_standup', customPrompt: 'Keep my instructions' });
+  expect(calls.some(([command]) => command === 'api_set_default_template')).toBe(false);
+});
+
+test('generation waits for a Settings write and respects Stop or leaving the meeting during preflight', async () => {
+  for (const outcome of ['stop', 'leave', 'submit']) {
+    response = idle;
+    const commit = deferred<void>();
+    saveDefault = () => commit.promise;
+    const saving = setDefaultTemplate('review');
+    const root = await mount();
+    await act(async () => { void current.handleGenerateSummary(); });
+    expect(calls.some(([cmd]) => cmd === 'api_process_transcript')).toBe(false);
+    if (outcome === 'stop') await act(async () => current.handleStopGeneration());
+    if (outcome === 'leave') await act(async () => root.unmount());
+    await act(async () => { commit.resolve(); await saving; });
+    const starts = calls.filter(([cmd]) => cmd === 'api_process_transcript');
+    expect(starts).toHaveLength(outcome === 'submit' ? 1 : 0);
+    if (outcome === 'submit') expect(starts[0][1].templateId).toBeNull();
+    if (outcome !== 'leave') await act(async () => root.unmount());
+  }
+});
+
+test('a rejected override restores the edited summary without retrying with the default', async () => {
+  response = { ...completed, data: previous, userEdited: true };
+  await act(async () => { roots.push(create(<MeetingWithTemplates />)); });
+  act(() => picker.handleTemplateSelection('daily_standup', 'Daily Standup'));
+  start = async () => { throw new Error('Selected summary template is unavailable.'); };
+  await act(async () => current.handleRegenerateSummary());
+  expect(current.summaryStatus).toBe('error');
+  expect(current.summaryError).toContain('template is unavailable');
+  expect(current.userEdited).toBe(true);
+  expect(updates.at(-1)).toEqual({ value: previous, auto: false });
+  expect(calls.filter(([cmd]) => cmd === 'api_process_transcript')).toEqual([
+    ['api_process_transcript', expect.objectContaining({ templateId: 'daily_standup' })],
+  ]);
+});
+
+test('manual Generate with an explicit choice snapshots that choice during transcript preparation', async () => {
+  response = idle;
+  await act(async () => { roots.push(create(<MeetingWithTemplates />)); });
+  const late = deferred<typeof transcript>();
+  fetchText = () => late.promise;
+  act(() => picker.handleTemplateSelection('daily_standup', 'Daily Standup'));
+  await act(async () => { void current.handleGenerateSummary(); });
+  act(() => picker.handleTemplateSelection('review', 'Review'));
+  expect(picker.templateOverride).toBeNull();
+  await act(async () => late.resolve(transcript));
+  expect(calls.filter(([cmd]) => cmd === 'api_process_transcript')).toEqual([
+    ['api_process_transcript', expect.objectContaining({ templateId: 'daily_standup' })],
+  ]);
+});
 
 test('a recovered run outlives 200 polls with one timer and one terminal refresh', async () => {
   await mount();

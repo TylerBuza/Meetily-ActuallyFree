@@ -13,7 +13,7 @@ import Analytics from '@/lib/analytics';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
-import { TemplateEditorModal } from '@/components/MeetingDetails/TemplateEditorModal';
+import { MeetingTemplateManager } from '@/components/SummaryTemplateSettings';
 import { MeetingExportDialog } from '@/components/MeetingDetails/MeetingExportDialog';
 import { PostCallProcessingDialog } from '@/components/MeetingDetails/PostCallProcessingDialog';
 import { ModelConfig } from '@/components/ModelSettingsModal';
@@ -120,7 +120,7 @@ export default function PageContent({
   const [regenerateRequest, setRegenerateRequest] = useState<{ open: boolean; context: string; reason?: string } | null>(null);
 
   const meetingData = useMeetingData({ meeting, summaryData });
-  const templates = useTemplates();
+  const templates = useTemplates(meeting.id);
   const meetingOperations = useMeetingOperations({ meeting });
   const audio = useMeetingAudio(meeting.id);
   // Labs: waveform and slower speeds in the player, Clean/Verbatim transcript.
@@ -214,7 +214,7 @@ export default function PageContent({
     transcripts: meetingData.transcripts,
     modelConfig,
     isModelConfigLoading: false,
-    selectedTemplate: templates.selectedTemplate,
+    templateOverride: templates.templateOverride,
     onMeetingUpdated,
     setAiSummary,
     onOpenModelSettings: () => openModelSettingsRef.current?.(),
@@ -554,6 +554,7 @@ export default function PageContent({
             templates={templates.availableTemplates}
             selectedTemplate={templates.selectedTemplate}
             onTemplateSelect={templates.handleTemplateSelection}
+            onRetryTemplates={templates.loadError ? templates.refreshTemplates : undefined}
             onManageTemplates={() => setTemplateEditorOpen(true)}
             regenerateRequest={regenerateRequest}
             onRegenerateRequestHandled={() => setRegenerateRequest(null)}
@@ -588,13 +589,7 @@ export default function PageContent({
         onMerge={mergeSpeakers}
         colorIndexOf={colorIndexOf}
       />
-      <TemplateEditorModal
-        open={templateEditorOpen}
-        onClose={() => setTemplateEditorOpen(false)}
-        availableTemplates={templates.availableTemplates}
-        onSave={templates.saveCustomTemplate}
-        onDelete={templates.deleteCustomTemplate}
-      />
+      {templateEditorOpen && <MeetingTemplateManager templates={templates} onClose={() => setTemplateEditorOpen(false)} />}
       <MeetingExportDialog
         open={exportOpen}
         onOpenChange={setExportOpen}

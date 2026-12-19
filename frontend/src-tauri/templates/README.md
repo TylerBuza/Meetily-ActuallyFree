@@ -2,7 +2,9 @@
 
 This directory contains template definitions for meeting summary generation.
 
-## Available Templates
+## Embedded templates
+
+The app also discovers other bundled `.json` files in this directory.
 
 ### 1. `daily_standup.json`
 Time-boxed daily updates template designed for engineering/product teams.
@@ -30,14 +32,14 @@ Each template JSON file follows this schema:
 
 ```json
 {
-  "name": "Template Name",
-  "description": "Brief description of the template's purpose",
+  "name": "Decision review",
+  "description": "Record decisions and their owners.",
   "sections": [
     {
-      "title": "Section Title",
-      "instruction": "Instructions for the LLM on what to extract/include",
-      "format": "paragraph|list|string",
-      "item_format": "Optional: Markdown table format for list items"
+      "title": "Decisions",
+      "instruction": "List each decision with its owner if one was named",
+      "format": "list",
+      "item_format": "**Decision** — Owner"
     }
   ]
 }
@@ -45,13 +47,17 @@ Each template JSON file follows this schema:
 
 ## Custom Templates
 
-Users can add custom templates to the application data directory:
+Use **Settings → Summaries → Summary templates** to create, edit and delete
+templates or choose the default. For storage, fallback and submission behavior
+see [Summary templates](../../../docs/SUMMARY_TEMPLATES.md).
+Custom files live under `templates/` in `paths::install_data_root()`:
 
 - **macOS**: `~/Library/Application Support/Meetily/templates/`
-- **Windows**: `%APPDATA%\Meetily\templates\`
-- **Linux**: `~/.config/Meetily/templates/`
+- **Windows/Linux**: `<exe dir>/data/templates/` when writable, otherwise
+  `Meetily/templates/` under the OS data directory.
 
-Custom templates override built-in templates with the same filename.
+Pre-existing custom files with a matching filename override the built-in
+definition. New templates in the editor receive unique IDs.
 
 ## Template Fields
 
@@ -63,7 +69,7 @@ Custom templates override built-in templates with the same filename.
 ### Section Object
 - `title` (required): Section heading text
 - `instruction` (required): LLM guidance for this section
-- `format` (required): One of `"paragraph"`, `"list"`, or `"string"`
+- `format` (required): One of `"paragraph"`, `"list"`, `"table"` or `"string"`
 - `item_format` (optional): Markdown formatting hint for list items (e.g., table structure)
 - `example_item_format` (optional): Alternative formatting hint
 
@@ -82,5 +88,5 @@ let available = templates::list_templates();
 
 // Validate custom template JSON
 let custom_json = std::fs::read_to_string("custom.json")?;
-let validated = templates::validate_template(&custom_json)?;
+let validated = templates::validate_and_parse_template(&custom_json)?;
 ```

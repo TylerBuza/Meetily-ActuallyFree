@@ -12,6 +12,7 @@ import { MotionGlobalConfig } from 'framer-motion';
 import * as fx from './fixtures';
 import { handleLiveCommand } from './live';
 import { CUSTOM_CHROME_CLASS } from '@/lib/window-chrome';
+import type { TemplateDefinition } from '@/lib/summary-templates';
 import { replaceSpeakerComponent, splitSpeakerLabel } from '@/utils/speakerUtils';
 
 type Args = Record<string, any>;
@@ -34,6 +35,12 @@ interface ActionItemRow {
   updatedAt: string;
 }
 
+const builtInTemplates = [
+  { id: 'standard_meeting', name: 'Standard Meeting Notes', description: 'Summary, decisions, action items' },
+  { id: 'daily_standup', name: 'Daily Standup', description: 'Updates and blockers' },
+  { id: 'sales_call', name: 'Sales call', description: 'Needs, objections, next steps' },
+];
+
 const state = {
   meetings: fx.meetings.map((meeting) => ({ ...meeting })),
   groups: fx.groups.map((group) => ({ ...group, createdAt: new Date(Date.now() - 60 * 86_400_000).toISOString() })),
@@ -43,6 +50,8 @@ const state = {
   summaries: new Map<string, string | null>(),
   summaryChanges: new Map<string, 'edited' | 'extracted'>(),
   summaryTimeout: { minutes: 5 } as { minutes: number } | 'unlimited',
+  defaultTemplate: 'standard_meeting',
+  customTemplates: new Map<string, TemplateDefinition>(),
   actionItems: [] as ActionItemRow[],
   actionSynced: new Set<string>(),
   transcripts: new Map<string, fx.PreviewTranscript[]>(),
@@ -485,10 +494,30 @@ function handle(cmd: string, args: Args): unknown {
       return { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v3-int8', apiKey: null };
     case 'api_list_templates':
       return [
-        { id: 'standard_meeting', name: 'Standard meeting', description: 'Summary, decisions, action items' },
-        { id: 'daily_standup', name: 'Daily standup', description: 'Updates and blockers' },
-        { id: 'sales_call', name: 'Sales call', description: 'Needs, objections, next steps' },
-      ];
+        ...builtInTemplates.map(t => ({ ...t, isCustom: false })),
+        ...Array.from(state.customTemplates, ([id, { name, description }]) => ({ id, name, description, isCustom: true })),
+      ].map(t => ({ ...t, isDefault: t.id === state.defaultTemplate }));
+    case 'api_get_template_details': {
+      const definition = state.customTemplates.get(args.templateId);
+      if (!definition) throw new Error('Unknown custom template');
+      return { id: args.templateId, definition, sections: definition.sections.map(s => s.title) };
+    }
+    case 'api_set_default_template':
+      if (!state.customTemplates.has(args.templateId) && !builtInTemplates.some(t => t.id === args.templateId)) {
+        throw new Error('Unknown template');
+      }
+      state.defaultTemplate = args.templateId;
+      return null;
+    case 'api_save_custom_template':
+      if (builtInTemplates.some(t => t.id === args.templateId) || state.customTemplates.has(args.templateId) !== !!args.editing) {
+        throw new Error('Cannot save template');
+      }
+      state.customTemplates.set(args.templateId, JSON.parse(args.templateJson));
+      return args.templateId;
+    case 'api_delete_custom_template':
+      if (!state.customTemplates.delete(args.templateId)) throw new Error('Unknown custom template');
+      if (args.templateId === state.defaultTemplate) state.defaultTemplate = 'standard_meeting';
+      return null;
     case 'diarization_models_available':
       return true;
     case 'diarization_get_status': {

@@ -1,79 +1,68 @@
-import { useState, useEffect, useCallback } from 'react';
-import { invoke as invokeTauri } from '@tauri-apps/api/core';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import Analytics from '@/lib/analytics';
+import { listTemplates, onTemplatesChanged, waitForTemplateChange, type TemplateInfo } from '@/lib/summary-templates';
 
-export function useTemplates() {
-  const [availableTemplates, setAvailableTemplates] = useState<Array<{
-    id: string;
-    name: string;
-    description: string;
-  }>>([]);
-  const [selectedTemplate, setSelectedTemplate] = useState<string>('standard_meeting');
+export function useTemplates(meetingId?: string) {
+  const [rows, setRows] = useState<TemplateInfo[]>([]);
+  const availableTemplates = useMemo(() => [...rows].sort((a, b) =>
+    Number(b.isDefault) - Number(a.isDefault) || Number(b.isCustom) - Number(a.isCustom) || a.name.localeCompare(b.name)
+  ), [rows]);
+  const [loadError, setLoadError] = useState(false);
+  const [selection, setSelection] = useState<{ meetingId: string; id: string } | null>(null);
+  const read = useRef(0);
 
   const refreshTemplates = useCallback(async () => {
+    const request = ++read.current;
+    setLoadError(false);
     try {
-      const templates = await invokeTauri('api_list_templates') as Array<{
-        id: string;
-        name: string;
-        description: string;
-      }>;
-      setAvailableTemplates(templates);
-      return templates;
-    } catch (error) {
-      console.error('Failed to fetch templates:', error);
-      return [];
-    }
-  }, []);
-
-  // Fetch available templates on mount
-  useEffect(() => {
-    void refreshTemplates();
-  }, [refreshTemplates]);
-
-  // Create or overwrite a custom template. `templateJson` must match the template schema.
-  const saveCustomTemplate = useCallback(async (templateId: string, templateJson: string) => {
-    const savedId = await invokeTauri('api_save_custom_template', {
-      templateId,
-      templateJson,
-    }) as string;
-    await refreshTemplates();
-    Analytics.trackFeatureUsed('template_saved');
-    return savedId;
-  }, [refreshTemplates]);
-
-  // Delete a custom template (built-ins are not deletable).
-  const deleteCustomTemplate = useCallback(async (templateId: string) => {
-    await invokeTauri('api_delete_custom_template', { templateId });
-    await refreshTemplates();
-    Analytics.trackFeatureUsed('template_deleted');
-    if (selectedTemplate === templateId) setSelectedTemplate('standard_meeting');
-  }, [refreshTemplates, selectedTemplate]);
-
-  const isCustomTemplate = useCallback(async (templateId: string): Promise<boolean> => {
-    try {
-      return await invokeTauri('api_is_custom_template', { templateId }) as boolean;
+      await waitForTemplateChange();
+      if (request !== read.current) return;
+      const templates = await listTemplates();
+      if (request !== read.current) return;
+      if (templates.filter(template => template.isDefault).length !== 1) throw new Error('Invalid template default');
+      setRows(templates);
+      setSelection(current => current && templates.some(t => t.id === current.id) ? current : null);
     } catch {
-      return false;
+      if (request === read.current) setLoadError(true);
     }
   }, []);
 
-  // Handle template selection
-  const handleTemplateSelection = useCallback((templateId: string, templateName: string) => {
-    setSelectedTemplate(templateId);
-    toast.success('Template selected', {
-      description: `Using "${templateName}" template for summary generation`,
+  useEffect(() => {
+    setSelection(null);
+    void refreshTemplates();
+    const unsubscribe = onTemplatesChanged((command, id) => {
+      if (command === 'api_delete_custom_template') {
+        // Removing a legacy override can reveal a built-in with the same ID.
+        setSelection(current => current?.id === id ? null : current);
+        setRows(current => current.filter(t => t.id !== id));
+      } else if (command === 'api_set_default_template') {
+        setRows(current => current.map(t => ({ ...t, isDefault: t.id === id })));
+      }
+      void refreshTemplates();
     });
-    Analytics.trackFeatureUsed('template_selected');
-  }, []);
+    return () => {
+      ++read.current;
+      unsubscribe();
+    };
+  }, [meetingId, refreshTemplates]);
 
+  const handleTemplateSelection = useCallback((id: string, name: string) => {
+    const chosen = availableTemplates.find(template => template.id === id);
+    if (!meetingId || !chosen) return;
+    setSelection(chosen.isDefault ? null : { meetingId, id });
+    toast.success(`Using “${name}” for this meeting`);
+  }, [availableTemplates, meetingId]);
+
+  // The picker shows the current default; only an explicit choice belongs in
+  // the request. Native code resolves null even before the first list reply.
+  const templateOverride = selection && selection.meetingId === meetingId ? selection.id : null;
+  const selectedTemplate = templateOverride ?? availableTemplates.find(t => t.isDefault)?.id ?? '';
   return {
     availableTemplates,
     selectedTemplate,
+    templateOverride,
     handleTemplateSelection,
+    loadError,
     refreshTemplates,
-    saveCustomTemplate,
-    deleteCustomTemplate,
-    isCustomTemplate,
   };
 }
