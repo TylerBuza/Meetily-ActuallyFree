@@ -425,8 +425,12 @@ pub async fn api_process_transcript<R: Runtime>(
 
     let pool = state.db_manager.pool().clone();
     let final_prompt = custom_prompt.unwrap_or_else(|| "".to_string());
-    let final_template_id = template_id.unwrap_or_else(|| "daily_standup".to_string());
     let run = SummaryRun::start(&pool, &m_id, &LLMProvider::from_str(&model)?).await?;
+    // Hold the reservation during disk access, but leave prior content alone if
+    // resolution fails. Automatic starts can arrive before the picker has loaded.
+    let template =
+        super::templates::with_catalog(move |catalog| catalog.resolve(template_id.as_deref()))
+            .await?;
     let process_id = run.id.clone();
 
     // Normalise empty / whitespace-only to None so "" and null behave identically
@@ -465,7 +469,7 @@ pub async fn api_process_transcript<R: Runtime>(
             model,
             model_name,
             final_prompt,
-            final_template_id,
+            template,
             summary_language,
         )
         .await;

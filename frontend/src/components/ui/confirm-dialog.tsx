@@ -20,6 +20,8 @@ export interface ConfirmDialogProps {
   description?: React.ReactNode
   confirmLabel?: string
   cancelLabel?: string
+  initialFocus?: "confirm" | "cancel"
+  onCloseAutoFocus?: React.ComponentProps<typeof DialogContent>["onCloseAutoFocus"]
   /** `danger` for destructive actions (delete, remove). */
   variant?: "default" | "danger"
   onConfirm: () => void | Promise<void>
@@ -33,6 +35,8 @@ export function ConfirmDialog({
   description,
   confirmLabel = "Confirm",
   cancelLabel = "Cancel",
+  initialFocus = "confirm",
+  onCloseAutoFocus,
   variant = "default",
   onConfirm,
 }: ConfirmDialogProps) {
@@ -50,7 +54,7 @@ export function ConfirmDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !working && onOpenChange(next)}>
-      <DialogContent className="max-w-md" showCloseButton={false}>
+      <DialogContent className="max-w-md" showCloseButton={false} onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader className="pr-0">
           <div className="flex items-start gap-3">
             {variant === "danger" && (
@@ -68,7 +72,13 @@ export function ConfirmDialog({
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={working}>
             {cancelLabel}
           </Button>
-          <Button variant={variant === "danger" ? "danger" : "primary"} onClick={confirm} loading={working} autoFocus>
+          {/* For cancel, let Radix focus the first action after it pauses the parent focus trap. */}
+          <Button
+            variant={variant === "danger" ? "danger" : "primary"}
+            onClick={confirm}
+            loading={working}
+            autoFocus={initialFocus === "confirm"}
+          >
             {confirmLabel}
           </Button>
         </DialogFooter>

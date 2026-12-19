@@ -336,7 +336,8 @@ fn require_meaningful_summary(markdown: &str, stage: &str) -> Result<String, Str
 /// * `api_key` - API key for the provider
 /// * `text` - Full transcript text to summarize
 /// * `custom_prompt` - Optional user-provided context
-/// * `template_id` - Template identifier (e.g., "daily_standup", "standard_meeting")
+/// * `_template_id` - Retained for callers; legacy IDs can contain private names
+/// * `template` - Parsed at submission so edits during generation affect only later runs
 /// * `token_threshold` - Token limit for single-pass processing (default 4000)
 /// * `ollama_endpoint` - Optional custom Ollama endpoint
 /// * `custom_openai_endpoint` - Optional custom OpenAI-compatible endpoint
@@ -360,7 +361,7 @@ pub async fn generate_meeting_summary(
     api_key: &str,
     text: &str,
     custom_prompt: &str,
-    template_id: &str,
+    _template_id: &str,
     template: &Template,
     token_threshold: usize,
     ollama_endpoint: Option<&str>,
@@ -497,7 +498,8 @@ pub async fn generate_meeting_summary(
             };
         }
 
-        info!("Generating final markdown report with template: {}", template_id);
+        // Existing custom IDs may contain user-entered names.
+        info!("Generating final markdown report");
 
         // Generate markdown structure and section instructions using template methods
         let clean_template_markdown = template.to_markdown_structure();

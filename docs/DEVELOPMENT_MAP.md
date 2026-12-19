@@ -219,6 +219,8 @@ source labels rather than guessing a speaker or switching engines.
 Summary request timeouts, cancellation and restart recovery, generated-title
 ownership and completion refresh are documented in
 [SUMMARY_GENERATED_TITLES.md](SUMMARY_GENERATED_TITLES.md).
+For Settings → Summaries, the meeting picker, and native template selection
+before an automatic or manual run, see [SUMMARY_TEMPLATES.md](SUMMARY_TEMPLATES.md).
 
 `diarization/mod.rs` owns persisted engine settings and offline command dispatch.
 Nemotron is Auto-detect only; manual counts belong to Pyannote. Rerunning speaker

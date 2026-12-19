@@ -3,6 +3,7 @@ import { Transcript, Summary } from '@/types';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { watchSummary, type SummarySnapshot, type SummaryStatus } from '@/lib/summary-watch';
 import { parseSummaryData } from '@/lib/summary-markdown';
+import { waitForTemplateChange } from '@/lib/summary-templates';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
@@ -89,7 +90,8 @@ interface UseSummaryGenerationProps {
   transcripts: Transcript[];
   modelConfig: ModelConfig;
   isModelConfigLoading: boolean;
-  selectedTemplate: string;
+  /** null lets the native worker use the saved default, even on a cold start. */
+  templateOverride: string | null;
   onMeetingUpdated?: () => Promise<void>;
   setAiSummary: (summary: Summary | null, canAutoGenerate?: boolean) => void;
   onOpenModelSettings?: () => void;
@@ -102,7 +104,7 @@ export function useSummaryGeneration({
   transcripts,
   modelConfig,
   isModelConfigLoading,
-  selectedTemplate,
+  templateOverride,
   onMeetingUpdated,
   setAiSummary,
   onOpenModelSettings,
@@ -312,8 +314,6 @@ export function useSummaryGeneration({
         throw new Error('No transcript text available. Please add some text first.');
       }
 
-      console.log('Processing transcript with template:', selectedTemplate);
-
       // Calculate time since recording
       const timeSinceRecording = (Date.now() - new Date(meeting.created_at).getTime()) / 60000; // minutes
 
@@ -345,6 +345,8 @@ export function useSummaryGeneration({
         isCurrentRequest,
       );
       if (!isCurrentRequest()) return false;
+      await waitForTemplateChange();
+      if (!isCurrentRequest()) return false;
 
       // Process transcript and get process_id
       submitted = true;
@@ -356,7 +358,7 @@ export function useSummaryGeneration({
         chunkSize: 40000,
         overlap: 1000,
         customPrompt: customPrompt,
-        templateId: selectedTemplate,
+        templateId: templateOverride,
         summaryLanguage,
       }).finally(() => {
         if (pendingStarts.get(requestMeetingId) === start) pendingStarts.delete(requestMeetingId);
@@ -399,7 +401,7 @@ export function useSummaryGeneration({
     meeting.id,
     meeting.created_at,
     modelConfig,
-    selectedTemplate,
+    templateOverride,
   ]);
 
   // Helper function to fetch ALL transcripts for summary generation
@@ -505,7 +507,6 @@ export function useSummaryGeneration({
     console.log('🚀 Starting summary generation with config:', {
       provider: modelConfig.provider,
       model: modelConfig.model,
-      template: selectedTemplate
     });
 
     // Check if Ollama provider has models available
@@ -713,7 +714,7 @@ export function useSummaryGeneration({
       customPrompt,
       requestGeneration,
     });
-  }, [meeting.id, fetchAllTranscripts, buildSummaryTranscriptPayload, processSummary, modelConfig, isModelConfigLoading, selectedTemplate, onOpenModelSettings]);
+  }, [meeting.id, fetchAllTranscripts, buildSummaryTranscriptPayload, processSummary, modelConfig, isModelConfigLoading, onOpenModelSettings]);
 
   // Public API: Regenerate summary from the current saved transcript
   const handleRegenerateSummary = useCallback(async (customPrompt = '') => {
