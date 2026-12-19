@@ -14,7 +14,7 @@ import {
   type AudioDeviceOption,
 } from '@/lib/audio-devices';
 import { useI18n } from '@/i18n';
-import { isComposing } from '@/lib/keyboard';
+import { preventImeDismiss } from '@/lib/keyboard';
 
 let levelMonitorQueue: Promise<void> = Promise.resolve();
 
@@ -224,7 +224,7 @@ export function RecordingVoiceLane({
           sideOffset={10}
           className="w-[320px] overflow-visible rounded-2xl border-0 bg-transparent p-0 text-af-text shadow-lg"
           onOpenAutoFocus={(event) => event.preventDefault()}
-          onEscapeKeyDown={(event) => { if (isComposing(event)) event.preventDefault(); }}
+          onEscapeKeyDown={preventImeDismiss}
         >
           <AudioDeviceCard
             kind={kind === 'mic' ? 'mic' : 'system'}

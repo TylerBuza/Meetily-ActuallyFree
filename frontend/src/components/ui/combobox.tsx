@@ -4,6 +4,7 @@ import * as React from "react"
 import { Check, ChevronDown, Plus } from "lucide-react"
 
 import { cn } from "@/lib/utils"
+import { preventImeDismiss } from "@/lib/keyboard"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import {
   Command,
@@ -140,7 +141,12 @@ export function Combobox({
           </button>
         )}
       </PopoverTrigger>
-      <PopoverContent align={align} side={side} className={cn("w-72 overflow-hidden p-0", contentClassName)}>
+      <PopoverContent
+        align={align}
+        side={side}
+        className={cn("w-72 overflow-hidden p-0", contentClassName)}
+        onEscapeKeyDown={preventImeDismiss}
+      >
         <Command label={searchPlaceholder ?? t('ui.searchPlaceholder')}>
           <CommandInput value={query} onValueChange={setQuery} placeholder={searchPlaceholder ?? t('ui.searchPlaceholder')} />
           <CommandList className="max-h-72 p-1">

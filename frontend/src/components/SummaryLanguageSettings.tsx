@@ -6,7 +6,7 @@ import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover
 import { LanguagePickerPopover } from '@/components/LanguagePickerPopover';
 import { useRecentLanguages } from '@/hooks/useRecentLanguages';
 import { labelForCode } from '@/lib/summary-languages';
-import { isComposing } from '@/lib/keyboard';
+import { preventImeDismiss } from '@/lib/keyboard';
 import { useI18n } from '@/i18n';
 
 export function SummaryLanguageSettings() {
@@ -84,7 +84,7 @@ export function SummaryLanguageSettings() {
           <PopoverContent
             align="start"
             className="w-auto p-0 border-0 shadow-none bg-transparent"
-            onEscapeKeyDown={(event) => { if (isComposing(event)) event.preventDefault(); }}
+            onEscapeKeyDown={preventImeDismiss}
           >
             <LanguagePickerPopover
               mode="settings"

@@ -11,7 +11,7 @@ import { fieldClass } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { displayTime, formatTime, parseTime, parseTypedTime, usesTwelveHourClock } from '@/lib/schedule';
 import { useI18n } from '@/i18n';
-import { isComposing } from '@/lib/keyboard';
+import { isComposing, preventImeDismiss } from '@/lib/keyboard';
 
 const STEP = 15;
 const ROW_HEIGHT = 32;
@@ -134,6 +134,7 @@ export function TimePicker({ value, onChange, disabled, className, 'aria-label':
       <PopoverContent
         align="start"
         className="w-48 p-1"
+        onEscapeKeyDown={preventImeDismiss}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           inputRef.current?.focus();

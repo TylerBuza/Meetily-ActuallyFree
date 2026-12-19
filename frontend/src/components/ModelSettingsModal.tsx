@@ -39,7 +39,7 @@ import {
 } from '@/lib/claude-cli';
 import { toast } from 'sonner';
 import { claudeOutputBudget, parseClaudeOutputTokens } from '@/lib/claude-output-tokens';
-import { isComposing } from '@/lib/keyboard';
+import { isComposing, preventImeDismiss } from '@/lib/keyboard';
 import { modelErrorDetail } from '@/lib/model-display';
 import { LOCALES, tNow, translate, useI18n } from '@/i18n';
 
@@ -980,7 +980,7 @@ export function ModelSettingsModal({
                 <PopoverContent
                   className="w-[250px] p-0"
                   align="start"
-                  onEscapeKeyDown={(event) => { if (isComposing(event)) event.preventDefault(); }}
+                  onEscapeKeyDown={preventImeDismiss}
                 >
                   <Command label={t('modelManagers.searchModels')}>
                     <CommandInput

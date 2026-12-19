@@ -5,14 +5,16 @@ import { renderLocalized } from './render'
 
 // Keep the real input, draft, selection and button logic; omit the DOM portals.
 const wrap = ({ children }: { children: React.ReactNode }) => <>{children}</>
-mock.module('@/components/ui/popover', () => ({ Popover: wrap, PopoverContent: wrap, PopoverTrigger: wrap }))
+const popoverContent = ({ children }: React.PropsWithChildren<{ onEscapeKeyDown: (event: KeyboardEvent) => void }>) => <>{children}</>
+mock.module('@/components/ui/popover', () => ({ Popover: wrap, PopoverContent: popoverContent, PopoverTrigger: wrap }))
 mock.module('@/components/ui/command', () => ({
   Command: wrap, CommandList: wrap, CommandGroup: wrap, CommandEmpty: wrap, CommandSeparator: () => null,
   CommandInput: (props: any) => <input {...props} />,
   CommandItem: ({ children, onSelect }: any) => <button onClick={onSelect}>{children}</button>,
 }))
-mock.module('@/components/ui/dialog', () => ({
-  Dialog: wrap, DialogContent: wrap, DialogTitle: wrap, DialogDescription: wrap, DialogHeader: wrap, DialogFooter: wrap,
+mock.module('@radix-ui/react-dialog', () => ({
+  Root: wrap, Portal: wrap, Overlay: 'aside', Content: 'section', Close: 'button',
+  Title: 'h2', Description: 'p', Trigger: wrap,
 }))
 mock.module('@/components/ui/select', () => ({
   Select: (props: any) => <select value={props.value} onChange={props.onValueChange}>{props.children}</select>,
@@ -26,12 +28,37 @@ mock.module('@/hooks/usePlatform', () => ({ useIsLinux: () => false }))
 const { TimePicker } = await import('../../src/components/ui/time-picker')
 const { EditableTitle } = await import('../../src/components/ui/editable-title')
 const { Combobox } = await import('../../src/components/ui/combobox')
+const { DialogContent } = await import('../../src/components/ui/dialog')
 const { ConfirmDialog } = await import('../../src/components/ui/confirm-dialog')
 const { TemplateEditorModal } = await import('../../src/components/MeetingDetails/TemplateEditorModal')
 const { PermissionWarning } = await import('../../src/components/PermissionWarning')
 
 const key = (key: string, isComposing = false, keyCode = 0) =>
   ({ key, keyCode, nativeEvent: { isComposing }, preventDefault: mock(() => {}) })
+
+function escapePrevented(handle: (event: KeyboardEvent) => void, flags = {}) {
+  const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape', ...flags }) as KeyboardEvent
+  act(() => handle(event))
+  return event.defaultPrevented
+}
+
+test('dialog Escape respects composition, the caller’s processing lock and ordinary dismissal', () => {
+  let busy = true
+  const handle = mock((event: KeyboardEvent) => { if (busy) event.preventDefault() })
+  const { root, change } = renderLocalized(<DialogContent onEscapeKeyDown={handle}><input /></DialogContent>)
+  const onEscape = () => root.findByType('section').props.onEscapeKeyDown
+  const label = root.findByProps({ className: 'sr-only' })
+  expect(label.children).toEqual(['Close'])
+  expect(escapePrevented(onEscape(), { isComposing: true })).toBe(true)
+  change('zh-CN')
+  expect(label.children).toEqual(['关闭'])
+  expect(escapePrevented(onEscape(), { isComposing: false, keyCode: 229 })).toBe(true)
+  expect(handle).not.toHaveBeenCalled()
+  expect(escapePrevented(onEscape())).toBe(true)
+  busy = false
+  expect(escapePrevented(onEscape())).toBe(false)
+  expect(handle).toHaveBeenCalledTimes(2)
+})
 
 test('time validation, active option and typed HH:MM survive a language change', () => {
   const onChange = mock((_value: string) => {})
@@ -43,6 +70,9 @@ test('time validation, active option and typed HH:MM survive a language change',
   change('zh-CN')
   expect(text()).toContain('选择时间')
   expect(field()['aria-label']).toBe('输入时间')
+  const onEscape = root.findByType(popoverContent).props.onEscapeKeyDown
+  expect(escapePrevented(onEscape, { keyCode: 229 })).toBe(true)
+  expect(escapePrevented(onEscape)).toBe(false)
   expect(field().value).toBe('26:12')
   expect(root.findByProps({ id: field()['aria-describedby'] }).children).toEqual(['时间无效'])
   act(() => field().onKeyDown(key('Enter')))
@@ -94,6 +124,9 @@ test('search and create labels change around the same typed query and selected I
   expect(text()).toContain('Select…')
   act(() => root.findByType('input').props.onValueChange(query))
   change('zh-CN')
+  const onEscape = root.findByType(popoverContent).props.onEscapeKeyDown
+  expect(escapePrevented(onEscape, { isComposing: true })).toBe(true)
+  expect(escapePrevented(onEscape)).toBe(false)
   expect(root.findByType('input').props.value).toBe(query)
   expect(text()).toContain(`创建“${query}”`)
   expect(onCreate).not.toHaveBeenCalled()
@@ -137,6 +170,8 @@ test('template fields retain instructions and save the original format, ID and J
   await act(async () => button('保存模板').props.onClick())
   expect(toast.error.mock.calls.at(-1)?.[0]).toContain('英文字母')
   expect(save).not.toHaveBeenCalled()
+  expect(escapePrevented(root.findByType('section').props.onEscapeKeyDown, { isComposing: true })).toBe(true)
+  expect(close).not.toHaveBeenCalled()
   act(() => root.findAllByType('input')[0].props.onChange({ target: { value: name } }))
   expect(root.findAllByType('option').map(option => option.children[0])).toEqual(['列表', '段落', '表格', '单行'])
   change('en')
