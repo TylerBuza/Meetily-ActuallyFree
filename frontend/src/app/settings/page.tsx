@@ -14,6 +14,7 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { Button } from '@/components/ui/button';
 import { PreferenceSettings } from '@/components/PreferenceSettings';
+import { UiLanguagePicker } from '@/components/settings/UiLanguagePicker';
 import { RecordingSettings } from '@/components/RecordingSettings';
 import { TranscriptSettings } from '@/components/TranscriptSettings';
 import { LanguageSelection } from '@/components/LanguageSelection';
@@ -151,7 +152,12 @@ function SettingsInner() {
             <p className="mt-1 text-sm text-af-text-3">{section.description}</p>
           </header>
           <div className="af-settings space-y-5">
-            {active === 'general' && <PreferenceSettings />}
+            {active === 'general' && (
+              <>
+                <UiLanguagePicker />
+                <PreferenceSettings />
+              </>
+            )}
             {active === 'recording' && (
               <>
                 <RecordingSettings />

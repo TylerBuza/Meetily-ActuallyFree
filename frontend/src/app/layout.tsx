@@ -11,6 +11,8 @@ import { X } from 'lucide-react'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
+import { I18nProvider, useI18n } from '@/i18n'
+import { UiLanguagePicker } from '@/components/settings/UiLanguagePicker'
 import { launchRecording, prepareRecordingLaunch, requestRecordingStop } from '@/lib/recording-launch'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
@@ -137,7 +139,19 @@ function ConditionalImportDialog({
   );
 }
 
-// export { metadata } from './metadata'
+type StartupError = 'app.startupSlow' | 'app.startupError'
+
+// Keep locale subscriptions out of the shell's startup and recording effects.
+function StartupStatus({ error, retry }: { error: StartupError | null; retry: () => void }) {
+  const { t } = useI18n()
+  return (
+    <main className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--af-bg)] text-af-text">
+      {error && <UiLanguagePicker compact />}
+      <p role="status">{t(error ?? 'app.checkingSetup')}</p>
+      {error && <button onClick={retry}>{t('common.retry')}</button>}
+    </main>
+  )
+}
 
 export default function RootLayout({
   children,
@@ -153,7 +167,7 @@ export default function RootLayout({
   const [onboardingCompleted, setOnboardingCompleted] = useState(false)
   // Paint a retryable startup screen until native setup status is known.
   const [startupResolved, setStartupResolved] = useState(false)
-  const [startupError, setStartupError] = useState<string | null>(null)
+  const [startupError, setStartupError] = useState<StartupError | null>(null)
   const [startupAttempt, setStartupAttempt] = useState(0)
   const [pendingCrashReport, setPendingCrashReport] = useState<PendingCrashReport | null>(null)
   const [recordingNoticeAcknowledged, setRecordingNoticeAcknowledged] = useState(false)
@@ -203,7 +217,7 @@ export default function RootLayout({
   useEffect(() => {
     let cancelled = false
     const timer = window.setTimeout(() => {
-      if (!cancelled) setStartupError('Setup status is taking longer than expected.')
+      if (!cancelled) setStartupError('app.startupSlow')
     }, 8000)
 
     const initializeStartup = async () => {
@@ -229,7 +243,7 @@ export default function RootLayout({
         console.warn('[Layout] Could not resolve Tauri startup state:', error)
         if (cancelled) return
         window.clearTimeout(timer)
-        setStartupError('Unable to check setup status. Please retry.')
+        setStartupError('app.startupError')
       }
     }
 
@@ -475,7 +489,7 @@ export default function RootLayout({
           <script dangerouslySetInnerHTML={{ __html: inlineChunkErrorHandler }} />
         </head>
         <body className="font-sans antialiased bg-transparent">
-          {children}
+          <I18nProvider>{children}</I18nProvider>
         </body>
       </html>
     )
@@ -489,11 +503,9 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: inlineChunkErrorHandler }} />
       </head>
       <body className="font-sans antialiased">
+        <I18nProvider>
         {!startupResolved || startupError ? (
-          <main className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--af-bg)] text-af-text">
-            <p role="status">{startupError ?? 'Checking setup…'}</p>
-            {startupError && <button onClick={() => { setStartupError(null); setStartupAttempt(value => value + 1); }}>Retry</button>}
-          </main>
+          <StartupStatus error={startupError} retry={() => { setStartupError(null); setStartupAttempt(value => value + 1); }} />
         ) : pendingCrashReport ? (
           <>
             <div className="h-screen bg-[var(--af-bg)]" />
@@ -581,6 +593,7 @@ export default function RootLayout({
             },
           }}
         />
+        </I18nProvider>
       </body>
     </html>
   )

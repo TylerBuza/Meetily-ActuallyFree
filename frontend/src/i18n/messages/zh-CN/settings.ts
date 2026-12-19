@@ -30,10 +30,11 @@ const settings: Messages['settings'] = {
   aboutDescription: '版本、更新与相关链接。',
   importTitle: '导入录音',
   importDescription: '转写已有的音频文件。你也可以把文件拖到窗口中的任意位置。',
-  uiLanguageTitle: '语言',
+  uiLanguageTitle: '界面语言',
   uiLanguageDescription:
     'Meetily 界面中按钮、标签和提示所使用的语言。转写语言和摘要输出语言是另外的独立设置。',
   uiLanguageApplied: '立即生效。',
+  uiLanguageSaveFailed: '无法保存界面语言。更改仅在当前窗口中生效，重新加载后将失效。',
   themeTitle: '主题',
   themeDescription: '应用于所有窗口，包括悬浮录制栏。',
   themeMidnight: '午夜',

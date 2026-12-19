@@ -26,7 +26,7 @@ export type TranslateValues = Record<string, string | number>
 export function flattenMessages(
   tree: Record<string, unknown>,
   prefix = '',
-  out: Record<string, string> = {},
+  out: Record<string, string> = Object.create(null),
 ): Record<string, string> {
   for (const [key, value] of Object.entries(tree)) {
     const path = prefix ? `${prefix}.${key}` : key

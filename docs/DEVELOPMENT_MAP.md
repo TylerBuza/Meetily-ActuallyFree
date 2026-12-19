@@ -233,6 +233,8 @@ Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
 See [Whisper transcription language](WHISPER_LANGUAGE.md) for the shared Whisper
 preference, recording lock and startup synchronization.
+See [Interface language](I18N.md) for the independent English and Simplified
+Chinese display preference, owner in each window and live-switch tests.
 
 ### Switching a resident transcription model
 

@@ -26,8 +26,9 @@ import type { TranslateValues } from './types'
 export interface I18nContextValue {
   /** Active interface language. */
   locale: Locale
-  /** Changes the language immediately, persists it, and updates `<html lang>`. */
+  /** Applies immediately. The picker offers a retry if this window cannot persist it. */
   setLocale: (locale: Locale) => void
+  saveFailed: boolean
   t: (key: MessageKey, values?: TranslateValues) => string
 }
 
@@ -38,6 +39,7 @@ export interface I18nContextValue {
 const fallbackValue: I18nContextValue = {
   locale: DEFAULT_LOCALE,
   setLocale: () => undefined,
+  saveFailed: false,
   t: (key, values) => translate(DEFAULT_LOCALE, key, values),
 }
 
@@ -45,35 +47,42 @@ const I18nContext = createContext<I18nContextValue>(fallbackValue)
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(DEFAULT_LOCALE)
+  const [saveFailed, setSaveFailed] = useState(false)
 
-  const apply = useCallback((next: Locale) => {
+  const apply = useCallback((next: Locale, failed = false) => {
     setLocaleState(next)
+    setSaveFailed(failed)
     setCurrentLocale(next)
     applyDocumentLocale(next)
   }, [])
 
   const setLocale = useCallback(
     (next: Locale) => {
-      apply(next)
-      saveLocale(next)
+      if (isLocale(next)) apply(next, !saveLocale(next))
     },
     [apply],
   )
 
   useEffect(() => {
-    const saved = getSavedLocale()
-    if (saved !== DEFAULT_LOCALE) apply(saved)
-    else setCurrentLocale(DEFAULT_LOCALE)
-  }, [apply])
-
-  // The compact recorder is a separate window: keep it in step when the main
-  // window changes the language.
-  useEffect(() => {
+    if (typeof window === 'undefined') return
+    // A clear has a null key. A queued event can also predate this window's
+    // last choice, so consult the current local store and never echo a write.
     const onStorage = (event: StorageEvent) => {
-      if (event.key !== LOCALE_STORAGE_KEY) return
-      apply(isLocale(event.newValue) ? event.newValue : DEFAULT_LOCALE)
+      if (event.key !== LOCALE_STORAGE_KEY && event.key !== null) return
+      let value = event.newValue
+      if (event.storageArea) {
+        try {
+          if (event.storageArea !== window.localStorage) return
+          value = event.storageArea.getItem(LOCALE_STORAGE_KEY)
+        } catch {
+          // Retain the in-memory choice while storage is unavailable.
+          return
+        }
+      }
+      apply(isLocale(value) ? value : DEFAULT_LOCALE)
     }
     window.addEventListener('storage', onStorage)
+    apply(getSavedLocale())
     return () => window.removeEventListener('storage', onStorage)
   }, [apply])
 
@@ -81,9 +90,10 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     () => ({
       locale,
       setLocale,
+      saveFailed,
       t: (key, values) => translate(locale, key, values),
     }),
-    [locale, setLocale],
+    [locale, setLocale, saveFailed],
   )
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>

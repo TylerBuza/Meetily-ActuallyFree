@@ -28,10 +28,11 @@ const settings = {
   aboutDescription: 'Version, updates and links.',
   importTitle: 'Import a recording',
   importDescription: 'Transcribe an audio file you already have. You can also drop a file anywhere in the window.',
-  uiLanguageTitle: 'Language',
+  uiLanguageTitle: 'Interface language',
   uiLanguageDescription:
     'The language Meetily uses for buttons, labels and messages. The transcription language and the summary output language are separate settings.',
   uiLanguageApplied: 'Applies immediately.',
+  uiLanguageSaveFailed: 'Could not save the interface language. The change applies only to this window until it reloads.',
   themeTitle: 'Theme',
   themeDescription: 'Applies to every window, including the floating recording bar.',
   themeMidnight: 'Midnight',

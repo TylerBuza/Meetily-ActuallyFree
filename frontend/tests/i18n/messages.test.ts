@@ -67,3 +67,29 @@ test('translate resolves the active locale and falls back to English, then to th
   // A key missing from both catalogues degrades to the key itself.
   expect(translate('en', 'no.such.message' as MessageKey)).toBe('no.such.message')
 })
+
+test('a missing Chinese entry still interpolates English, without reinterpreting user text', () => {
+  const key = 'app.meetingDetectedTitle'
+  const saved = MESSAGES['zh-CN'][key]
+  try {
+    delete MESSAGES['zh-CN'][key]
+    expect(translate('zh-CN', key, { app: '文件 {app} $&' })).toBe('文件 {app} $& meeting detected')
+  } finally {
+    MESSAGES['zh-CN'][key] = saved
+  }
+  expect(translate('zh-CN', 'constructor' as MessageKey, {})).toBe('constructor')
+})
+
+test('dynamic choices resolve every catalogue leaf and all its named parameters in both languages', () => {
+  const failures: string[] = []
+  for (const { id } of LOCALES) {
+    for (const key of enKeys as MessageKey[]) {
+      const params = Object.fromEntries(placeholders(MESSAGES.en[key]).map(name => [name, `(${name})`]))
+      const actual = translate(id, key, params)
+      if (actual === key || placeholders(actual).length || Object.values(params).some(value => !actual.includes(value))) {
+        failures.push(`${id}:${key}`)
+      }
+    }
+  }
+  expect(failures).toEqual([])
+})

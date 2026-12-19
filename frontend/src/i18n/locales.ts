@@ -35,12 +35,14 @@ export function getSavedLocale(): Locale {
   }
 }
 
-export function saveLocale(locale: Locale): void {
-  if (typeof window === 'undefined') return
+/** A failed write leaves the language usable in this window. */
+export function saveLocale(locale: Locale): boolean {
+  if (typeof window === 'undefined' || !isLocale(locale)) return false
   try {
     window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+    return true
   } catch {
-    // A full or unavailable storage quota only loses the preference.
+    return false
   }
 }
 

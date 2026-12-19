@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, create, ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+import { I18nProvider, LOCALE_STORAGE_KEY } from '../../src/i18n';
 
 const prefs = new Map<string, string>();
 const save = mock((key: string, value: string) => { prefs.set(key, value); });
@@ -76,6 +77,7 @@ async function mount() {
   await act(async () => { root = create(app()); });
 }
 beforeEach(() => {
+  params.set('section', 'transcription');
   Object.defineProperty(globalThis, 'window', { configurable: true,
     value: Object.assign(new EventTarget(), { location: new URL('http://fixture.test/') }) });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
@@ -204,4 +206,25 @@ test('startup through final drain locks the control and setter, including paused
   recording.status = 'completed';
   await act(async () => root.update(app()));
   expect(select().disabled).toBe(false);
+});
+
+test('General changes the interface during a recording without unlocking or syncing Whisper', async () => {
+  params.set('section', 'general');
+  Object.defineProperty(window, 'localStorage', { value: localStorage });
+  prefs.set('primaryLanguage', 'zh');
+  prefs.set('summaryLanguageDefault', 'ja');
+  recording = { status: 'recording', isRecording: true, isPaused: false };
+  await act(async () => { root = create(<I18nProvider>{app()}</I18nProvider>); });
+  expect(config.languageLocked).toBe(true);
+  const initialCommands = commands.slice();
+  for (const lang of ['zh-CN', 'en']) {
+    await act(async () => root.root.findByProps({ role: 'radio', lang }).props.onClick());
+    expect(prefs.get(LOCALE_STORAGE_KEY)).toBe(lang);
+    expect(config.selectedLanguage).toBe('zh');
+    expect(config.languageLocked).toBe(true);
+    expect(prefs.get('summaryLanguageDefault')).toBe('ja');
+  }
+  expect(commands).toEqual(initialCommands);
+  expect(save.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'zh-CN'], [LOCALE_STORAGE_KEY, 'en']]);
+  expect(sync).not.toHaveBeenCalled();
 });

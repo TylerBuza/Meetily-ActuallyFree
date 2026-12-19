@@ -1,4 +1,4 @@
-import { DEFAULT_LOCALE, type Locale } from './locales'
+import { DEFAULT_LOCALE, isLocale, type Locale } from './locales'
 import { en, type MessageKey } from './messages/en'
 import { zhCN } from './messages/zh-CN'
 import { flattenMessages, type TranslateValues } from './types'
@@ -41,7 +41,7 @@ const warnedKeys = new Set<string>()
  * from a gap that slips through.
  */
 export function translate(locale: Locale, key: MessageKey, values?: TranslateValues): string {
-  const dictionary = MESSAGES[locale] ?? MESSAGES[DEFAULT_LOCALE]
+  const dictionary = MESSAGES[isLocale(locale) ? locale : DEFAULT_LOCALE]
   let text = dictionary[key]
   if (text === undefined) {
     if (process.env.NODE_ENV !== 'production' && !warnedKeys.has(key)) {
