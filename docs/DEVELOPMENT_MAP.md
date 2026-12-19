@@ -491,6 +491,13 @@ exit while crash reporting is deliberately suspended remains undetected.
 
 ### Home meeting library
 
+`database/repositories/{person,transcript}.rs` use transcript `rowid` as the
+last tie-breaker before global search limits, per-meeting snippet selection,
+and mapped person excerpts and context. Existing time priorities, person
+links and final ranking still apply. Native `search_ties_` tests cover equal
+and missing times with and without a meeting index and `ANALYZE`. Row order
+applies to the saved turns; retranscription can replace them.
+
 `components/Sidebar/index.tsx` renders the text-only **Meetily · Actually Free**
 wordmark, with the original blue/soft-blue colors on one line. It opens About;
 the adjacent collapse control remains separate. The 16px wordmark was visually

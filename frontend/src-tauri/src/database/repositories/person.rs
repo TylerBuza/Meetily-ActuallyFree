@@ -252,6 +252,7 @@ impl PeopleRepository {
             });
         }
 
+        // Break ties before LIMIT: ranking cannot recover a hit dropped by a different join order.
         let transcripts = sqlx::query_as::<
             _,
             (
@@ -268,7 +269,7 @@ impl PeopleRepository {
              FROM transcripts t JOIN meetings m ON m.id = t.meeting_id \
              WHERE lower(t.transcript) LIKE ? ESCAPE '\\' \
                 OR lower(COALESCE(t.speaker, '')) LIKE ? ESCAPE '\\' \
-             ORDER BY m.created_at DESC, t.audio_start_time ASC LIMIT ?",
+             ORDER BY m.created_at DESC, t.audio_start_time ASC, t.rowid LIMIT ?",
         )
         .bind(&like_query)
         .bind(&like_query)
@@ -454,7 +455,7 @@ impl PeopleRepository {
                      JOIN person_speakers px ON px.meeting_id = tx.meeting_id \
                                              AND px.speaker_label = tx.speaker \
                      WHERE px.person_id = ? AND tx.meeting_id = m.id \
-                     ORDER BY COALESCE(tx.audio_start_time, 1e30), tx.timestamp LIMIT 1) \
+                     ORDER BY COALESCE(tx.audio_start_time, 1e30), tx.timestamp, tx.rowid LIMIT 1) \
              FROM meetings m \
              JOIN person_speakers ps ON ps.meeting_id = m.id AND ps.person_id = ? \
              LEFT JOIN transcripts t ON t.meeting_id = ps.meeting_id \
@@ -1057,7 +1058,7 @@ impl PeopleRepository {
                                     AND ps.speaker_label = t.speaker \
              JOIN meetings m ON m.id = t.meeting_id \
              WHERE ps.person_id = ? \
-             ORDER BY m.created_at DESC, COALESCE(t.audio_start_time, 1e30), t.timestamp \
+             ORDER BY m.created_at DESC, COALESCE(t.audio_start_time, 1e30), t.timestamp, t.rowid \
              LIMIT 5000",
         )
         .bind(person_id)
