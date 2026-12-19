@@ -9,9 +9,9 @@ import AnalyticsProvider from '@/components/AnalyticsProvider'
 import { Toaster, toast } from 'sonner'
 import { X } from 'lucide-react'
 import "sonner/dist/styles.css"
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
-import { launchRecording, prepareRecordingLaunch, requestRecordingStop } from '@/lib/recording-launch'
+import { listenForMeetings } from '@/lib/meeting-detection'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { applyAppTheme, getSavedAppTheme, themeInfo, THEME_BOOT_SCRIPT, useAppTheme } from '@/lib/app-theme'
@@ -29,8 +29,6 @@ import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
-import { loadLabsPreferences } from '@/lib/labs'
-import { automatedRecording, endAutomatedRecording } from '@/lib/meeting-automation'
 import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
@@ -146,8 +144,6 @@ export default function RootLayout({
 }) {
   const pathname = usePathname()
   const router = useRouter()
-  // Notification and meeting-detection starts work from any page.
-  const startRecordingAnywhere = useRef<() => void>(() => undefined)
   const isMinibar = (pathname ?? '').startsWith('/minibar')
   const [showOnboarding, setShowOnboarding] = useState(false)
   const [onboardingCompleted, setOnboardingCompleted] = useState(false)
@@ -158,10 +154,6 @@ export default function RootLayout({
   const [pendingCrashReport, setPendingCrashReport] = useState<PendingCrashReport | null>(null)
   const [recordingNoticeAcknowledged, setRecordingNoticeAcknowledged] = useState(false)
   const acknowledgeRecordingNotice = useCallback(() => setRecordingNoticeAcknowledged(true), [])
-  startRecordingAnywhere.current = () => {
-    if (!recordingNoticeAcknowledged) return
-    launchRecording((href) => router.push(href))
-  }
 
   // Import audio state
   const [showDropOverlay, setShowDropOverlay] = useState(false)
@@ -280,98 +272,10 @@ export default function RootLayout({
     };
   }, [startupResolved, startupError, pendingCrashReport]);
 
-  // Meeting Detection: prompt to start recording when a meeting app is detected.
-  // With Labs meeting automation on, a call that is using the microphone or
-  // camera starts a recording instead, and that recording stops when the call
-  // ends. The compact bar's window never starts or stops recordings.
+  // The main WebView starts detection only after setup and recording consent.
   useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
-    let pendingCall: { process: string; controller: AbortController } | null = null;
-    const unlisten = listen<{ app: string; process: string; notify: boolean; active_media: boolean }>(
-      'meeting-detected',
-      (event) => {
-        const { app, notify, active_media, process } = event.payload;
-        console.log('[Layout] meeting-detected:', event.payload);
-
-        const startRecording = () => {
-          if (showOnboarding) {
-            toast.error('Please complete setup first', {
-              description: 'Finish onboarding before you can start recording.',
-            });
-            return;
-          }
-          startRecordingAnywhere.current();
-        };
-
-        if (loadLabsPreferences().meetingAutomation && active_media && !showOnboarding) {
-          pendingCall?.controller.abort();
-          const controller = new AbortController();
-          pendingCall = { process, controller };
-          const start = prepareRecordingLaunch(href => router.push(href), { call: { app, process }, signal: controller.signal });
-          void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
-            if (!state.is_recording) start();
-          }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
-          return;
-        }
-
-        // OS toast with a Start recording button (Windows native path).
-        if (notify) {
-          invoke('show_simple_notification', {
-            notificationType: 'MeetingDetected',
-            title: `${app} meeting detected`,
-            body: 'Start recording this meeting now?',
-          }).catch(() => {});
-        }
-
-        // In-app prompt with a one-click start action.
-        toast(`${app} meeting detected`, {
-          description: 'Capture mic + system audio in Meetily.',
-          duration: 20000,
-          action: {
-            label: 'Start recording',
-            onClick: startRecording,
-          },
-        });
-      }
-    );
-
-    // OS notification button → same start path as sidebar / in-app toast.
-    const unlistenStart = listen('start-recording-from-notification', () => {
-      if (showOnboarding) {
-        toast.error('Please complete setup first', {
-          description: 'Finish onboarding before you can start recording.',
-        });
-        return;
-      }
-      startRecordingAnywhere.current();
-    });
-
-    // Only a recording that automation started for this same call is stopped.
-    const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
-      if (pendingCall?.process === event.payload.process) {
-        pendingCall.controller.abort();
-        pendingCall = null;
-      }
-      const call = automatedRecording();
-      if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutomation) return;
-      void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
-        // Stop or a manual retry can release the call while this check runs.
-        if (automatedRecording()?.process !== call.process) return;
-        if (!state.is_recording) {
-          endAutomatedRecording();
-          return;
-        }
-        toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
-        requestRecordingStop((href) => router.push(href));
-      }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
-    });
-
-    return () => {
-      pendingCall?.controller.abort();
-      unlisten.then((fn) => fn());
-      unlistenStart.then((fn) => fn());
-      unlistenEnd.then((fn) => fn());
-    };
+    if (!startupResolved || startupError || pendingCrashReport || showOnboarding || isMinibar || !recordingNoticeAcknowledged) return
+    return listenForMeetings(href => router.push(href))
   }, [showOnboarding, startupResolved, startupError, pendingCrashReport, isMinibar, router, recordingNoticeAcknowledged]);
 
   // Handle file drop for audio import

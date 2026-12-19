@@ -1,26 +1,30 @@
 //! Meeting Detection.
 //!
-//! A lightweight background monitor that watches the list of running processes
-//! and, when it sees a known meeting/conferencing app start (Zoom, Teams,
-//! Slack huddles, Webex, …), emits a `meeting-detected` event so the
-//! UI can offer a one-click "Start recording". Fully local — no network, no
-//! telemetry; just process-name matching via `sysinfo`.
+//! Windows prompts on attributed microphone use; other platforms
+//! retain process-only prompts. Detection observes metadata, not meeting audio.
 //!
 //! Everything is user-configurable and persisted install-locally in
 //! `meeting_detection.json`: the poll interval, the list of app keywords to
 //! watch, and an "ignored apps" list to suppress false positives.
 
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Runtime};
+#[cfg(windows)]
+mod windows;
 
-/// Global run flag for the monitor loop. Setting this to `false` makes the
-/// currently-running loop exit on its next tick.
-static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Current settings, shared with the running loop so changes apply live.
-static SETTINGS: Mutex<Option<MeetingDetectionSettings>> = Mutex::new(None);
+use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Runtime};
+use tokio::sync::watch;
+
+/// One monitor owns the call across settings edits. A watch update wakes a
+/// sleeping poll and invalidates an in-flight scan without starting another.
+static MONITOR: OnceLock<watch::Sender<MonitorSettings>> = OnceLock::new();
+
+#[derive(Clone)]
+struct MonitorSettings {
+    settings: MeetingDetectionSettings,
+    listening: bool,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeetingDetectionSettings {
@@ -29,7 +33,7 @@ pub struct MeetingDetectionSettings {
     /// How often to scan the process list, in seconds.
     pub interval_secs: u64,
     /// Process-name keywords that indicate a meeting app (matched
-    /// case-insensitively as substrings of the executable name).
+    /// case-insensitively at the start of an executable name token).
     pub meeting_apps: Vec<String>,
     /// Process-name keywords to always ignore (suppress false positives).
     pub ignored_apps: Vec<String>,
@@ -133,7 +137,7 @@ struct MeetingDetectedPayload {
     process: String,
     /// Whether the user asked for a native notification too.
     notify: bool,
-    /// Windows CapabilityAccessManager reports active mic/camera use.
+    /// Only an attributed live Windows capture session can authorize automation.
     active_media: bool,
 }
 
@@ -145,165 +149,98 @@ struct MeetingEndedPayload {
 
 /// True for our own process — never treat Meetily as a "meeting app".
 fn is_self_process(name: &str) -> bool {
-    let n = name.to_lowercase();
-    n.contains("meetily") || n.contains("meetily-actually")
+    name.to_lowercase().contains("meetily")
 }
 
-/// Scan the process list once and, if a (non-ignored) meeting app is present,
-/// return `(friendly_name, process_name)`.
-///
-/// On Windows, when CapabilityAccessManager reports mic/camera holders, we only
-/// alert if a *known* meeting app is among them. We never invent a name from a
-/// random exe (that produced the nonsense "Meetily meeting detected" toast when
-/// this app itself held the mic).
-fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, String, bool)> {
-    use sysinfo::System;
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Detection {
+    app: String,
+    process: String,
+    /// Windows only: PID and process start time (Unix seconds). Keep this local;
+    /// the WebView still keys recording ownership by executable name.
+    owner: Option<(u32, u64)>,
+}
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::new());
+impl Detection {
+    fn payload(self, notify: bool) -> MeetingDetectedPayload {
+        MeetingDetectedPayload {
+            app: self.app,
+            process: self.process,
+            notify,
+            active_media: self.owner.is_some(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Scan {
+    Present(Detection),
+    Absent,
+    Unavailable,
+}
+
+fn scan_for_meeting_app(settings: &MeetingDetectionSettings, current: Option<&Detection>) -> Scan {
+    let mut sys = sysinfo::System::new();
+    if sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::new(),
+    ) == 0
+    {
+        return Scan::Unavailable;
+    }
 
     #[cfg(windows)]
-    let (media_in_use, browser_meeting_pids) = (windows_media_in_use_exes(), windows_browser_meeting_pids());
+    let scan = windows::detect(&sys, settings, current);
     #[cfg(not(windows))]
-    let (media_in_use, browser_meeting_pids) = (HashSet::new(), HashSet::<u32>::new());
-
-    select_meeting_app(settings, media_in_use, sys.processes().values().map(|process| {
-        let name = process.name().to_string_lossy().to_lowercase();
-        let browser_meeting = is_browser(&name) && browser_meeting_pids.contains(&process.pid().as_u32());
-        (name, browser_meeting)
-    }))
+    let scan = process_prompt(
+        settings,
+        current,
+        sys.processes()
+            .values()
+            .map(|p| p.name().to_string_lossy().to_lowercase()),
+    );
+    scan
 }
 
-fn select_meeting_app(
+#[cfg(any(not(windows), test))]
+fn process_prompt(
     settings: &MeetingDetectionSettings,
-    mut media_in_use: HashSet<String>,
-    processes: impl Iterator<Item = (String, bool)>,
-) -> Option<(String, String, bool)> {
-    let ignored: Vec<String> = settings
-        .ignored_apps
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let is_skipped = |name: &str| -> bool {
-        if name.is_empty() || is_self_process(name) {
-            return true;
-        }
-        ignored.iter().any(|ig| name.contains(ig))
-    };
-
-    // Ignored leases are not evidence either for or against a call. Remaining
-    // leases are normalized executable names (including packaged Teams); only
-    // the actual holder may supply active_media to Labs auto-start.
-    media_in_use.retain(|name| !is_skipped(name));
-    for (name, browser_meeting) in processes {
-        let active_media = media_in_use.contains(&name);
-        if is_skipped(&name) || (!media_in_use.is_empty() && !active_media) {
-            continue;
-        }
-        if active_media && browser_meeting {
-            return Some(("Browser meeting".into(), name, true));
-        }
-        for keyword in &settings.meeting_apps {
-            let kw = keyword.trim().to_lowercase();
-            if kw.is_empty() {
-                continue;
-            }
-            if process_matches_keyword(&name, &kw) {
-                return Some((friendly_name(&kw), name, active_media));
-            }
-        }
-    }
-    None
+    current: Option<&Detection>,
+    processes: impl Iterator<Item = String>,
+) -> Scan {
+    // sysinfo iteration order changes between scans. Prefer the previous app
+    // while it is open so two simultaneous clients don't alternate prompts.
+    processes
+        .filter(|name| !ignored(settings, name))
+        .filter_map(|process| {
+            Some(Detection {
+                app: meeting_name(settings, |kw| process_matches_keyword(&process, kw))?,
+                process,
+                owner: None,
+            })
+        })
+        .min_by(|a, b| (Some(a) != current, a).cmp(&(Some(b) != current, b)))
+        .map_or(Scan::Absent, Scan::Present)
 }
 
-/// Windows: executables currently holding microphone or webcam via
-/// CapabilityAccessManager NonPackaged consent-store entries
-/// (LastUsedTimeStart > LastUsedTimeStop ⇒ in use).
-#[cfg(windows)]
-fn windows_media_in_use_exes() -> std::collections::HashSet<String> {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
-
-    let mut out = std::collections::HashSet::new();
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    for cap in ["microphone", "webcam"] {
-        for suffix in ["NonPackaged", ""] {
-            let path = format!(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\\{suffix}"
-            );
-            let Ok(root) = hkcu.open_subkey(&path) else { continue };
-            let Ok(keys) = root.enum_keys().collect::<Result<Vec<_>, _>>() else { continue };
-            for key_name in keys {
-            if key_name.eq_ignore_ascii_case("NonPackaged") { continue; }
-            let Ok(sub) = root.open_subkey(&key_name) else {
-                continue;
-            };
-            // Values are FILETIME-like u64; Start > Stop means currently open.
-            let start: u64 = sub.get_value("LastUsedTimeStart").unwrap_or(0);
-            let stop: u64 = sub.get_value("LastUsedTimeStop").unwrap_or(0);
-            if start == 0 {
-                continue;
-            }
-            // 0xFFFFFFFFFFFFFFFF stop means "still in use" on some builds;
-            // otherwise start > stop.
-            let in_use = stop == u64::MAX || start > stop;
-            if !in_use {
-                continue;
-            }
-            // Key names look like C:#Program Files#...#Teams.exe
-            let exe = key_name
-                .rsplit('#')
-                .next()
-                .unwrap_or(&key_name)
-                .to_lowercase();
-            if exe.ends_with(".exe") {
-                out.insert(exe);
-            } else if key_name.to_lowercase().contains("msteams") {
-                // Packaged Teams stores a package family name rather than an exe.
-                out.insert("ms-teams.exe".into());
-            }
-            }
-        }
-    }
-    out
+fn ignored(settings: &MeetingDetectionSettings, name: &str) -> bool {
+    name.is_empty()
+        || is_self_process(name)
+        || settings.ignored_apps.iter().any(|value| {
+            let keyword = value.trim().to_lowercase();
+            !keyword.is_empty() && name.contains(&keyword)
+        })
 }
 
-fn is_browser(name: &str) -> bool {
-    matches!(name, "chrome.exe" | "msedge.exe" | "firefox.exe")
-}
-
-#[cfg(windows)]
-fn windows_browser_meeting_pids() -> std::collections::HashSet<u32> {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
-    unsafe extern "system" fn visit(hwnd: HWND, state: isize) -> i32 {
-        let matches = &mut *(state as *mut std::collections::HashSet<u32>);
-        if IsWindowVisible(hwnd) == 0 { return 1; }
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 || len > 1024 { return 1; }
-        let mut title = vec![0u16; len as usize + 1];
-        let copied = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-        if copied <= 0 { return 1; }
-        let title = String::from_utf16_lossy(&title[..copied as usize]).to_lowercase();
-        if browser_title_is_meeting(&title) {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != 0 { matches.insert(pid); }
-        }
-        1
-    }
-    let mut matches = std::collections::HashSet::new();
-    unsafe { EnumWindows(Some(visit), &mut matches as *mut _ as isize); }
-    matches
-}
-
-#[cfg(windows)]
-fn browser_title_is_meeting(title: &str) -> bool {
-    let title = title.to_lowercase();
-    ["google meet", "meet.google.com", "zoom meeting", "zoom.us/j/", "meeting | microsoft teams", "teams.microsoft.com", "slack huddle"]
-        .iter().any(|needle| title.contains(needle))
+fn meeting_name(
+    settings: &MeetingDetectionSettings,
+    matches: impl Fn(&str) -> bool,
+) -> Option<String> {
+    settings.meeting_apps.iter().find_map(|word| {
+        let kw = word.trim().to_lowercase();
+        (!kw.is_empty() && matches(&kw)).then(|| friendly_name(&kw))
+    })
 }
 
 /// Does a process name match a meeting-app keyword?
@@ -311,7 +248,7 @@ fn browser_title_is_meeting(title: &str) -> bool {
 /// We deliberately do NOT use a raw substring test. Naive `contains("teams")`
 /// famously matches `steamservice.exe` (Steam) — `s[teams]ervice` — and reports
 /// a phantom "Microsoft Teams meeting." Instead we split the process name into
-/// alphanumeric tokens (so `.exe`, `-`, `_`, spaces, and digits are boundaries)
+/// alphanumeric tokens (so `.`, `-`, `_`, and spaces are boundaries)
 /// and require a *token* to start with the keyword. This keeps forgiving
 /// matches that should work — `ms-teams.exe` -> ["ms","teams"], `webexmta.exe`
 /// -> ["webexmta"] — while rejecting keywords buried mid-word like the Steam
@@ -324,22 +261,7 @@ fn process_matches_keyword(process_name: &str, keyword: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_self_process, process_matches_keyword};
-
-    #[test]
-    fn ignored_holders_do_not_block_a_prompt_or_authorize_auto_start() {
-        let mut settings = super::MeetingDetectionSettings::default();
-        settings.ignored_apps = vec![" LGHub ".into()];
-        let scan = |holders: &[&str]| super::select_meeting_app(
-            &settings, holders.iter().map(|s| s.to_string()).collect(),
-            ["lghub_agent.exe", "ms-teams.exe"].into_iter().map(|s| (s.into(), false)),
-        );
-        let teams = |active| Some(("Microsoft Teams".into(), "ms-teams.exe".into(), active));
-        assert_eq!(scan(&["lghub_agent.exe", "meetily.exe"]), teams(false));
-        assert_eq!(scan(&["lghub_agent.exe", "ms-teams.exe"]), teams(true));
-        assert_eq!(scan(&["other-recorder.exe"]), None);
-        assert_eq!(scan(&["ms-teams-updater.exe"]), None);
-    }
+    use super::*;
 
     #[test]
     fn never_treats_meetily_as_a_meeting() {
@@ -366,111 +288,293 @@ mod tests {
         assert!(!process_matches_keyword("steamwebhelper.exe", "teams"));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn browser_title_requires_meeting_context() {
-        assert!(super::browser_title_is_meeting("Google Meet - Project Sync"));
-        assert!(super::browser_title_is_meeting("Meeting | Microsoft Teams - Edge"));
-        assert!(!super::browser_title_is_meeting("Meetily documentation - Chrome"));
-        assert!(!super::browser_title_is_meeting("Microsoft Teams home - Edge"));
+    fn one_prompt_per_call_and_one_end_after_continuous_absence() {
+        let t = Instant::now();
+        let after = |s| t + Duration::from_secs(s);
+        let teams = Detection {
+            app: "Microsoft Teams".into(),
+            process: "ms-teams.exe".into(),
+            owner: Some((42, 100)),
+        };
+        let mut tracker = CallTracker::default();
+        let active = || Scan::Present(teams.clone());
+        let prompt = || Some(CallEvent::Detected(teams.clone()));
+        assert_eq!(tracker.observe(Scan::Absent, t), None);
+        assert_eq!(tracker.observe(Scan::Unavailable, after(2)), None);
+        assert_eq!(tracker.observe(active(), after(5)), prompt());
+        assert_eq!(tracker.observe(Scan::Absent, after(10)), None);
+        assert_eq!(tracker.observe(active(), after(30)), None);
+        assert_eq!(tracker.observe(Scan::Absent, after(40)), None);
+        assert_eq!(tracker.observe(Scan::Unavailable, after(85)), None);
+        assert_eq!(tracker.observe(Scan::Absent, after(120)), None);
+        assert_eq!(tracker.observe(Scan::Absent, after(164)), None);
+        assert_eq!(
+            tracker.observe(Scan::Absent, after(165)),
+            Some(CallEvent::Ended(teams.clone()))
+        );
+        assert_eq!(tracker.observe(Scan::Absent, after(170)), None);
+        assert_eq!(tracker.observe(active(), after(175)), prompt());
+    }
+
+    #[test]
+    fn macos_and_linux_process_prompts_are_stable_and_never_authorize_automation() {
+        let settings = MeetingDetectionSettings {
+            ignored_apps: vec![" Slack ".into()],
+            ..Default::default()
+        };
+        let scan = |names: &[&str], current| {
+            process_prompt(&settings, current, names.iter().map(|s| s.to_lowercase()))
+        };
+        assert_eq!(scan(&["Meetily", "Slack", "Steam"], None), Scan::Absent);
+        let Scan::Present(zoom) = scan(&["zoom.us"], None) else {
+            panic!()
+        };
+        for names in [
+            ["Microsoft Teams", "zoom.us"],
+            ["zoom.us", "Microsoft Teams"],
+        ] {
+            assert_eq!(scan(&names, Some(&zoom)), Scan::Present(zoom.clone()));
+        }
+        assert!(!zoom.payload(true).active_media);
+    }
+
+    #[test]
+    fn only_the_existing_event_fields_leave_the_detector() {
+        let zoom = Detection {
+            app: "Zoom".into(),
+            process: "zoom.exe".into(),
+            owner: Some((99, 101)),
+        };
+        assert_eq!(
+            serde_json::to_value(zoom.payload(false)).unwrap(),
+            serde_json::json!({"app":"Zoom","process":"zoom.exe","notify":false,"active_media":true})
+        );
+    }
+
+    #[test]
+    fn stale_scans_and_failed_delivery_do_not_consume_or_repeat_a_prompt() {
+        let (sender, mut updates) = watch::channel(MonitorSettings {
+            settings: MeetingDetectionSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            listening: true,
+        });
+        let mut tracker = CallTracker::default();
+        let zoom = Detection {
+            app: "Zoom".into(),
+            process: "zoom.exe".into(),
+            owner: Some((99, 101)),
+        };
+        let scan = || Scan::Present(zoom.clone());
+        let now = Instant::now();
+        sender.send_modify(|s| s.settings.ignored_apps.push("zoom".into()));
+        assert!(!tracker.publish(&updates, scan(), now, |_| panic!("obsolete scan")));
+        sender.send_modify(|s| s.settings.ignored_apps.clear());
+        updates.borrow_and_update();
+        assert!(!tracker.publish(&updates, scan(), now, |_| false));
+        assert!(tracker.alerted.is_none());
+        assert!(tracker.publish(&updates, scan(), now, |event| {
+            event == CallEvent::Detected(zoom.clone())
+        }));
+        sender.send_modify(|s| s.settings.notify = false);
+        updates.borrow_and_update();
+        assert!(tracker.publish(&updates, scan(), now, |_| panic!("duplicate prompt")));
+        assert!(tracker.publish(&updates, Scan::Absent, now, |_| panic!("early end")));
+        let end = now + Duration::from_secs(45);
+        assert!(!tracker.publish(&updates, Scan::Absent, end, |_| false));
+        assert_eq!(tracker.alerted.as_ref(), Some(&zoom));
+        assert!(tracker.publish(&updates, Scan::Absent, end, |event| {
+            event == CallEvent::Ended(zoom)
+        }));
+        assert!(tracker.alerted.is_none());
+    }
+
+    #[test]
+    fn a_reload_pauses_detection_but_only_disabling_it_forgets_the_call() {
+        let mut config = MonitorSettings {
+            settings: MeetingDetectionSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            listening: false,
+        };
+        let mut call = CallTracker::default();
+        let now = Instant::now();
+        let scan = || {
+            Scan::Present(Detection {
+                app: "Zoom".into(),
+                process: "zoom.exe".into(),
+                owner: Some((7, 12)),
+            })
+        };
+        assert!(!call.ready(&config));
+        config.listening = true;
+        assert!(call.ready(&config));
+        assert!(matches!(
+            call.observe(scan(), now),
+            Some(CallEvent::Detected(_))
+        ));
+        assert_eq!(call.observe(Scan::Absent, now), None);
+        config.listening = false;
+        assert!(!call.ready(&config));
+        config.listening = true;
+        assert!(call.ready(&config));
+        let after_reload = now + Duration::from_secs(60);
+        assert_eq!(call.observe(Scan::Absent, after_reload), None);
+        assert_eq!(call.observe(scan(), after_reload), None);
+        config.settings.enabled = false;
+        assert!(!call.ready(&config));
+        assert!(call.alerted.is_none());
     }
 }
 
-/// Start (or restart) the background monitor with the given settings.
-fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
-    // A generation token prevents an old sleeping loop from reviving after a restart.
-    let generation = MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+#[derive(Clone, Default)]
+struct CallTracker {
+    alerted: Option<Detection>,
+    missing_since: Option<Instant>,
+}
 
-    let settings = {
-        let guard = SETTINGS.lock().unwrap();
-        guard.clone().unwrap_or_default()
-    };
-    if !settings.enabled {
-        log::info!("Meeting detection disabled; monitor not started");
-        return;
+#[derive(Debug, PartialEq)]
+enum CallEvent {
+    Detected(Detection),
+    Ended(Detection),
+}
+
+impl CallTracker {
+    fn ready(&mut self, config: &MonitorSettings) -> bool {
+        if !config.settings.enabled {
+            *self = Self::default();
+            return false;
+        }
+        if !config.listening {
+            // Native recording can outlive a WebView reload. Keep ownership
+            // and exclude the unobserved interval from the end grace.
+            self.missing_since = None;
+            return false;
+        }
+        true
     }
 
-    let app = app.clone();
-
-    tauri::async_runtime::spawn(async move {
-        log::info!("🔍 Meeting detection monitor started");
-        // Whether we've already alerted for the currently-ongoing meeting app,
-        // so we prompt once per meeting rather than every tick.
-        let mut alerted: Option<(String, String, bool)> = None;
-        let mut missing_since: Option<std::time::Instant> = None;
-
-        // Give the loop a moment before the first heavy scan.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-        while MONITOR_GENERATION.load(Ordering::SeqCst) == generation {
-            let current = {
-                let guard = SETTINGS.lock().unwrap();
-                guard.clone().unwrap_or_default()
-            };
-            if !current.enabled {
-                break;
-            }
-
-            let scan_settings = current.clone();
-            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_app(&scan_settings)).await {
-                Ok(scan) => scan,
-                Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
-            };
-            if MONITOR_GENERATION.load(Ordering::SeqCst) != generation { break; }
-            // A process-only fallback must not keep a formerly active meeting
-            // alive after its microphone lease ends while the app stays open.
-            let scan = match (alerted.as_ref(), scan) {
-                (Some((_, process, true)), Some((_, candidate, false))) if process == &candidate => None,
-                (_, other) => other,
-            };
-            match scan {
-                Some((friendly, process, active_media)) => {
-                    missing_since = None;
-                    if alerted.as_ref() != Some(&(friendly.clone(), process.clone(), active_media)) {
-                        alerted = Some((friendly.clone(), process.clone(), active_media));
-                        log::info!("🔔 Meeting app detected: {} ({})", friendly, process);
-                        let _ = app.emit(
-                            "meeting-detected",
-                            MeetingDetectedPayload {
-                                app: friendly,
-                                process,
-                                notify: current.notify,
-                                active_media,
-                            },
-                        );
-                    }
-                }
-                None => {
-                    if let Some((app_name, process, _)) = &alerted {
-                        let since = missing_since.get_or_insert_with(std::time::Instant::now);
-                        if since.elapsed() >= std::time::Duration::from_secs(45) {
-                            let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name.clone(), process: process.clone() });
-                            alerted = None;
-                            missing_since = None;
-                        }
-                    }
-                }
-            }
-
-            let interval = current.interval_secs.clamp(3, 3600);
-            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    /// Tauri can reject an emit. Preserve the transition for a later scan
+    /// while the signal still holds. Delivery to JavaScript is unacknowledged.
+    fn publish(
+        &mut self,
+        updates: &watch::Receiver<MonitorSettings>,
+        scan: Scan,
+        now: Instant,
+        send: impl FnOnce(CallEvent) -> bool,
+    ) -> bool {
+        if updates.has_changed().unwrap_or(true) {
+            return false;
         }
+        let mut next = self.clone();
+        if next.observe(scan, now).is_some_and(|event| !send(event)) {
+            return false;
+        }
+        *self = next;
+        true
+    }
 
-        log::info!("🔍 Meeting detection monitor stopped");
+    fn observe(&mut self, scan: Scan, now: Instant) -> Option<CallEvent> {
+        match scan {
+            Scan::Present(found) => {
+                self.missing_since = None;
+                if self.alerted.as_ref() == Some(&found) {
+                    return None;
+                }
+                self.alerted = Some(found.clone());
+                Some(CallEvent::Detected(found))
+            }
+            Scan::Unavailable => {
+                // A failed scan breaks the run of confirmed negative samples.
+                self.missing_since = None;
+                None
+            }
+            Scan::Absent => {
+                self.alerted.as_ref()?;
+                let since = *self.missing_since.get_or_insert(now);
+                if now.duration_since(since) < Duration::from_secs(45) {
+                    return None;
+                }
+                self.missing_since = None;
+                self.alerted.take().map(CallEvent::Ended)
+            }
+        }
+    }
+}
+
+/// Load the saved preference at startup, but wait for the main WebView to
+/// subscribe. Otherwise a call already in progress can lose its one prompt.
+pub fn initialize<R: Runtime>(app: &AppHandle<R>) {
+    let (sender, mut updates) = watch::channel(MonitorSettings {
+        settings: load_settings_from_disk(),
+        listening: false,
+    });
+    if MONITOR.set(sender).is_err() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut call = CallTracker::default();
+        let initial_delay = Duration::from_secs(2);
+        let mut delay = initial_delay;
+        loop {
+            let config = updates.borrow_and_update().clone();
+            if !call.ready(&config) {
+                delay = initial_delay;
+                if updates.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            let settings = config.settings;
+
+            tokio::select! {
+                changed = updates.changed() => {
+                    if changed.is_err() { break; }
+                    delay = initial_delay;
+                    continue;
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+
+            delay = Duration::from_secs(settings.interval_secs.clamp(3, 3600));
+            let notify = settings.notify;
+            let current = call.alerted.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                scan_for_meeting_app(&settings, current.as_ref())
+            })
+            .await
+            .unwrap_or(Scan::Unavailable);
+            let sent = call.publish(&updates, scan, Instant::now(), |event| {
+                match event {
+                    CallEvent::Detected(found) => {
+                        app.emit_to("main", "meeting-detected", found.payload(notify))
+                    }
+                    CallEvent::Ended(found) => app.emit_to(
+                        "main",
+                        "meeting-ended",
+                        MeetingEndedPayload {
+                            app: found.app,
+                            process: found.process,
+                        },
+                    ),
+                }
+                .is_ok()
+            });
+            if !sent {
+                delay = initial_delay;
+            }
+        }
     });
 }
 
-/// Called once at app startup to load persisted settings and start the monitor
-/// if the user had it enabled.
-pub fn initialize<R: Runtime>(app: &AppHandle<R>) {
-    let settings = load_settings_from_disk();
-    {
-        let mut guard = SETTINGS.lock().unwrap();
-        *guard = Some(settings.clone());
-    }
-    if settings.enabled {
-        start_monitor(app);
-    }
+fn monitor() -> Result<&'static watch::Sender<MonitorSettings>, String> {
+    MONITOR
+        .get()
+        .ok_or_else(|| "Meeting detection not initialized".into())
 }
 
 // ============================================================================
@@ -479,44 +583,34 @@ pub fn initialize<R: Runtime>(app: &AppHandle<R>) {
 
 #[tauri::command]
 pub async fn get_meeting_detection_settings() -> Result<MeetingDetectionSettings, String> {
-    let guard = SETTINGS.lock().unwrap();
-    Ok(guard.clone().unwrap_or_else(load_settings_from_disk))
+    Ok(monitor()?.borrow().settings.clone())
 }
 
 #[tauri::command]
-pub async fn set_meeting_detection_settings<R: Runtime>(
-    app: AppHandle<R>,
+pub async fn set_meeting_detection_settings(
     settings: MeetingDetectionSettings,
 ) -> Result<(), String> {
-    // Sanity-clamp the interval.
+    let monitor = monitor()?;
     let mut settings = settings;
     settings.interval_secs = settings.interval_secs.clamp(3, 3600);
 
     save_settings_to_disk(&settings)?;
-    {
-        let mut guard = SETTINGS.lock().unwrap();
-        *guard = Some(settings.clone());
-    }
-
-    // Apply immediately: (re)start or stop the monitor.
-    if settings.enabled {
-        start_monitor(&app);
-    } else {
-        MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
-    }
+    monitor.send_modify(|config| config.settings = settings);
     Ok(())
 }
 
-/// Manually (re)start the monitor using current settings.
+/// Called after both call event listeners have registered, including on reload.
 #[tauri::command]
-pub async fn start_meeting_detection<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    start_monitor(&app);
+pub async fn start_meeting_detection() -> Result<(), String> {
+    monitor()?.send_modify(|config| config.listening = true);
     Ok(())
 }
 
-/// Manually stop the monitor.
+/// The initial navigation can precede native setup. The monitor also starts
+/// paused, so there is nothing to suspend in that case.
 #[tauri::command]
-pub async fn stop_meeting_detection() -> Result<(), String> {
-    MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
-    Ok(())
+pub fn stop_meeting_detection() {
+    if let Some(monitor) = MONITOR.get() {
+        monitor.send_modify(|config| config.listening = false);
+    }
 }

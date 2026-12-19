@@ -31,6 +31,11 @@ and a model's anonymous speaker channels are also different concepts.
 
 ## 2. Recording data flow
 
+For meeting prompts and opt-in automatic Start/Stop, see
+[Windows meeting detection](WINDOWS_MEETING_DETECTION.md). It covers #76,
+WASAPI session ownership, the WebView readiness handshake, process-only prompts
+on macOS/Linux, and the limits of inferring a call from audio activity.
+
 See the [November issues, PRs and upstream release review](OPEN_REPORTS_AND_UPSTREAM_2026_11.md)
 for the per-app scope check, capture resampler/queue timing fixes, local drift
 measurement tool, revised Parakeet sources, and hardware qualification limits.

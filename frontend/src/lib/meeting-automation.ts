@@ -1,6 +1,6 @@
 /**
  * Labs meeting automation. When meeting detection sees a call using the
- * microphone or camera, a recording starts; when that call ends, the
+ * microphone on Windows, a recording starts; when that call ends, the
  * recording it started stops and saves. Recordings the user started are
  * never stopped by it.
  *

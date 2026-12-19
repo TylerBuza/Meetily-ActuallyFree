@@ -491,6 +491,14 @@ pub fn run() {
         )) as NotificationManagerState<tauri::Wry>)
         .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
+        .on_page_load(|view, load| {
+            // An emit can succeed even with no listeners during a reload.
+            if view.label() == "main"
+                && matches!(load.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                crate::meeting_detection::stop_meeting_detection();
+            }
+        })
         .setup(|_app| {
             if let Err(error) = crash_report::start_session() {
                 log::error!("Failed to initialize crash reporting: {error}");
@@ -535,8 +543,8 @@ pub fn run() {
             // BEFORE model/DB init so migrated models + history are picked up.
             crate::paths::migrate_legacy_data(&_app.handle());
 
-            // Meeting detection: load persisted settings and start the monitor
-            // if the user enabled it (default off).
+            // Load detection settings. The main WebView signals readiness
+            // after recording consent and both meeting listeners are installed.
             crate::meeting_detection::initialize(&_app.handle());
 
             // Free Whisper/Parakeet VRAM a couple minutes after last STT use.

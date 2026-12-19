@@ -191,7 +191,9 @@ const { TrayRecordingStart } = await import('../../src/components/recording/Tray
 const { RecordingStateProvider, RecordingStatus, useRecordingState } = await import('../../src/contexts/RecordingStateContext');
 const { useAppAudio } = await import('../../src/hooks/useAppAudio');
 const { patchRecordingPreferences } = await import('../../src/lib/recording-preferences');
-const { automatedRecording } = await import('../../src/lib/meeting-automation');
+const { automatedRecording, endAutomatedRecording } = await import('../../src/lib/meeting-automation');
+const { listenForMeetings } = await import('../../src/lib/meeting-detection');
+const { defaultLabsPreferences, saveLabsPreferences } = await import('../../src/lib/labs');
 const { START_RECORDING_EVENT, launchRecording, prepareRecordingLaunch } = await import('../../src/lib/recording-launch');
 let choice: ReturnType<typeof useAppAudio>;
 let state: ReturnType<typeof useRecordingState>;
@@ -257,6 +259,22 @@ const trayStart = () => act(async () => {
   emit('request-recording-start');
 });
 const call = { app: 'Fixture', process: 'fixture.exe' };
+function listenWithAutomation() {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  } });
+  saveLabsPreferences({ ...defaultLabsPreferences, meetingAutomation: true });
+  const dispose = listenForMeetings(router.push);
+  return () => {
+    dispose();
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  };
+}
 beforeEach(() => {
   setSystemTime(new Date('2026-12-15T15:00:00Z'));
   Object.defineProperty(globalThis, 'window', { configurable: true,
@@ -658,6 +676,99 @@ test('navigating elsewhere cancels an unconsumed tray handoff before a later vis
   await act(async () => root.update(shell(false)));
   await arrive(abandoned);
   expect(starts).toHaveLength(0);
+});
+
+test('one active meeting starts and saves once; a manual retry stays under user control', async () => {
+  await mount();
+  const dispose = listenWithAutomation();
+  try {
+    const detected = { ...call, active_media: true, notify: true };
+    initialState = Promise.resolve({ is_recording: false });
+    await act(async () => {
+      emit('meeting-detected', detected);
+      emit('meeting-detected', detected);
+    });
+    expect(starts).toHaveLength(1);
+    expect(automatedRecording()).toEqual(call);
+    setSystemTime(Date.now() + 65_000);
+    initialState = Promise.resolve({ is_recording: true });
+    await drainStop(() => emit('meeting-ended', call));
+    expect(stopCalls).toBe(1);
+    expect(saves).toEqual(['fixture-folder']);
+    expect(automatedRecording()).toBeNull();
+    await click('Start recording');
+    await act(async () => emit('meeting-ended', call));
+    expect(starts).toHaveLength(2);
+    expect(stopCalls).toBe(1);
+    expect(state.isRecording).toBe(true);
+  } finally {
+    dispose();
+  }
+});
+
+test('releasing automatic Stop while routing to the recorder keeps the recording running', async () => {
+  await mount();
+  const dispose = listenWithAutomation();
+  try {
+    await autoStart();
+    await arrive('/settings');
+    initialState = Promise.resolve({ is_recording: true });
+    await act(async () => emit('meeting-ended', call));
+    expect(nextRoute()).toBe('/');
+    endAutomatedRecording();
+    await arrive('/');
+    expect(stopCalls).toBe(0);
+    expect(state.isRecording).toBe(true);
+  } finally {
+    dispose();
+  }
+});
+
+test('an automatic Stop survives a route change before the recorder can listen', async () => {
+  window.location.pathname = '/settings';
+  await act(async () => { root = create(shell(false)); });
+  const dispose = listenWithAutomation();
+  try {
+    initialState = Promise.resolve({ is_recording: false });
+    await act(async () => emit('meeting-detected', { ...call, active_media: true, notify: false }));
+    await arrive(nextRoute());
+    expect(automatedRecording()).toEqual(call);
+    await arrive('/settings');
+    setSystemTime(Date.now() + 65_000);
+    initialState = Promise.resolve({ is_recording: true });
+    // The URL can change before React mounts the recording card.
+    window.location.pathname = '/';
+    await act(async () => emit('meeting-ended', call));
+    expect(stopCalls).toBe(0);
+    await drainStop(() => root.update(shell(true)));
+    expect(stopCalls).toBe(1);
+    expect(saves).toEqual(['fixture-folder']);
+    expect(automatedRecording()).toBeNull();
+  } finally {
+    dispose();
+  }
+});
+
+test('a late native Start cannot reclaim automation after the user switched it off', async () => {
+  await mount();
+  const dispose = listenWithAutomation();
+  try {
+    const response = Promise.withResolvers<void>();
+    dropStartEvent = true;
+    startResponse = response.promise;
+    initialState = Promise.resolve({ is_recording: false });
+    await act(async () => emit('meeting-detected', { ...call, active_media: true, notify: false }));
+    expect(starts).toHaveLength(1);
+    expect(automatedRecording()).toBeNull();
+    saveLabsPreferences(defaultLabsPreferences);
+    saveLabsPreferences({ ...defaultLabsPreferences, meetingAutomation: true });
+    await act(async () => response.resolve());
+    expect(state.isRecording).toBe(true);
+    expect(automatedRecording()).toBeNull();
+    expect(button('Stop recording').disabled).toBe(false);
+  } finally {
+    dispose();
+  }
 });
 
 test('a detected call that expires before arrival cannot launch as an unowned user recording', async () => {
