@@ -529,7 +529,7 @@ pub async fn get_local_stack_status() -> Result<serde_json::Value, String> {
         "vulkan": cfg!(feature = "vulkan"),
         "sttBackend": super::acceleration::WhisperCompiledBackend::current().as_str(),
         "networkPolicy": "local-first",
-        "networkNote": "No telemetry. Cloud LLM only if you add an API key and select that provider.",
+        "networkNote": "Cloud providers you choose receive audio or text. Even with local models, assistants can send approved content to other services.",
     }))
 }
 

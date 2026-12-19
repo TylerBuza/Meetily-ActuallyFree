@@ -4,8 +4,9 @@ use crate::{profile, reader, FLAG, TOKEN};
 use hmac::{Hmac, Mac};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,7 @@ pub struct Approval {
     pub acknowledged: bool,
     pub minutes: u64,
     pub meetings: Vec<Selection>,
+    pub review_revision: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +88,13 @@ pub struct Status {
     pub expires_at: u64,
     pub expired: bool,
     pub meetings: Vec<Shared>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsStatus {
+    pub app_image: bool,
+    pub status: Option<Status>,
 }
 
 // Deliberately no Debug or Deserialize. This reply is the only way to obtain
@@ -224,6 +233,9 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
 
 /// Only called by the desktop with the already-initialized AppState pool.
 pub async fn choices(pool: &SqlitePool, root: &Path, query: &str, offset: u32) -> Result<Page> {
+    if profile::is_app_image() {
+        return Err(Error::Profile);
+    }
     if query.chars().count() > 128 || query.contains('\0') || offset > reader::MAX_OFFSET {
         return Err(Error::Invalid);
     }
@@ -232,17 +244,71 @@ pub async fn choices(pool: &SqlitePool, root: &Path, query: &str, offset: u32) -
     reader::choices(&mut conn, &identity, query.trim(), offset).await
 }
 
-pub async fn status(pool: &SqlitePool, root: &Path) -> Result<Option<Status>> {
-    let Some(Record { grant, .. }) = read_record(root)? else {
-        return Ok(None);
+pub async fn status(pool: &SqlitePool, root: &Path) -> Result<SettingsStatus> {
+    // A transient launcher rules out new setup, never inspection or revocation.
+    let status = if let Some(Record { grant, .. }) = read_record(root)? {
+        if profile::identity(root)? != grant.profile {
+            return Err(Error::Changed);
+        }
+        let mut tx = pool.begin().await?;
+        let current = reader::current(&mut tx, &grant).await?;
+        tx.commit().await?;
+        Some(grant.status(&current, now()?))
+    } else {
+        None
     };
-    if profile::identity(root)? != grant.profile {
-        return Err(Error::Changed);
+    Ok(SettingsStatus {
+        app_image: profile::is_app_image(),
+        status,
+    })
+}
+
+struct Snapshot {
+    profile: String,
+    current: Vec<Meeting>,
+    stamps: HashMap<String, String>,
+    revision: String,
+}
+
+async fn snapshot(pool: &SqlitePool, root: &Path, meetings: &[Selection]) -> Result<Snapshot> {
+    if !(1..=MAX_MEETINGS).contains(&meetings.len())
+        || meetings.iter().enumerate().any(|(i, selection)| {
+            !valid_selection(selection)
+                || meetings[..i].iter().any(|other| other.id == selection.id)
+        })
+    {
+        return Err(Error::Invalid);
     }
+    let identity = profile::identity(root)?;
     let mut tx = pool.begin().await?;
-    let current = reader::current(&mut tx, &grant).await?;
+    let main: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(&mut *tx)
+            .await?;
+    if fs::canonicalize(main)? != fs::canonicalize(profile::database(root))? {
+        return Err(Error::Profile);
+    }
+    let (current, stamps) = reader::review(&mut tx, &identity, meetings).await?;
     tx.commit().await?;
-    Ok(Some(grant.status(&current, now()?)))
+    // Bind each picker revision and its exact fields to the ordered turn
+    // identities read in this snapshot. Never hash the unordered map itself.
+    let scope: Vec<_> = meetings.iter().map(|s| (s, stamps.get(&s.id))).collect();
+    let bytes = serde_json::to_vec(&scope).map_err(|_| Error::Invalid)?;
+    Ok(Snapshot {
+        profile: identity,
+        current,
+        stamps,
+        revision: format!("{:x}", Sha256::digest(bytes)),
+    })
+}
+
+/// Only an opaque revision crosses IPC. No transaction stays open while the
+/// user reviews sharing, and review itself never creates a permission.
+pub async fn review(pool: &SqlitePool, root: &Path, meetings: &[Selection]) -> Result<String> {
+    if profile::is_app_image() {
+        return Err(Error::Profile);
+    }
+    Ok(snapshot(pool, root, meetings).await?.revision)
 }
 
 pub async fn approve(
@@ -253,44 +319,32 @@ pub async fn approve(
 ) -> Result<Setup> {
     if !approval.acknowledged
         || !DURATIONS.contains(&approval.minutes)
-        || !(1..=MAX_MEETINGS).contains(&approval.meetings.len())
-        || approval.meetings.iter().enumerate().any(|(i, selection)| {
-            !valid_selection(selection)
-                || approval.meetings[..i]
-                    .iter()
-                    .any(|other| other.id == selection.id)
-        })
+        || !valid_hex(&approval.review_revision, 64)
     {
         return Err(Error::Invalid);
     }
     let kind = profile::approved_location(command, root)?;
-    let identity = profile::identity(root)?;
+    profile::checked_root(root)?;
     let path = root.join(profile::GRANT_FILE);
     if profile::regular_file(&path)? {
         return Err(Error::Existing);
     }
-    let mut tx = pool.begin().await?;
-    let main: String =
-        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-            .fetch_one(&mut *tx)
-            .await?;
-    if fs::canonicalize(main)? != fs::canonicalize(profile::database(root))? {
-        return Err(Error::Profile);
+    let reviewed = snapshot(pool, root, &approval.meetings).await?;
+    if reviewed.revision != approval.review_revision {
+        return Err(Error::Changed);
     }
-    let (current, stamps) = reader::review(&mut tx, &identity, &approval.meetings).await?;
-    tx.commit().await?;
     let token = format!("mcp1{kind}.{}", random_hex::<32>()?);
     let mut meetings = Vec::new();
     for selection in approval.meetings {
         meetings.push(Allowed {
             reference: random_hex::<16>()?,
-            recording: stamps.get(&selection.id).cloned(),
+            recording: reviewed.stamps.get(&selection.id).cloned(),
             selection,
         });
     }
     let issued_at = now()?;
     let grant = Grant {
-        profile: identity,
+        profile: reviewed.profile,
         issued_at,
         expires_at: issued_at + 60 * approval.minutes,
         meetings,
@@ -300,7 +354,7 @@ pub async fn approve(
     }
     let tag = grant.authenticator(&token)?.finalize().into_bytes().into();
     let setup = Setup {
-        status: grant.status(&current, issued_at),
+        status: grant.status(&reviewed.current, issued_at),
         config: serde_json::to_string_pretty(&serde_json::json!({
             "mcpServers": { "meetily": { "command": command, "args": [FLAG], "env": { (TOKEN): token } } }
         })).map_err(|_| Error::Profile)?,
@@ -443,6 +497,53 @@ pub(crate) mod tests {
         assert!(credential.authorize().is_ok());
         credential.wall = grant.expires_at;
         assert!(credential.authorize().is_err());
+    }
+
+    #[tokio::test]
+    async fn appimage_marker_blocks_only_linux_setup_and_never_revoke() {
+        // Isolate APPIMAGE from other tests that exercise installed setup.
+        if std::env::var_os("APPIMAGE").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("APPIMAGE", "/synthetic/Meetily.AppImage")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, grant) = granted(root, 0);
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(profile::database(root)),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!("../frontend/src-tauri/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
+        let active = status(&pool, root).await.unwrap();
+        assert!(active.status.is_some());
+        assert_eq!(active.app_image, cfg!(target_os = "linux"));
+        if active.app_image {
+            assert!(matches!(
+                choices(&pool, root, "", 0).await,
+                Err(Error::Profile)
+            ));
+            let selection = &grant.meetings[0].selection;
+            assert_eq!(
+                review(&pool, root, std::slice::from_ref(selection)).await,
+                Err(Error::Profile)
+            );
+        } else {
+            assert!(choices(&pool, root, "", 0).await.is_ok());
+        }
+        revoke(root).unwrap();
+        let cleared = status(&pool, root).await.unwrap();
+        assert_eq!(cleared.app_image, active.app_image);
+        assert!(cleared.status.is_none());
+        pool.close().await;
     }
 
     #[cfg(unix)]

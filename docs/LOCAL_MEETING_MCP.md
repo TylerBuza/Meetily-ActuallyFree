@@ -26,6 +26,10 @@ speaker labels disabled. Check consent and your organization's rules first.
    **15 minutes** (default), **1 hour** or **4 hours**. Acknowledge the
    disclosure and select **Allow access**. The clock starts on approval.
    **Quitting Meetily leaves access active** until expiry or revocation.
+   If a selected transcript is replaced during review, Meetily keeps your
+   choices and asks you to review and confirm again. No access is issued
+   for the stale review. Replacing a title-only meeting's transcript does
+   not affect that choice.
 4. **Copy private JSON** is available once, for two minutes or until you
    leave this section. The copy includes a bearer token. Paste it only into
    this client's private local configuration. Clear the clipboard and any
@@ -75,7 +79,9 @@ test below uses the official Python MCP SDK.
   by `.github/workflows/build-macos.yml`. Launching the bundle via `open`
   would lose the client's pipes.
 - **Linux:** use a stable local executable such as an installed `.deb`.
-  AppImage setup is disabled because its inner binary has a transient path.
+  An AppImage shows a warning before selection because its inner binary
+  has a transient path. You can still inspect and revoke existing access
+  in the same profile.
   The desktop WebView needs clipboard write support to complete setup.
 
 ## Revoke or change access
@@ -147,13 +153,20 @@ This implements the local search use case from
 There are no prompt templates, model requests, file tools, SQL parameters
 for clients to supply, or database path overrides.
 
-- `MeetingAccessSettings.tsx` invokes the four `mcp_access_*` commands in
+- `MeetingAccessSettings.tsx` invokes five `mcp_access_*` commands in
   `frontend/src-tauri/src/mcp_access.rs`. Only the local main WebView may
-  manage access. Native code serializes approval, status and revoke. It
-  checks the initialized desktop pool against the approved profile, validates
-  the exact selection and atomically publishes a non-overwriting permission
-  record. The record holds internal IDs, references, scope, timestamps,
-  revision hashes and an HMAC-SHA256 tag keyed by the random 256-bit bearer.
+  manage access. Status includes `appImage` and the current permission, if
+  any. `mcp_access_meetings` returns picker metadata. `mcp_access_review`
+  checks that metadata against the initialized desktop pool and returns one
+  opaque revision covering the exact fields and every selected transcript's
+  `(rowid, id)` pairs. No transcript or label goes to Settings. Approval
+  recomputes the revision in a fresh transaction and compares it with
+  `reviewRevision` before issuing a token. This also catches a same-count
+  replacement. Editing the text or label of an existing turn preserves its ID.
+- Native code serializes approval, status and revoke. Approval atomically
+  publishes a non-overwriting permission record. The record holds internal
+  IDs, references, scope, timestamps, revision hashes and an HMAC-SHA256
+  tag keyed by the random 256-bit bearer.
   It contains no bearer, meeting title, transcript or label. Settings retains
   the copy only in memory and never renders its contents.
 - `frontend/src-tauri/src/main.rs` enters `meetily_mcp::dispatch` before
@@ -178,6 +191,12 @@ for clients to supply, or database path overrides.
   migrations, validates meeting metadata and every approved segment ID,
   and applies bound projections inside a read transaction. Concurrent commits
   trigger a revision recheck. The app's broader summary search is never used.
+  Grant reads look up approved meeting IDs separately from picker searches.
+  Transcript search binds the approved IDs in meeting order, filters by
+  `meeting_id`, then fetches only the page's rows by rowid. Validation and
+  search can use the desktop's single-column `transcripts(meeting_id)` index
+  from #72. The reader neither creates nor requires an index. Large profiles
+  without the index may hit the existing timeout.
 - Limits: 1,024 bytes per title, 512 per approved label, 1 MiB per segment
   and 32 MiB / 100,000 segments across approved text. Unsupported metadata
   can be omitted from the picker. Oversized fields, malformed data, a busy
@@ -198,7 +217,9 @@ cargo test --offline --frozen -p meetily-mcp --test stdio official_sdk_stdio -- 
 ```
 
 `tests/stdio.rs` builds temporary synthetic profiles using the actual app
-migrations and production approval functions. It copies a thin launcher
+migrations and production review and approval functions. A second WAL
+connection commits a same-count replacement between review and approval;
+the test also covers label edits and title-only scope. It copies a thin launcher
 beside the fixture, checks Windows GUI-subsystem redirected pipes, malformed
 input, clean EOF, unchanged database and grant bytes, racing approvals,
 replacement, rotation and revocation. `tests/sdk_client.py` uses real
@@ -208,11 +229,25 @@ credentials, field isolation, literal queries, untrusted content, large
 Unicode turns, concurrent edits/deletion, revocation during an open session,
 restart and empty stderr.
 
-Run `pnpm dlx bun@1.3.10 test tests/settings/meeting-access.test.tsx` and
-`pnpm dlx bun@1.3.10 test tests/settings/whisper-language.test.tsx` separately
-from `frontend/`. The first uses mock IPC and a mock clipboard. The integrated
-native filter is `cargo test -p meetily --lib mcp_access::tests`. Keep native
-builds that embed `frontend/out` separate from the Next build.
+`reader::tests::indexed_small_grants_skip_unrelated_history` adds 50,000
+unrelated turns and 50,000 unrelated meetings. Only the fixture owner
+supplies `idx_transcripts_meeting_id` if absent. It checks the read-only
+plans and SQLite instruction budgets before and after `ANALYZE`. Run with
+`-- --nocapture` for the plans and counts. `meetily-mcp/build.rs` tracks
+the desktop migration directory for the test-only `sqlx::migrate!` fixtures.
+
+From `frontend/`, run `pnpm dlx bun@1.3.10 test` separately for each file:
+
+- `tests/settings/meeting-access.test.tsx` uses mock IPC and a mock clipboard
+  to cover consent, repeated review, AppImage setup and revocation.
+- `tests/settings/sharing-copy.test.tsx` checks Welcome, About and Local
+  stack against the native network note. These English strings have no
+  translation catalog here. Localized builds should translate the provider
+  and assistant disclosure, review warnings and AppImage message together.
+- `tests/settings/whisper-language.test.tsx` checks the existing Settings flow.
+
+The integrated native filter is `cargo test -p meetily --lib mcp_access::tests`.
+Keep native builds that embed `frontend/out` separate from the Next build.
 
 The isolated Windows qualification used Python MCP SDK 1.28.1 and synthetic
 data only. It does not qualify an installed client, clipboard permissions,

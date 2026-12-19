@@ -9,7 +9,7 @@ const beta = { id: 'b', revision: 'b2', title: 'Roadmap', createdAt: '2026-04-01
 const secret = 'SYNTHETIC_ONE_TIME_SETUP';
 const config = JSON.stringify({ mcpServers: { meetily: { args: ['--mcp-stdio'], env: { MEETILY_MCP_TOKEN: secret } } } });
 type Approval = {
-  minutes: number; acknowledged: boolean;
+  minutes: number; acknowledged: boolean; reviewRevision: string;
   meetings: { id: string; revision: string; transcript: boolean; speakers: boolean }[];
 };
 type Status = { expired: boolean; expiresAt: number; meetings: (typeof alpha & { transcript: boolean; speakers: boolean })[] };
@@ -17,10 +17,14 @@ let root: ReactTestRenderer;
 let status: Status | null;
 let list: (query: string, offset: number) => Promise<{ meetings: typeof alpha[]; nextOffset: number | null }>;
 let loseReply: boolean;
+let changed: boolean;
+let appImage: boolean;
+let captureReview: () => Promise<string>;
 let unavailable: boolean;
 let revokeFails: boolean;
 let copy: (value: string) => Promise<void>;
 const calls: string[] = [];
+const reviews: Approval['meetings'][] = [];
 const approvals: Approval[] = [];
 const clipboard: string[] = [];
 const timers = new Map<number, { fire: () => void; ms: number }>();
@@ -35,24 +39,30 @@ beforeEach(() => {
     configurable: true, value: { clipboard: { writeText: (value: string) => copy(value) } },
   });
   status = null;
-  clipboard.length = calls.length = approvals.length = 0;
+  clipboard.length = calls.length = reviews.length = approvals.length = 0;
   timers.clear();
-  unavailable = revokeFails = loseReply = false;
+  unavailable = revokeFails = loseReply = changed = appImage = false;
+  captureReview = async () => String(reviews.length).repeat(64);
   copy = async value => { clipboard.push(value); };
   list = async (_query, offset) => ({ meetings: [offset === 0 ? alpha : beta], nextOffset: offset === 0 ? 20 : null });
   mockIPC(async (command, args) => {
     calls.push(command);
     if (command === 'mcp_access_status') {
       if (unavailable) throw new Error(secret);
-      return status;
+      return { status, appImage };
     }
     if (command === 'mcp_access_meetings') {
       const { query, offset } = args as { query: string; offset: number };
       return list(query, offset);
     }
+    if (command === 'mcp_access_review') {
+      reviews.push((args as { meetings: Approval['meetings'] }).meetings);
+      return captureReview();
+    }
     if (command === 'mcp_access_approve') {
       const { approval } = args as { approval: Approval };
       approvals.push(approval);
+      if (changed) throw 'changed';
       status = {
         expired: false, expiresAt: Math.floor(Date.now() / 1000) + 60 * approval.minutes,
         meetings: approval.meetings.map(fields => ({ ...(fields.id === 'a' ? alpha : beta), ...fields })),
@@ -164,10 +174,11 @@ test('pages retain per-meeting scope; editing duration or going back requires ne
   expect(button('Allow access')!.props.disabled).toBe(true);
   await toggle();
   await click('Allow access');
-  expect(approvals).toEqual([{ minutes: 60, acknowledged: true, meetings: [
+  expect(approvals).toEqual([{ minutes: 60, acknowledged: true, reviewRevision: '2'.repeat(64), meetings: [
     { id: 'a', revision: 'a1', transcript: true, speakers: true },
     { id: 'b', revision: 'b2', transcript: false, speakers: false },
   ] }]);
+  expect(reviews).toEqual([approvals[0].meetings, approvals[0].meetings]);
   expect(clipboard).toHaveLength(0);
   expect(JSON.stringify(root.toJSON())).not.toContain(secret);
   expect(text(root.root)).toContain('On until');
@@ -219,6 +230,73 @@ test('lost approval reply reloads native state and never silently issues another
   expect(status).toBeNull();
 });
 
+test('a changed transcript keeps choices but requires a fresh review and consent', async () => {
+  await mount();
+  await click('Select meetings');
+  await toggle();
+  await toggle(1);
+  await toggle(2);
+  await click('Review access');
+  await act(async () => root.root.findByType('select').props.onChange({ target: { value: '60' } }));
+  await toggle();
+  changed = true;
+  await click('Allow access');
+  expect(status).toBeNull();
+  expect(text(root.root)).toContain('changed');
+  expect(boxes().map(node => node.props.checked)).toEqual([true, true, true]);
+  expect(button('Allow access')).toBeUndefined();
+  expect(button('Copy private JSON')).toBeUndefined();
+  changed = false;
+  await click('Review access');
+  expect(root.root.findByType('select').props.value).toBe(60);
+  expect(boxes()[0].props.checked).toBe(false);
+  expect(button('Allow access')!.props.disabled).toBe(true);
+  await toggle();
+  await click('Allow access');
+  expect(approvals).toHaveLength(2);
+  expect(reviews).toEqual([approvals[0].meetings, approvals[0].meetings]);
+  expect(approvals.map(item => item.reviewRevision)).toEqual(['1'.repeat(64), '2'.repeat(64)]);
+  expect(button('Disable and revoke')).toBeDefined();
+});
+
+test('failed and pending reviews never enable approval or display private errors', async () => {
+  captureReview = async () => { throw new Error(secret); };
+  await review();
+  expect(text(root.root)).toContain('Could not read');
+  expect(text(root.root)).not.toContain(secret);
+  expect(boxes()[0].props.checked).toBe(true);
+  expect(button('Allow access')).toBeUndefined();
+  let finish!: () => void;
+  captureReview = () => new Promise(resolve => { finish = () => resolve('c'.repeat(64)); });
+  await click('Review access');
+  expect(button('Review access')!.props.disabled).toBe(true);
+  expect(button('Allow access')).toBeUndefined();
+  await leave();
+  await mount();
+  await act(async () => finish());
+  expect(text(root.root)).toContain('access is off');
+  expect(approvals).toHaveLength(0);
+});
+
+test('AppImage warns before selection and still shows and revokes existing access', async () => {
+  appImage = true;
+  await mount();
+  expect(text(root.root)).toContain('AppImage');
+  expect(button('Select meetings')).toBeUndefined();
+  expect(calls).toEqual(['mcp_access_status']);
+  await leave();
+  status = { expiresAt: Math.floor(Date.now() / 1000) + 900, expired: false,
+    meetings: [{ ...alpha, transcript: true, speakers: false }] };
+  await mount();
+  expect(text(root.root)).toContain('Planning');
+  expect(text(root.root)).toContain('AppImage');
+  await click('Disable and revoke');
+  expect(status).toBeNull();
+  expect(button('Select meetings')).toBeUndefined();
+  expect(calls).toEqual(['mcp_access_status', 'mcp_access_status', 'mcp_access_revoke']);
+  expect(clipboard).toHaveLength(0);
+});
+
 test('failed status and revoke keep a clear warning and a working retry', async () => {
   unavailable = revokeFails = true;
   await mount();
@@ -227,9 +305,12 @@ test('failed status and revoke keep a clear warning and a working retry', async 
   await click('Disable and revoke');
   expect(text(root.root)).toContain('may still be active');
   expect(text(root.root)).not.toContain(secret);
-  revokeFails = false;
+  unavailable = revokeFails = false;
+  appImage = true;
   await click('Disable and revoke');
   expect(text(root.root)).toContain('access is off');
+  expect(text(root.root)).toContain('AppImage');
+  expect(button('Select meetings')).toBeUndefined();
 });
 
 test('a missing clipboard blocks new setup but never blocks revocation', async () => {

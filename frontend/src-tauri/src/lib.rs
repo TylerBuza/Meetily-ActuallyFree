@@ -732,6 +732,7 @@ pub fn run() {
             set_check_updates_on_launch,
             mcp_access::mcp_access_status,
             mcp_access::mcp_access_meetings,
+            mcp_access::mcp_access_review,
             mcp_access::mcp_access_approve,
             mcp_access::mcp_access_revoke,
             app_update::download_app_update,

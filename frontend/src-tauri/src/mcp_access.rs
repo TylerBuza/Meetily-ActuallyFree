@@ -1,7 +1,7 @@
 //! The local main WebView owns Settings. There is no corresponding MCP
 //! method or client-initiated approval dialog.
 use crate::{paths::install_data_root, state::AppState};
-use meetily_mcp::access::{self, Approval, Error, Page, Setup, Status};
+use meetily_mcp::access::{self, Approval, Error, Page, Selection, SettingsStatus, Setup};
 use std::future::Future;
 use std::time::Duration;
 use tauri::{State, WebviewWindow};
@@ -58,7 +58,7 @@ async fn database<T>(work: impl Future<Output = access::Result<T>>) -> Result<T,
 pub async fn mcp_access_status(
     window: WebviewWindow,
     state: State<'_, AppState>,
-) -> Result<Option<Status>, String> {
+) -> Result<SettingsStatus, String> {
     check_window(&window)?;
     let _guard = ADMIN.lock().await;
     database(access::status(
@@ -81,6 +81,21 @@ pub async fn mcp_access_meetings(
         &install_data_root(),
         &query,
         offset,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn mcp_access_review(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    meetings: Vec<Selection>,
+) -> Result<String, String> {
+    check_window(&window)?;
+    database(access::review(
+        state.db_manager.pool(),
+        &install_data_root(),
+        &meetings,
     ))
     .await
 }

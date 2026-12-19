@@ -5,7 +5,7 @@ use meetily_mcp::access::{self, Approval, Error, Selection};
 use serde_json::{json, Value};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-    SqlitePool,
+    ConnectOptions, Connection, SqlitePool,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -125,7 +125,7 @@ impl Fixture {
             .await
             .unwrap();
         assert_eq!(page.meetings.len(), 4);
-        let meetings = page
+        let meetings: Vec<_> = page
             .meetings
             .into_iter()
             .filter(|m| m.id != "real-d")
@@ -136,11 +136,17 @@ impl Fixture {
                 revision: m.revision,
             })
             .collect();
-        Approval {
-            acknowledged: true,
-            minutes: 15,
-            meetings,
-        }
+        let review_revision = access::review(&self.pool, &self.root, &meetings)
+            .await
+            .unwrap();
+        assert_eq!(review_revision.len(), 64);
+        assert!(review_revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Exercise the same camelCase payload as the Settings IPC.
+        serde_json::from_value(json!({
+            "acknowledged": true, "minutes": 15, "meetings": meetings,
+            "reviewRevision": review_revision,
+        }))
+        .unwrap()
     }
 
     async fn approve(&self, approval: Approval) -> access::Result<access::Setup> {
@@ -213,7 +219,19 @@ async fn explicit_approval_scope_validation_and_replacement() {
     let Some(f) = Fixture::new().await else {
         return;
     };
-    assert!(access::status(&f.pool, &f.root).await.unwrap().is_none());
+    let initial = access::status(&f.pool, &f.root).await.unwrap();
+    assert_eq!(json!(initial), json!({"appImage": false, "status": null}));
+    let mut approval = f.approval().await;
+    assert!(serde_json::from_value::<Approval>(json!({
+        "acknowledged": true, "minutes": 15, "meetings": approval.meetings,
+    }))
+    .is_err());
+    approval.review_revision.clear();
+    assert!(matches!(f.approve(approval).await, Err(Error::Invalid)));
+    let mut approval = f.approval().await;
+    approval.meetings[0].speakers = false;
+    assert!(matches!(f.approve(approval).await, Err(Error::Changed)));
+    assert!(!f.root.join(FILE).exists());
     let mut approval = f.approval().await;
     approval.acknowledged = false;
     assert!(matches!(f.approve(approval).await, Err(Error::Invalid)));
@@ -254,19 +272,90 @@ async fn explicit_approval_scope_validation_and_replacement() {
         .execute(&f.pool)
         .await
         .unwrap();
-    let status = access::status(&f.pool, &f.root).await.unwrap().unwrap();
+    let status = access::status(&f.pool, &f.root)
+        .await
+        .unwrap()
+        .status
+        .unwrap();
     assert!(status.meetings[1].title.is_none());
     access::revoke(&f.root).unwrap();
+    let reviewed = f.approval().await;
     sqlx::query("UPDATE transcripts SET transcript=? WHERE id='replacement'")
         .bind("x".repeat(1_048_577))
         .execute(&f.pool)
         .await
         .unwrap();
     assert!(matches!(
-        f.approve(f.approval().await).await,
+        access::review(&f.pool, &f.root, &reviewed.meetings).await,
         Err(Error::Database)
     ));
+    assert!(matches!(f.approve(reviewed).await, Err(Error::Database)));
     assert!(!f.root.join(FILE).exists());
+    f.pool.close().await;
+}
+
+#[tokio::test]
+async fn review_rejects_same_count_retranscription_but_allows_label_and_title_only_edits() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    // Hold the writer's WAL transaction open until review has read the old
+    // snapshot. Replace just the middle ID, keeping rowid, count and meeting
+    // metadata identical, then commit before the user presses Allow.
+    let mut writer = SqliteConnectOptions::new()
+        .filename(f.root.join("meeting_minutes.sqlite"))
+        .connect()
+        .await
+        .unwrap();
+    let mut replacement = writer.begin().await.unwrap();
+    let rowid: i64 = sqlx::query_scalar("DELETE FROM transcripts WHERE id='a' RETURNING rowid")
+        .fetch_one(&mut *replacement)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO transcripts(rowid,id,meeting_id,transcript,timestamp,audio_start_time,audio_end_time,speaker)
+         VALUES (?,'new-turn','real-a','replacement','t',2.5,4.0,'You')",
+    )
+    .bind(rowid)
+    .execute(&mut *replacement)
+    .await
+    .unwrap();
+    let reviewed = f.approval().await;
+    let previous = reviewed.review_revision.clone();
+    assert!(!f.root.join(FILE).exists());
+    replacement.commit().await.unwrap();
+    assert!(matches!(f.approve(reviewed).await, Err(Error::Changed)));
+    assert!(!f.root.join(FILE).exists());
+
+    let fresh = f.approval().await;
+    assert!(previous != fresh.review_revision);
+    sqlx::raw_sql(
+        "UPDATE transcripts SET speaker='Edited label' WHERE id='new-turn';
+         UPDATE transcripts SET id='new-title-only', transcript='PRIVATE_NEW' WHERE id='c';",
+    )
+    .execute(&mut writer)
+    .await
+    .unwrap();
+    assert!(
+        access::review(&f.pool, &f.root, &fresh.meetings)
+            .await
+            .unwrap()
+            == fresh.review_revision
+    );
+    let setup = f.approve(fresh).await.unwrap();
+    assert!(setup.status.meetings[0].speakers);
+    assert!(!setup.status.meetings[2].transcript);
+    let status = access::status(&f.pool, &f.root)
+        .await
+        .unwrap()
+        .status
+        .unwrap();
+    assert!(status
+        .meetings
+        .iter()
+        .all(|meeting| meeting.title.is_some()));
+    access::revoke(&f.root).unwrap();
+    writer.close().await.unwrap();
     f.pool.close().await;
 }
 
@@ -403,7 +492,11 @@ async fn official_sdk_stdio() {
     reader.read_line(&mut message).unwrap();
     if message.trim() == "revoke" {
         access::revoke(&f.root).unwrap();
-        assert!(access::status(&f.pool, &f.root).await.unwrap().is_none());
+        assert!(access::status(&f.pool, &f.root)
+            .await
+            .unwrap()
+            .status
+            .is_none());
         writeln!(input, "revoked").unwrap();
     }
     drop(input);

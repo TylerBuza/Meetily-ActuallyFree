@@ -133,6 +133,8 @@ async def exercise(fixture):
         assert page["next_offset"] is None and len(page["matches"]) == 1
         assert page["matches"][0]["meeting_id"] == beta and "speaker" not in page["matches"][0]
         assert set(page["matches"][0]) == metadata | {"snippet", "start_seconds"}
+        scoped = await call(client, "search_transcripts", {"query": "pLaN", "meeting_id": beta})
+        assert scoped == page
         assert len((await call(client, "search_transcripts", {"query": "%_"}))["matches"]) == 1
         for literal in ("' OR 1=1 --", "PRIVATE_", "'; DELETE FROM meetings; --"):
             assert not (await call(client, "search_transcripts", {"query": literal}))["matches"]
@@ -144,6 +146,7 @@ async def exercise(fixture):
             ("search_transcripts", {"query": "Plan", "limit": 5000}),
             ("list_meetings", {"offset": -1}),
             ("get_summary", {"meeting_id": alpha}),
+            ("mcp_access_review", {"meetings": []}),
             ("mcp_access_approve", {"acknowledged": True}),
         ]:
             try:

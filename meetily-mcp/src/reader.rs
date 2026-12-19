@@ -54,6 +54,28 @@ async fn schema(conn: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
+// Keep the chooser's unrestricted scan separate: OR-ing it into the grant
+// predicate prevents SQLite from looking up the approved primary keys.
+fn metadata_sql(scoped: bool) -> String {
+    let scope = if scoped {
+        "id IN (SELECT value FROM json_each(?1))"
+    } else {
+        "?1 IS NULL"
+    };
+    format!(
+        "SELECT rowid, id, title, created_at, updated_at FROM meetings
+         WHERE {scope}
+           AND CASE WHEN typeof(id)='text' AND octet_length(id) BETWEEN 1 AND 128
+                 THEN instr(id, char(0)) END = 0
+           AND typeof(updated_at)='text' AND octet_length(updated_at) <= 64
+           AND CASE WHEN typeof(created_at)='text' AND octet_length(created_at) <= 64
+                 THEN julianday(created_at) IS NOT NULL AND instr(created_at, char(0))=0 END
+           AND CASE WHEN typeof(title)='text' AND octet_length(title) <= 1024
+                 THEN instr(lower(title), lower(?2))>0 AND instr(title, char(0))=0 END
+         ORDER BY julianday(created_at) DESC, id LIMIT ?3 OFFSET ?4"
+    )
+}
+
 // Only the trusted desktop chooser uses `None`. An empty approved list must
 // remain empty. Never reinterpret it as "all meetings".
 async fn metadata(
@@ -64,24 +86,14 @@ async fn metadata(
     offset: u32,
 ) -> Result<Vec<Meeting>> {
     let selected = ids.map(|ids| json!(ids).to_string());
-    let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
-        "SELECT rowid, id, title, created_at, updated_at FROM meetings
-         WHERE (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))
-           AND CASE WHEN typeof(id)='text' AND octet_length(id) BETWEEN 1 AND 128
-                 THEN instr(id, char(0)) END = 0
-           AND typeof(updated_at)='text' AND octet_length(updated_at) <= 64
-           AND CASE WHEN typeof(created_at)='text' AND octet_length(created_at) <= 64
-                 THEN julianday(created_at) IS NOT NULL AND instr(created_at, char(0))=0 END
-           AND CASE WHEN typeof(title)='text' AND octet_length(title) <= 1024
-                 THEN instr(lower(title), lower(?2))>0 AND instr(title, char(0))=0 END
-         ORDER BY julianday(created_at) DESC, id LIMIT ?3 OFFSET ?4",
-    )
-    .bind(selected)
-    .bind(query)
-    .bind(CHOICE_PAGE as i64 + 1)
-    .bind(offset)
-    .fetch_all(conn)
-    .await?;
+    let sql = metadata_sql(selected.is_some());
+    let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(&sql)
+        .bind(selected)
+        .bind(query)
+        .bind(CHOICE_PAGE as i64 + 1)
+        .bind(offset)
+        .fetch_all(conn)
+        .await?;
     Ok(rows
         .into_iter()
         .map(|(row, id, title, created_at, updated_at)| {
@@ -115,6 +127,21 @@ pub(crate) async fn choices(
     })
 }
 
+// Grouping by meeting first lets SQLite seek by meeting_id instead of
+// scanning unrelated history in global rowid order. Within each meeting
+// retain the exact rowid order used by existing grant digests.
+const RECORDINGS_SQL: &str = "SELECT meeting_id, rowid,
+            CASE WHEN typeof(id)='text' AND octet_length(id) BETWEEN 1 AND 128
+                  AND typeof(transcript)='text'
+                  AND typeof(audio_start_time) IN ('null','integer','real')
+                  AND typeof(audio_end_time) IN ('null','integer','real')
+                  AND CASE WHEN meeting_id IN (SELECT value FROM json_each(?2))
+                    THEN speaker IS NULL OR (typeof(speaker)='text' AND octet_length(speaker)<=512)
+                    ELSE 1 END
+                 THEN id END, octet_length(transcript)
+     FROM transcripts WHERE meeting_id IN (SELECT value FROM json_each(?1))
+     ORDER BY meeting_id, rowid LIMIT ?3";
+
 /// Re-transcription replaces transcript IDs. Hash every (rowid, ID) pair:
 /// count and endpoints alone miss a replaced turn in the middle. Stream
 /// identifiers and byte counts only, before lower() or substr() can process
@@ -140,23 +167,11 @@ async fn recordings(
         .iter()
         .map(|id| (id.to_string(), Sha256::new()))
         .collect();
-    let mut rows = sqlx::query_as::<_, (String, i64, Option<String>, i64)>(
-        "SELECT meeting_id, rowid,
-                CASE WHEN typeof(id)='text' AND octet_length(id) BETWEEN 1 AND 128
-                      AND typeof(transcript)='text'
-                      AND typeof(audio_start_time) IN ('null','integer','real')
-                      AND typeof(audio_end_time) IN ('null','integer','real')
-                      AND CASE WHEN meeting_id IN (SELECT value FROM json_each(?2))
-                        THEN speaker IS NULL OR (typeof(speaker)='text' AND octet_length(speaker)<=512)
-                        ELSE 1 END
-                     THEN id END, octet_length(transcript)
-         FROM transcripts WHERE meeting_id IN (SELECT value FROM json_each(?1))
-         ORDER BY rowid LIMIT ?3",
-    )
-    .bind(json!(ids).to_string())
-    .bind(json!(with_labels).to_string())
-    .bind(MAX_OFFSET + 1)
-    .fetch(conn);
+    let mut rows = sqlx::query_as::<_, (String, i64, Option<String>, i64)>(RECORDINGS_SQL)
+        .bind(json!(ids).to_string())
+        .bind(json!(with_labels).to_string())
+        .bind(MAX_OFFSET + 1)
+        .fetch(conn);
     let mut total_bytes = 0;
     let mut count = 0;
     while let Some((meeting, rowid, id, bytes)) = rows.try_next().await? {
@@ -291,7 +306,8 @@ async fn transcript(
     }
     // A continuation applies to the first row only. Its following page starts
     // at the next whole turn. Sort rowids first so a deep offset cannot build
-    // a temporary table full of transcript text.
+    // a temporary table full of transcript text. Drive the final lookup
+    // from the bounded page so SQLite cannot scan the whole table to join it.
     let limit = if chars > 0 { 1 } else { limit };
     let rows = sqlx::query_as::<_, (Option<String>, Option<f64>, Option<f64>, Option<String>)>(
         "WITH page AS MATERIALIZED (
@@ -301,7 +317,7 @@ async fn transcript(
          SELECT CASE WHEN instr(t.transcript, char(0))=0 THEN substr(t.transcript, ?4, ?5) END,
                 t.audio_start_time, t.audio_end_time,
                 CASE WHEN ?6 THEN t.speaker END
-         FROM page JOIN transcripts t ON t.rowid=page.rid
+         FROM page CROSS JOIN transcripts t WHERE t.rowid=page.rid
          ORDER BY t.audio_start_time, t.rowid",
     )
     .bind(&item.meeting.id)
@@ -330,6 +346,26 @@ async fn transcript(
     page("segments", segments, offset, limit)
 }
 
+// The bound array is already in metadata order (newest first, then ID).
+// CROSS JOIN drives both lookups from bounded inputs (1–20 approved IDs,
+// then at most 21 rowids), even for skewed SQLite statistics. The WHERE
+// enables index seeks; CASE also keeps lower()/instr() off unrelated text
+// when the app has not installed the index yet.
+const SEARCH_SQL: &str = "WITH page AS MATERIALIZED (
+        SELECT t.rowid AS rid, approved.key AS position,
+               CASE WHEN t.meeting_id=approved.value
+                 THEN instr(lower(t.transcript), lower(?2)) END AS hit
+        FROM json_each(?1) approved CROSS JOIN transcripts t
+        WHERE t.meeting_id=approved.value AND hit > 0
+        ORDER BY position, t.audio_start_time, t.rowid LIMIT ?3 OFFSET ?4
+     )
+     SELECT t.meeting_id, CASE WHEN instr(t.transcript, char(0))=0
+            THEN substr(t.transcript, max(1, page.hit - 60), 240) END,
+            t.audio_start_time,
+            CASE WHEN t.meeting_id IN (SELECT value FROM json_each(?5)) THEN t.speaker END
+     FROM page CROSS JOIN transcripts t WHERE t.rowid=page.rid
+     ORDER BY page.position, t.audio_start_time, t.rowid";
+
 async fn search(
     conn: &mut SqliteConnection,
     visible: &[Visible<'_>],
@@ -354,31 +390,16 @@ async fn search(
         .filter(|item| item.access.selection.speakers)
         .map(|item| &item.meeting.id)
         .collect();
-    // instr treats quotes, %, _ and FTS operators literally. The CASE keeps
-    // even the match predicate scoped to permitted transcript text.
-    let rows = sqlx::query_as::<_, (String, Option<String>, Option<f64>, Option<String>)>(
-        "WITH page AS MATERIALIZED (
-            SELECT t.rowid AS rid, julianday(m.created_at) AS day,
-                   CASE WHEN t.meeting_id IN (SELECT value FROM json_each(?1))
-                     THEN instr(lower(t.transcript), lower(?2)) END AS hit
-            FROM transcripts t JOIN meetings m ON m.id=t.meeting_id
-            WHERE hit > 0
-            ORDER BY day DESC, m.id, t.audio_start_time, t.rowid LIMIT ?3 OFFSET ?4
-         )
-         SELECT t.meeting_id, CASE WHEN instr(t.transcript, char(0))=0
-                THEN substr(t.transcript, max(1, page.hit - 60), 240) END,
-                t.audio_start_time,
-                CASE WHEN t.meeting_id IN (SELECT value FROM json_each(?5)) THEN t.speaker END
-         FROM page JOIN transcripts t ON t.rowid=page.rid
-         ORDER BY page.day DESC, t.meeting_id, t.audio_start_time, t.rowid",
-    )
-    .bind(json!(ids).to_string())
-    .bind(query)
-    .bind(limit + 1)
-    .bind(offset)
-    .bind(json!(labels).to_string())
-    .fetch_all(conn)
-    .await?;
+    // instr treats quotes, %, _ and FTS operators literally.
+    let rows =
+        sqlx::query_as::<_, (String, Option<String>, Option<f64>, Option<String>)>(SEARCH_SQL)
+            .bind(json!(ids).to_string())
+            .bind(query)
+            .bind(limit + 1)
+            .bind(offset)
+            .bind(json!(labels).to_string())
+            .fetch_all(conn)
+            .await?;
     let mut results = Vec::new();
     for (id, snippet, start, speaker) in rows {
         let item = selected
@@ -513,6 +534,131 @@ pub(crate) async fn call(root: &Path, grant: &Grant, tool: Tool) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn indexed_small_grants_skip_unrelated_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = SqliteConnectOptions::new()
+            .filename(profile::database(dir.path()))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::migrate!("../frontend/src-tauri/migrations")
+            .run(&mut owner)
+            .await
+            .unwrap();
+        // Use #72's single-column index, supplying it only on test bases
+        // that predate that app migration. Only the fixture owner writes.
+        sqlx::raw_sql(
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_meeting_id ON transcripts(meeting_id);
+             INSERT INTO meetings(id,title,created_at,updated_at)
+               VALUES ('tiny','One','2026-06-01','t');
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<50000)
+             INSERT INTO meetings(id,title,created_at,updated_at)
+               SELECT 'private-'||n,'Hidden','2026-06-02','t' FROM seq;
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<50000)
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time)
+               SELECT 'other-'||n,'private-1','PRIVATE %_','t',n FROM seq;
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,speaker)
+               VALUES ('first','tiny','Approved %_','t',1,'PRIVATE_LABEL');",
+        )
+        .execute(&mut owner)
+        .await
+        .unwrap();
+        assert_indexed_lookups(connect(dir.path()).await.unwrap()).await;
+        // Statistics for one very large meeting can make SQLite prefer a
+        // scan. Reopen the reader to pick up the new statistics.
+        sqlx::query("ANALYZE").execute(&mut owner).await.unwrap();
+        owner.close().await.unwrap();
+        assert_indexed_lookups(connect(dir.path()).await.unwrap()).await;
+    }
+
+    async fn assert_indexed_lookups(mut conn: SqliteConnection) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Match call()'s schema check before counting the individual reads.
+        schema(&mut conn).await.unwrap();
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counted = steps.clone();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let meetings = metadata(&mut conn, "fixture", Some(&["tiny"]), "", 0)
+            .await
+            .unwrap();
+        let metadata_steps = steps.swap(0, Ordering::Relaxed);
+        assert_eq!(meetings.len(), 1);
+        let selection = Selection {
+            id: "tiny".into(),
+            revision: meetings[0].revision.clone(),
+            transcript: true,
+            speakers: false,
+        };
+        let mut stamps = recordings(&mut conn, &[&selection]).await.unwrap();
+        let validation_steps = steps.swap(0, Ordering::Relaxed);
+        let access = Allowed {
+            selection,
+            reference: "b".repeat(32),
+            recording: stamps.remove("tiny"),
+        };
+        assert!(access.recording.is_some());
+        let visible = [Visible {
+            meeting: &meetings[0],
+            access: &access,
+        }];
+        let result = search(&mut conn, &visible, None, "%_", 0, 10)
+            .await
+            .unwrap();
+        let search_steps = steps.swap(0, Ordering::Relaxed);
+        assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(result["matches"][0]["snippet"], "Approved %_");
+        assert!(!result.to_string().contains("PRIVATE"));
+        let page = transcript(&mut conn, &visible[0], 0, 10, 0).await.unwrap();
+        let transcript_steps = steps.swap(0, Ordering::Relaxed);
+        assert_eq!(page["segments"][0]["text"], "Approved %_");
+        assert!(!page.to_string().contains("PRIVATE"));
+        println!("SQLite VM instructions: metadata={metadata_steps}, validation={validation_steps}, search={search_steps}, transcript={transcript_steps}");
+        for (sql, table, key) in [
+            (metadata_sql(true).as_str(), "meetings", "id"),
+            (RECORDINGS_SQL, "transcripts", "meeting_id"),
+            (SEARCH_SQL, "t", "meeting_id"),
+        ] {
+            let plan =
+                sqlx::query_as::<_, (i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+            // Check the lookup key independently of the desktop index name.
+            let details: Vec<_> = plan.into_iter().map(|row| row.3).collect();
+            println!("{table}: {details:?}");
+            assert!(!details
+                .iter()
+                .any(|line| line.split_whitespace().take(2).eq(["SCAN", table])));
+            assert!(details.iter().any(|line| {
+                line.starts_with(&format!("SEARCH {table} USING "))
+                    && line.contains(&format!("({key}=?)"))
+            }));
+        }
+        for count in [
+            metadata_steps,
+            validation_steps,
+            search_steps,
+            transcript_steps,
+        ] {
+            assert!((1..5_000).contains(&count));
+        }
+        assert!(metadata(&mut conn, "fixture", Some(&[]), "", 0)
+            .await
+            .unwrap()
+            .is_empty());
+        conn.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn title_only_and_unknown_references_are_denied_before_database_open() {

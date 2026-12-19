@@ -23,11 +23,14 @@ pub(crate) fn locate(command: &Path, kind: &str) -> Result<PathBuf> {
     Ok(root)
 }
 
+// An AppImage's inner executable lives at a transient mount point. Never
+// turn APPIMAGE or another environment variable into a client command.
+pub(crate) fn is_app_image() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some()
+}
+
 pub(crate) fn approved_location(command: &Path, root: &Path) -> Result<&'static str> {
-    // An AppImage's inner executable lives at a transient mount point. Never
-    // turn APPIMAGE or another environment variable into a client command.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("APPIMAGE").is_some() {
+    if is_app_image() {
         return Err(Error::Profile);
     }
     for kind in ["p", "u"] {
