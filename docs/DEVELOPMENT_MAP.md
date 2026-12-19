@@ -115,6 +115,7 @@ Export access remain in `components/meeting/MeetingHeader.tsx` and
 `MeetingDocument.tsx`. Narrow-content browser checks are still required.
 For **Your notes** in a saved meeting, see [meeting notes](MEETING_NOTES.md)
 for edit ownership, write ordering, navigation, and retry behavior.
+For date formatting and list filtering, see [library and transcript rendering](TRANSCRIPT_RENDERING.md).
 
 ```text
 recording_commands.rs: start command

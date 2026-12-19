@@ -2,6 +2,31 @@
 
 const DAY_MS = 86_400_000;
 
+// One lazy formatter per fixed shape. A list may contain thousands of distinct
+// dates; only the formatters need to survive a render.
+function localFormat(options: Intl.DateTimeFormatOptions) {
+  let formatter: Intl.DateTimeFormat | undefined;
+  return (date: Date): string => {
+    // Date.toLocale* returns "Invalid Date" here, whereas Intl.format throws.
+    if (Number.isNaN(date.getTime())) return date.toString();
+    formatter ??= new Intl.DateTimeFormat(undefined, options);
+    return formatter.format(date);
+  };
+}
+
+const month = localFormat({ month: 'long' });
+const monthYear = localFormat({ month: 'long', year: 'numeric' });
+const weekday = localFormat({ weekday: 'long' });
+const monthDayYear = localFormat({ month: 'short', day: 'numeric', year: 'numeric' });
+const weekdayDate = localFormat({ weekday: 'short', month: 'short', day: 'numeric' });
+const weekdayDateYear = localFormat({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+export const formatMonthDay = localFormat({ month: 'short', day: 'numeric' });
+export const formatTime = localFormat({ hour: 'numeric', minute: '2-digit' });
+
+export function formatWeekdayDate(date: Date, includeYear = false): string {
+  return includeYear ? weekdayDateYear(date) : weekdayDate(date);
+}
+
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
@@ -19,22 +44,11 @@ export function dateSection(date: Date, now: Date = new Date()): string {
   if (days === 1) return 'Yesterday';
   if (days < 7) return 'Previous 7 days';
   if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth()) return 'Earlier this month';
-  return date.toLocaleDateString(undefined, {
-    month: 'long',
-    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
-  });
-}
-
-export function formatTime(date: Date): string {
-  return date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return date.getFullYear() === now.getFullYear() ? month(date) : monthYear(date);
 }
 
 export function formatShortDate(date: Date, now: Date = new Date()): string {
-  return date.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
-  });
+  return date.getFullYear() === now.getFullYear() ? formatMonthDay(date) : monthDayYear(date);
 }
 
 /** "Today, 2:30 PM", "Yesterday, 9:00 AM", "Sep 12, 4:15 PM". */
@@ -43,7 +57,7 @@ export function formatWhen(date: Date, now: Date = new Date()): string {
   const time = formatTime(date);
   if (days === 0) return `Today, ${time}`;
   if (days === 1) return `Yesterday, ${time}`;
-  if (days > 1 && days < 7) return `${date.toLocaleDateString(undefined, { weekday: 'long' })}, ${time}`;
+  if (days > 1 && days < 7) return `${weekday(date)}, ${time}`;
   return `${formatShortDate(date, now)}, ${time}`;
 }
 
