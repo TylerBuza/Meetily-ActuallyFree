@@ -140,7 +140,7 @@ test('private note autosave keeps one pending write and preserves profile disclo
   change('zh-CN')
   expect(root.findByProps({ rows: 5 }).props.value).toBe(draft)
   expect(text()).toContain('保存中…')
-  expect(text()).toContain('绝不会发送给 AI')
+  expect(text()).toContain('不会将这些笔记加入发送给 AI 的提示词')
   expect(text()).toContain('云端提供商会收到他们的发言和会议摘要')
   expect(text()).toContain('声纹档案已关闭')
   expect(text()).toContain('Original transcript {name} $&')

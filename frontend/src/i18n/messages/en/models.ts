@@ -181,7 +181,7 @@ const models = {
   network: 'Network',
   localFirstNoTelemetry: 'Local-first · no telemetry',
   networkNoteDefault:
-    'Nothing leaves this PC unless you add a cloud API key and choose that provider for summaries.',
+    'Local models run on this device. Cloud providers you choose and assistant clients you approve can receive meeting content.',
   refresh: 'Refresh',
   unloadStt: 'Unload STT',
   freeAllMemory: 'Free all memory',

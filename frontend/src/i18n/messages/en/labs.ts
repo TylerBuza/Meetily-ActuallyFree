@@ -92,11 +92,11 @@ const labs = {
   // About
   aboutVersionLine: 'Version {version} · Privacy-first, on-device meeting assistant',
   aboutParagraph:
-    'A free, open fork of Meetily that unlocks every feature for everyone. It captures, transcribes and summarizes your meetings entirely on your own machine — with GPU acceleration, bring-your-own-key cloud models, and local-first data ownership.',
+    'A free, open fork of Meetily that unlocks every feature for everyone. Record and transcribe locally with GPU acceleration where supported. Choose a local or cloud model for summaries.',
   aboutOnDevice: 'On-device',
   aboutOnDeviceDescription: 'Local transcription & summaries',
   aboutPrivate: 'Private',
-  aboutPrivateDescription: 'No telemetry. Optional cloud providers receive meeting content to process your requests.',
+  aboutPrivateDescription: 'No telemetry. Cloud providers you choose and assistant clients you approve can receive meeting content.',
   aboutActuallyFree: 'Actually free',
   aboutActuallyFreeDescription: 'Every feature, no paywall',
   aboutLinks: 'Links',

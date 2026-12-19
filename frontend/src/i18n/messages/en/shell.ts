@@ -108,7 +108,7 @@ const shell = {
   whatMakesDifferent: 'What makes Meetily different',
   privacyFirst: 'Privacy-first',
   privacyFirstBody:
-    'Local models process meeting content on your device. If you choose a cloud provider, it receives the content needed for your request.',
+    'Local models process meeting content on your device. If you choose a cloud provider, it receives the content needed for your request. Assistant clients you approve can also receive meeting content.',
   useAnyModel: 'Use Any Model',
   useAnyModelBody:
     'Prefer local open-source model? Great. Want to plug in an external API? Also fine. No lock-in.',

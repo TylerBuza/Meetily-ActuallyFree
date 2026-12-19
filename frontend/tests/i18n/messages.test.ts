@@ -68,6 +68,23 @@ test('translate resolves the active locale and falls back to English, then to th
   expect(translate('en', 'no.such.message' as MessageKey)).toBe('no.such.message')
 })
 
+test('privacy notices cover both chosen cloud providers and approved assistant clients', () => {
+  for (const key of [
+    'onboarding.welcomeFeaturePrivacy', 'shell.privacyFirstBody', 'labs.aboutPrivateDescription', 'models.networkNoteDefault',
+  ] as const) {
+    expect(translate('en', key)).toMatch(/cloud provider/i)
+    expect(translate('en', key)).toMatch(/assistant clients you approve/i)
+    expect(translate('zh-CN', key)).toContain('云服务商')
+    expect(translate('zh-CN', key)).toContain('你授权的助手客户端')
+  }
+  for (const key of [
+    'onboarding.welcomeDescription', 'labs.aboutParagraph', 'summaries.summaryModelDescription', 'models.networkNoteDefault',
+  ] as const) {
+    expect(translate('en', key)).not.toMatch(/nothing leaves|all on your device|keep everything|entirely on your own machine/i)
+    expect(translate('zh-CN', key)).not.toMatch(/任何数据离开|全部在你的设备上|将一切保留|完全在你自己的电脑上/)
+  }
+})
+
 test('a missing Chinese entry still interpolates English, without reinterpreting user text', () => {
   const key = 'app.meetingDetectedTitle'
   const saved = MESSAGES['zh-CN'][key]

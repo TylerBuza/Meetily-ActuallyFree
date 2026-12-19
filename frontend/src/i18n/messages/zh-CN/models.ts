@@ -183,7 +183,7 @@ const models: Messages['models'] = {
   network: '网络',
   localFirstNoTelemetry: '本地优先 · 无遥测',
   networkNoteDefault:
-    '除非你添加云 API 密钥并为摘要选择该提供商，否则不会有任何数据离开这台电脑。',
+    '本地模型在此设备上运行。你选择的云服务商和你授权的助手客户端可以接收会议内容。',
   refresh: '刷新',
   unloadStt: '卸载 STT',
   freeAllMemory: '释放全部内存',

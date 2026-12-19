@@ -9,7 +9,7 @@ const summaries = {
     'Write a summary as soon as a recording is saved. When off, generate one from the meeting page whenever you like.',
   summaryModel: 'Summary model',
   summaryModelDescription:
-    'Writes summaries and answers Ask AI. Local models keep everything on this computer; a cloud provider receives the parts of a meeting it needs.',
+    'Writes summaries and answers Ask AI. Local models process requests on this computer. If you choose a cloud provider, it receives meeting content to process your requests.',
 
   // Summary output language
   summaryLanguage: 'Summary Language',

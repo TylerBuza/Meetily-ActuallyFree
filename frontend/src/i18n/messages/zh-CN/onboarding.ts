@@ -19,8 +19,8 @@ const onboarding: Messages['onboarding'] = {
 
   // 欢迎步骤
   welcomeTitle: '欢迎使用 Meetily',
-  welcomeDescription: '录制、转写、生成摘要，全部在你的设备上完成。',
-  welcomeFeaturePrivacy: '使用本地模型时，会议内容留在你的设备上。如果选择云服务商，相关内容会发送给该服务商处理。',
+  welcomeDescription: '在本机录制、转写并生成会议摘要，也可以选择云服务商生成摘要。',
+  welcomeFeaturePrivacy: '本地模型在你的设备上运行。你选择的云服务商和你授权的助手客户端可以接收会议内容。',
   welcomeFeatureInsights: '智能摘要与洞察',
   welcomeFeatureOffline: '离线可用，无需云端',
   updatesTitle: 'Meetily 启动时检查更新？',

@@ -93,11 +93,11 @@ const labs: Messages['labs'] = {
   // 关于
   aboutVersionLine: '版本 {version} · 隐私优先的本地会议助手',
   aboutParagraph:
-    'Meetily 的免费开源分支，为所有人解锁全部功能。它完全在你自己的电脑上捕获、转写并生成会议摘要 —— 支持 GPU 加速、自带密钥的云端模型，以及本地优先的数据所有权。',
+    '这是 Meetily 的免费开源分支，全部功能向所有人开放。录制和转写在本机进行，支持的设备可使用 GPU 加速。生成摘要时可选用本地模型或云端模型。',
   aboutOnDevice: '本地运行',
   aboutOnDeviceDescription: '本地转写与摘要',
   aboutPrivate: '隐私',
-  aboutPrivateDescription: '无遥测。选择云服务后，处理请求所需的会议内容会发送给服务商。',
+  aboutPrivateDescription: '无遥测。你选择的云服务商和你授权的助手客户端可以接收会议内容。',
   aboutActuallyFree: '真正免费',
   aboutActuallyFreeDescription: '全部功能，无付费墙',
   aboutLinks: '链接',

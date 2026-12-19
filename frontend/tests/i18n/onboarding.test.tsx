@@ -87,9 +87,11 @@ afterEach(async () => {
 test('a first launch offers Chinese before the update choice and keeps the chosen boolean', async () => {
   await mount(1)
   expect(text()).toContain('Welcome to Meetily')
+  expect(text()).toContain('assistant clients you approve')
   choose('zh-CN')
   expect(text()).toContain('欢迎使用 Meetily')
   expect(text()).toContain('云服务商')
+  expect(text()).toContain('你授权的助手客户端')
   expect(text()).toContain('不会发送任何分析或使用数据')
   expect(button('开始使用')).toBeUndefined()
   act(() => button('否，我自己检查').props.onClick())

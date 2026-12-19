@@ -379,6 +379,7 @@ export function GroupDetailView({ groupId }: { groupId: string }) {
                   { label: t('people.suggestionDecided'), question: 'What have we decided so far?' },
                 ]}
                 placeholder={t('people.askAboutGroupPlaceholder')}
+                footnote={t('people.groupAskFootnote')}
                 className="min-h-0 flex-1"
               />
             </Panel>
