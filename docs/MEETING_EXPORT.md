@@ -1,5 +1,10 @@
 # Meeting export: selected sections and complete reads
 
+For the separate opt-in workflow, see [Automatic export](AUTOMATIC_EXPORT.md).
+It shares the transcript validation, saved summary decoder, section formatting
+and encoders below. Each automatic document uses one committed meeting snapshot
+and a destination approved in Settings → General.
+
 On `5ff89c4`, the real `exportMeetings` → `exportSummaryAs` path returned
 `true` and wrote a combined Markdown file when the second meeting's notes read
 rejected. Its other sections were present, but its notes were missing. A second

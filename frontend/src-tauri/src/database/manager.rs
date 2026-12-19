@@ -4,6 +4,8 @@ use sqlx::{
 };
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -20,39 +22,75 @@ const PEOPLE_WORKSPACE_COLUMNS: &str = ", email TEXT, company TEXT, role TEXT, p
 #[derive(Clone)]
 pub struct DatabaseManager {
     pool: SqlitePool,
+    exports_changed: Arc<Notify>,
 }
 
 impl DatabaseManager {
     pub async fn new(tauri_db_path: &str, backend_db_path: &str) -> Result<Self> {
-        if let Some(parent_dir) = Path::new(tauri_db_path).parent() {
-            if !parent_dir.exists() {
-                fs::create_dir_all(parent_dir).map_err(|e| sqlx::Error::Io(e))?;
-            }
+        let target = Path::new(tauri_db_path);
+        let parent = target.parent().unwrap_or(Path::new("."));
+        if !parent.exists() {
+            fs::create_dir_all(parent).map_err(sqlx::Error::Io)?;
         }
 
-        if !Path::new(tauri_db_path).exists() {
-            if Path::new(backend_db_path).exists() {
-                log::info!(
-                    "Copying database from {} to {}",
-                    backend_db_path,
-                    tauri_db_path
-                );
-                fs::copy(backend_db_path, tauri_db_path).map_err(|e| sqlx::Error::Io(e))?;
-            } else {
-                log::info!("Creating database at {}", tauri_db_path);
-                Sqlite::create_database(tauri_db_path).await?;
+        // A failed or interrupted import must not be mistaken for an existing
+        // installation on restart. Publish the copy only after clearing its
+        // export grants, pending work and file ownership.
+        let import = if target.exists() {
+            None
+        } else if Path::new(backend_db_path).exists() {
+            log::info!(
+                "Copying database from {} to {}",
+                backend_db_path,
+                tauri_db_path
+            );
+            let staged = tempfile::NamedTempFile::new_in(parent)
+                .map_err(sqlx::Error::Io)?
+                .into_temp_path();
+            fs::copy(backend_db_path, &staged).map_err(sqlx::Error::Io)?;
+            Some(staged)
+        } else {
+            log::info!("Creating database at {}", tauri_db_path);
+            Sqlite::create_database(tauri_db_path).await?;
+            None
+        };
+        let migration_pool = match &import {
+            Some(staged) => {
+                SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(staged))
+                    .await?
             }
+            None => SqlitePool::connect(tauri_db_path).await?,
+        };
+        let migrated = async {
+            Self::run_migrations(&migration_pool).await?;
+            if import.is_some() {
+                crate::auto_export::reset_imported_library(&migration_pool).await?;
+            }
+            Ok::<_, sqlx::Error>(())
         }
-
-        let migration_pool = SqlitePool::connect(tauri_db_path).await?;
-
-        Self::run_migrations(&migration_pool).await?;
+        .await;
         // A failed checksum pass can leave another pooled SQLite connection
         // holding the pre-migration schema. Reopen before serving app queries.
         migration_pool.close().await;
-        let pool = SqlitePool::connect(tauri_db_path).await?;
+        migrated?;
+        if let Some(staged) = import {
+            staged
+                .persist_noclobber(target)
+                .map_err(|e| sqlx::Error::Io(e.error))?;
+        }
+        let exports_changed = Arc::new(Notify::new());
+        let signal = exports_changed.clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .after_connect(move |conn, _| {
+                Box::pin(crate::auto_export::install_hooks(conn, signal.clone()))
+            })
+            .connect(tauri_db_path)
+            .await?;
 
-        Ok(DatabaseManager { pool })
+        Ok(DatabaseManager {
+            pool,
+            exports_changed,
+        })
     }
 
     async fn run_migrations(pool: &SqlitePool) -> Result<()> {
@@ -211,7 +249,6 @@ impl DatabaseManager {
     // (Newly created .sqlite with the copied content from .db)
     pub async fn new_from_app_handle(app_handle: &tauri::AppHandle) -> Result<Self> {
         // Resolve the install-local data directory (portable / self-contained).
-        let _ = app_handle; // retained for signature compatibility
         let app_data_dir = crate::paths::install_data_root();
         if !app_data_dir.exists() {
             fs::create_dir_all(&app_data_dir).map_err(|e| sqlx::Error::Io(e))?;
@@ -236,7 +273,7 @@ impl DatabaseManager {
         log::info!("Legacy backend DB path: {}", backend_db_path);
 
         // Try to open database with defensive WAL handling
-        match Self::new(&tauri_db_path, &backend_db_path).await {
+        let database = match Self::new(&tauri_db_path, &backend_db_path).await {
             Ok(db_manager) => {
                 log::info!("Database opened successfully");
                 Ok(db_manager)
@@ -283,7 +320,13 @@ impl DatabaseManager {
                     Err(e)
                 }
             }
-        }
+        }?;
+        crate::auto_export::commands::watch(
+            app_handle.clone(),
+            database.pool(),
+            database.exports_changed.clone(),
+        );
+        Ok(database)
     }
 
     /// Check if this is the first launch (sqlite database doesn't exist yet)

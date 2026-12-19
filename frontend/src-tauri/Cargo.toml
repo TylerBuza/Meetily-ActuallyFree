@@ -172,7 +172,7 @@ tauri-plugin-single-instance = "=2.3.7"
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7.2"
 winreg = "0.55"
-windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem"] }
 windows = { version = "0.54.0", features = [
     "implement",
     "Win32_Devices_Properties",
