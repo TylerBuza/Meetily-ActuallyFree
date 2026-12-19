@@ -167,6 +167,46 @@ test('a replacement with the same row count updates the key mapping and seek han
   expect(onSeek).not.toHaveBeenCalled();
 });
 
+test('a long speaker run retains every member, normalizes only merged whitespace and seeks to its start', () => {
+  const run = lines(1000).map((line, i) => ({
+    ...line, speaker: 'Alice', text: ` \tLine  ${i}\n`, confidence: i === 100 ? 0.2 : 0.95,
+  }));
+  const segments = [...run, { ...run[0], id: 'separate', timestamp: 2002, endTime: 2003, text: '  Keep\tthis  ' }];
+  const onSeek = mock((_time: number, _id: string) => {});
+  const samples: number[] = [];
+  for (let i = 0; i < (process.env.MEETILY_MEASURE_UI ? 11 : 1); i++) {
+    const start = performance.now();
+    show({ segments: [...segments], textMode: 'verbatim', highlightSegmentId: 't999', onSeek });
+    samples.push(performance.now() - start);
+  }
+  if (process.env.MEETILY_MEASURE_UI) console.log('1,000-fragment render ms (2 warm-ups, 9 samples):', samples);
+  const first = root.root.findByProps({ id: 'segment-t0' });
+  expect(first.findByType('p').children).toEqual([run.map((_, i) => `Line ${i}`).join(' ')]);
+  expect(first.findByType('p').parent!.props.className).toContain('animate-af-flash');
+  const turn = first.parent!.props.turn;
+  expect(turn.memberIds).toEqual(run.map(line => line.id));
+  expect(turn.endTime).toBe(1999);
+  expect(turn.confidence).toBe(0.2);
+  first.findByProps({ 'aria-label': 'Play from 00:00' }).props.onClick();
+  expect(onSeek).toHaveBeenCalledWith(0, 't0');
+  expect(root.root.findByProps({ id: 'segment-separate' }).findByType('p').children).toEqual(['  Keep\tthis  ']);
+  expect(run[0].text).toBe(' \tLine  0\n');
+});
+
+test('the merge boundary includes a 2.5 s gap and never joins overlapping speech or different speakers', () => {
+  const segments = [
+    { id: 'a', timestamp: 0, speaker: 'You', text: '\tOne' },
+    { id: 'b', timestamp: 2.5, endTime: 4, speaker: 'you', text: 'two  ' },
+    { id: 'c', timestamp: 3, endTime: 5, speaker: 'You', text: ' Three' },
+    { id: 'd', timestamp: 5, endTime: 6, speaker: 'You', text: ' four' },
+    { id: 'e', timestamp: 6, speaker: 'Alice', text: 'Five ' },
+    { id: 'f', timestamp: 7, speaker: 'Alice', text: 'six' },
+  ];
+  show({ segments, textMode: 'verbatim' });
+  expect(root.root.findAllByType('p').map(node => node.children.join(''))).toEqual(['One two', 'Three four', 'Five six']);
+  expect(segments.map(line => line.text)).toEqual(['\tOne', 'two  ', ' Three', ' four', 'Five ', 'six']);
+});
+
 test('speaker review keeps adjacent saved lines, current selection and each seek target', () => {
   const segments = lines(20).map((line, i) => ({ ...line, speaker: 'Alice', missingAudioTime: i === 2 }));
   const onSeek = mock((_time: number, _id: string) => {});

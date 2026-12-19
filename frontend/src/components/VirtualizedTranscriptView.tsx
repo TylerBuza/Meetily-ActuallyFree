@@ -106,22 +106,33 @@ function shownText(text: string, mode: TranscriptTextMode): string {
   return mode === 'clean' ? cleanTranscriptText(text) : cleanFillers(text);
 }
 
-/** One turn per speaker run, joining fragments less than 2.5s apart. */
+/** One turn per speaker run, joining fragments up to 2.5s apart. */
 function mergeTurns(segments: TranscriptSegmentData[], maxGapSecs = 2.5): Turn[] {
   const out: Turn[] = [];
+  // Normalize a merged turn once. Rescanning its growing prefix after each
+  // fragment made a long, uninterrupted speaker run quadratic.
+  const fragments: string[] = [];
+  const finishTurn = () => {
+    if (!fragments.length) return;
+    out[out.length - 1].text = fragments.join(' ').replace(/\s+/g, ' ').trim();
+    fragments.length = 0;
+  };
   for (const segment of segments) {
     const last = out[out.length - 1];
     const lastEnd = last?.endTime ?? last?.timestamp ?? 0;
     const gap = segment.timestamp - lastEnd;
     if (last && speakerKey(last.speaker) === speakerKey(segment.speaker) && gap >= 0 && gap <= maxGapSecs) {
-      last.text = `${last.text.trim()} ${segment.text.trim()}`.replace(/\s+/g, ' ').trim();
+      if (!fragments.length) fragments.push(last.text);
+      fragments.push(segment.text);
       last.endTime = segment.endTime ?? segment.timestamp;
       last.memberIds.push(segment.id);
       if (segment.confidence != null) last.confidence = Math.min(last.confidence ?? 1, segment.confidence);
     } else {
+      finishTurn();
       out.push({ ...segment, memberIds: [segment.id] });
     }
   }
+  finishTurn();
   return out;
 }
 

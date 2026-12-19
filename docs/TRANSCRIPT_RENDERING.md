@@ -99,6 +99,15 @@ Changed rows, measurements or widths can still require recalculation.
 Host load affects elapsed time. These synthetic counts do not measure
 frame rates, DOM layout, GPU work or the installed WebView.
 
+When a speaker has a long run of fragments, `mergeTurns` collects their
+text and normalizes whitespace once per merged turn. Single lines keep
+their exact text. The same test file's `long speaker run` case renders
+1,000 consecutive fragments plus a separate line in verbatim mode. With
+`MEETILY_MEASURE_UI=1` and `-t "long speaker run"`, the first nine-sample
+median after two warm-ups fell from 32.3 ms on `172696fc` to 1.2 ms.
+The fixture checks the end time, minimum confidence, member IDs, first
+seek target and original input. New input still rebuilds all turns.
+
 ## Live text and following the last turn
 
 `hooks/useTranscriptStreaming.ts` compares the last turn's ID, its last
