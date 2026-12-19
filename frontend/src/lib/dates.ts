@@ -23,13 +23,24 @@ export function parseDate(value?: string | null): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function relativeDateSection(date: Date, now: Date) {
+  const days = Math.round((startOfDay(now) - startOfDay(date)) / DAY_MS);
+  if (days <= 0) return 'dates.today';
+  if (days === 1) return 'dates.yesterday';
+  if (days < 7) return 'dates.previous7Days';
+  if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth()) return 'dates.earlierThisMonth';
+  return null;
+}
+
+/** Keep list rows (and any inline editors) mounted when their heading changes language. */
+export function dateSectionKey(date: Date, now: Date): string {
+  return relativeDateSection(date, now) ?? `month:${date.getFullYear()}:${date.getMonth()}`;
+}
+
 /** Section a date falls in, relative to now: Today, Yesterday, Previous 7 days, … */
 export function dateSection(date: Date, now: Date = new Date(), locale: Locale = DEFAULT_LOCALE): string {
-  const days = Math.round((startOfDay(now) - startOfDay(date)) / DAY_MS);
-  if (days <= 0) return translate(locale, 'dates.today');
-  if (days === 1) return translate(locale, 'dates.yesterday');
-  if (days < 7) return translate(locale, 'dates.previous7Days');
-  if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth()) return translate(locale, 'dates.earlierThisMonth');
+  const key = relativeDateSection(date, now);
+  if (key) return translate(locale, key);
   return date.toLocaleDateString(intlLocale(locale), {
     month: 'long',
     year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
@@ -59,6 +70,11 @@ export function formatLongDate(date: Date, locale: Locale): string {
 /** "Thu" / "周四". */
 export function formatWeekdayShort(date: Date, locale: Locale): string {
   return date.toLocaleDateString(intlLocale(locale), { weekday: 'short' });
+}
+
+/** Library rows use just month and day, including meetings from previous years. */
+export function formatMonthDay(date: Date, locale: Locale): string {
+  return date.toLocaleDateString(intlLocale(locale), { month: 'short', day: 'numeric' });
 }
 
 export function formatShortDate(date: Date, now: Date = new Date(), locale: Locale = DEFAULT_LOCALE): string {

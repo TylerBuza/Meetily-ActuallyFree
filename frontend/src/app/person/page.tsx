@@ -445,7 +445,7 @@ function PersonPageInner() {
                           className="block rounded-xl px-1.5 py-2 transition-colors hover:bg-af-hover/60"
                         >
                           <span className="flex items-baseline justify-between gap-3">
-                            <span className="truncate text-[13px] font-medium text-af-text">{displayTitle(meeting.title, meeting.createdAt)}</span>
+                            <span className="truncate text-[13px] font-medium text-af-text">{displayTitle(meeting.title, meeting.createdAt, t('common.untitledMeeting'))}</span>
                             <span className="shrink-0 text-[11px] tabular-nums text-af-text-4">{date ? formatWhen(date, now, locale) : ''}</span>
                           </span>
                           <span className="mt-0.5 block text-xs text-af-text-3">

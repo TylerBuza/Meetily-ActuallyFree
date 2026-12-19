@@ -143,7 +143,7 @@ export function HomeDashboard() {
                   return (
                     <li key={meeting.id} {...appearAt(index + 1)}>
                       <Link href={`/meeting-details?id=${encodeURIComponent(meeting.id)}`} className={rowClass}>
-                        <span className="min-w-0 flex-1 truncate">{displayTitle(meeting.title, meeting.created_at)}</span>
+                        <span className="min-w-0 flex-1 truncate">{displayTitle(meeting.title, meeting.created_at, t('common.untitledMeeting'))}</span>
                         <span className="shrink-0 text-xs text-af-text-4">{started ? formatWhen(started, now, locale) : ''}</span>
                       </Link>
                     </li>
@@ -171,7 +171,7 @@ export function HomeDashboard() {
                   const owner = self ? t('home.you') : item.personName ?? item.ownerLabel;
                   return (
                     <li key={item.id} {...appearAt(index + 2)}>
-                      <Link href={`/meeting-details?${params.toString()}`} className={rowClass} title={displayTitle(item.meetingTitle, item.meetingCreatedAt)}>
+                      <Link href={`/meeting-details?${params.toString()}`} className={rowClass} title={displayTitle(item.meetingTitle, item.meetingCreatedAt, t('common.untitledMeeting'))}>
                         <span className="min-w-0 flex-1 truncate">{item.text}</span>
                         {owner && <span className="shrink-0 text-xs text-af-text-4">{owner}</span>}
                       </Link>

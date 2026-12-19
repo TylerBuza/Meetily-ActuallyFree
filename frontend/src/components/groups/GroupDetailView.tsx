@@ -324,7 +324,7 @@ export function GroupDetailView({ groupId }: { groupId: string }) {
                           className="flex items-center gap-3 rounded-xl px-1.5 py-2 transition-colors hover:bg-af-hover/60"
                         >
                           <span className="min-w-0 flex-1">
-                            <span className="block truncate text-[13px] font-medium text-af-text">{displayTitle(meeting.title, meeting.createdAt)}</span>
+                            <span className="block truncate text-[13px] font-medium text-af-text">{displayTitle(meeting.title, meeting.createdAt, t('common.untitledMeeting'))}</span>
                             <span className="block truncate text-xs text-af-text-3">
                               {[date ? formatWhen(date, now, locale) : null, formatDuration(meeting.durationSeconds, locale) || null, meeting.present.length ? meeting.present.join(', ') : null]
                                 .filter(Boolean)

@@ -97,7 +97,7 @@ export function AddMeetingsDialog({
                   >
                     <Checkbox checked={checked} onCheckedChange={() => toggle(meeting.id)} />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] text-af-text">{displayTitle(meeting.title, meeting.created_at)}</span>
+                      <span className="block truncate text-[13px] text-af-text">{displayTitle(meeting.title, meeting.created_at, t('common.untitledMeeting'))}</span>
                       <span className="block truncate text-[11px] text-af-text-4">
                         {[date ? formatShortDate(date, undefined, locale) : null, formatDuration(meeting.duration_seconds, locale) || null].filter(Boolean).join(' · ')}
                       </span>

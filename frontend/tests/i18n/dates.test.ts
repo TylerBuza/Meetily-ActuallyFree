@@ -9,10 +9,12 @@ import { describeSchedule, displayTime, nextOccurrence, type GroupSchedule } fro
 import { defaultMeetingTitle, displayTitle, finalizeDefaultTitle, groupMeetingTitle } from '../../src/lib/meeting-titles'
 import {
   dateSection,
+  dateSectionKey,
   formatClockTime,
   formatClock,
   formatDuration,
   formatLongDate,
+  formatMonthDay,
   formatRelativeFuture,
   formatRelativePast,
   formatShortDate,
@@ -83,12 +85,29 @@ test('switching UI languages leaves prompts, export metadata, timestamps and tit
   expect(base.startsWith('Meeting · ')).toBe(true)
   setCurrentLocale('zh-CN')
   expect(dateSection(now, now, 'zh-CN')).toBe('今天')
+  expect(displayTitle('', undefined, translate('zh-CN', 'common.untitledMeeting'))).toBe('未命名会议')
+  expect(displayTitle('Untitled meeting', undefined, '未命名会议')).toBe('Untitled meeting')
+  expect(displayTitle('')).toBe('Untitled meeting')
   expect(originals()).toEqual(before)
   expect(isRecentDateSection(at(-1), now)).toBe(true)
   expect(isRecentDateSection(at(-2), now)).toBe(false)
   setCurrentLocale('en')
   expect(dateSection(now, now)).toBe('Today')
   expect(originals()).toEqual(before)
+})
+
+test('date group keys distinguish months and years independently of the rendered headings', () => {
+  const previous = new Date(2025, 8, 28)
+  const days = [now, at(-1), at(-3), at(-9), at(-32), previous, new Date(2024, 8, 28)]
+  const keys = days.map(date => dateSectionKey(date, now))
+  expect(new Set(keys).size).toBe(days.length)
+  setCurrentLocale('zh-CN')
+  expect(days.map(date => dateSectionKey(date, now))).toEqual(keys)
+  expect(dateSectionKey(at(-4), now)).toBe(keys[2])
+  expect(dateSectionKey(new Date(2025, 8, 1), now)).toBe(keys[5])
+  expect(dateSection(previous, now, 'zh-CN')).toBe('2025年9月')
+  expect(formatMonthDay(previous, 'zh-CN')).toBe('9月28日')
+  expect(formatMonthDay(previous, 'en')).toBe(previous.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))
 })
 
 test('all dynamic weekday keys resolve without changing the clock, weekdays or biweekly anchor', () => {

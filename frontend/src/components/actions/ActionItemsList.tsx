@@ -283,7 +283,7 @@ function ActionItemRow({
               }}
               className="inline-flex h-6 min-w-0 max-w-[16rem] items-center gap-1.5 rounded-md px-1.5 text-[11px] text-af-text-3 transition-colors hover:bg-af-hover hover:text-af-text"
             >
-              <span className="truncate">{displayTitle(item.meetingTitle, item.meetingCreatedAt)}</span>
+              <span className="truncate">{displayTitle(item.meetingTitle, item.meetingCreatedAt, t('common.untitledMeeting'))}</span>
               {meetingDate && <span className="shrink-0 text-af-text-4">· {formatShortDate(meetingDate, undefined, locale)}</span>}
             </button>
           )}

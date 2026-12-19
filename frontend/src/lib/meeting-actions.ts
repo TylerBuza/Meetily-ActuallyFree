@@ -4,6 +4,7 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
+import { tNow } from '@/i18n/translate';
 import Analytics from '@/lib/analytics';
 import { discardFailedLiveNotes } from '@/lib/live-session';
 import { announceChange, setMeetingsGroup } from '@/lib/workspace-api';
@@ -13,7 +14,7 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 export async function renameMeeting(meetingId: string, title: string): Promise<boolean> {
   const next = title.trim();
   if (!next) {
-    toast.error('A meeting needs a title');
+    toast.error(tNow('feedback.meetingNeedsTitle'));
     return false;
   }
   try {
@@ -21,7 +22,7 @@ export async function renameMeeting(meetingId: string, title: string): Promise<b
     announceChange('meetings', { meetingId });
     return true;
   } catch (error) {
-    toast.error('Could not rename the meeting', { description: message(error) });
+    toast.error(tNow('feedback.couldNotRenameMeeting'), { description: message(error) });
     return false;
   }
 }
@@ -36,11 +37,17 @@ export async function moveMeetingsToGroup(
     await setMeetingsGroup(meetingIds, groupId);
     announceChange('meetings', { meetingIds });
     announceChange('groups');
-    const count = meetingIds.length === 1 ? 'Meeting' : `${meetingIds.length} meetings`;
-    toast.success(groupId ? `${count} moved to ${groupName ?? 'the group'}` : `${count} removed from its group`);
+    const count = meetingIds.length;
+    if (!groupId) {
+      toast.success(tNow(count === 1 ? 'feedback.singleMeetingRemovedFromGroup' : 'feedback.meetingsRemovedFromGroup', { count }));
+    } else if (groupName != null) {
+      toast.success(tNow(count === 1 ? 'feedback.singleMeetingMovedToGroup' : 'feedback.meetingsMovedToGroup', { count, group: groupName }));
+    } else {
+      toast.success(tNow(count === 1 ? 'feedback.singleMeetingMovedToGroupDefault' : 'feedback.meetingsMovedToGroupDefault', { count }));
+    }
     return true;
   } catch (error) {
-    toast.error('Could not move the meetings', { description: message(error) });
+    toast.error(tNow('feedback.couldNotMoveMeetings'), { description: message(error) });
     return false;
   }
 }
@@ -64,11 +71,11 @@ export async function deleteMeetings(meetingIds: string[]): Promise<string[]> {
     announceChange('meetings', { meetingIds: deleted });
     announceChange('groups');
     announceChange('actions');
-    toast.success(deleted.length === 1 ? 'Meeting deleted' : `${deleted.length} meetings deleted`);
+    toast.success(tNow(deleted.length === 1 ? 'feedback.meetingDeleted' : 'feedback.meetingsDeleted', { count: deleted.length }));
   }
   if (deleted.length < meetingIds.length) {
     const failed = meetingIds.length - deleted.length;
-    toast.error(`Could not delete ${failed} meeting${failed === 1 ? '' : 's'}`);
+    toast.error(tNow(failed === 1 ? 'feedback.couldNotDeleteMeeting' : 'feedback.couldNotDeleteMeetings', { count: failed }));
   }
   return deleted;
 }
