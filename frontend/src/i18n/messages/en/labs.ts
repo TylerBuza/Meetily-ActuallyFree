@@ -9,9 +9,9 @@ const labs = {
   // Labs features
   meetingAutomationTitle: 'Meeting automation',
   meetingAutomationDescription:
-    'Start recording when meeting detection sees a call using your microphone or camera, and stop and save it when the call ends. Recordings you start yourself are never stopped.',
+    'On Windows, start recording when a watched app uses your microphone. A microphone test or another browser tab can also trigger recording.',
   meetingAutomationWhere:
-    'Turns on meeting detection. A notice says when a call starts or ends a recording.',
+    'Turns on meeting detection. Only recordings started this way stop and save automatically.',
   waveformScrubbingTitle: 'Waveform scrubbing',
   waveformScrubbingDescription:
     "Show the recording's waveform in the meeting player, so you can see where people talk and jump straight there. Adds 0.5× and 0.75× speeds.",
@@ -50,16 +50,17 @@ const labs = {
   // Meeting detection
   meetingDetectionTitle: 'Meeting Detection',
   meetingDetectionDescription:
-    'Watch for meeting apps (Zoom, Teams, Slack, Webex, Discord…) and prompt you to start recording when one starts. Runs entirely on-device — no network, no telemetry.',
+    'On Windows, get a recording prompt when a watched app uses your microphone. For camera-only calls, start recording manually. On macOS and Linux, get a prompt when a watched app is open. All checks run on your device.',
   checkEvery: 'Check every',
   seconds: 'seconds',
   alsoSendNotification: 'Also send a system notification',
   ignoreApps: 'Ignore these apps (comma-separated)',
-  ignoreAppsPlaceholder: 'e.g. obs64, teamviewer',
+  ignoreAppsPlaceholder: 'e.g. {apps}',
   watchedApps: 'Watched apps: {apps}',
+  browserDetection: 'Windows also checks for a meeting window in a browser using the microphone. To ignore browser meetings, enter {apps}.',
   startStopAutomatically: 'Start and stop recordings automatically',
   startStopAutomaticallyDescription:
-    'Instead of prompting, record a detected call once it uses your microphone or camera, and stop and save when it ends. Recordings you start yourself are never stopped.',
+    'On Windows, record detected calls and save after audio activity ends. A microphone test or another browser tab can trigger recording. You control when manually started recordings stop.',
   badgeLabs: 'Labs',
   couldNotChangeAutomation: 'Could not change meeting automation',
 

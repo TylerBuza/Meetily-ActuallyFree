@@ -11,8 +11,8 @@ const labs: Messages['labs'] = {
   // 实验室功能
   meetingAutomationTitle: '会议自动化',
   meetingAutomationDescription:
-    '当会议检测发现正在使用你的麦克风或摄像头的通话时开始录制，并在通话结束时停止并保存。你自己手动开始的录制永远不会被停止。',
-  meetingAutomationWhere: '会开启会议检测。通话开始或结束录制时会显示提示。',
+    '在 Windows 上，当监视的应用使用麦克风时自动开始录制。麦克风测试或其他浏览器标签页也可能触发录制。',
+  meetingAutomationWhere: '同时开启会议检测。只有以此方式开始的录制才会自动停止并保存。',
   waveformScrubbingTitle: '波形拖动',
   waveformScrubbingDescription:
     '在会议播放器中显示录音的波形，让你看到人们说话的位置并直接跳转过去。新增 0.5× 和 0.75× 倍速。',
@@ -51,16 +51,17 @@ const labs: Messages['labs'] = {
   // 会议检测
   meetingDetectionTitle: '会议检测',
   meetingDetectionDescription:
-    '监视会议应用（Zoom、Teams、Slack、Webex、Discord 等），在其中一个开始时提示你开始录制。完全在本机运行 —— 无网络、无遥测。',
+    '在 Windows 上，监视的应用使用麦克风时会提示你录制。仅使用摄像头的通话需手动开始录制。在 macOS 和 Linux 上，监视的应用打开时会提示你录制。所有检查都在本机运行。',
   checkEvery: '检查间隔',
   seconds: '秒',
   alsoSendNotification: '同时发送系统通知',
-  ignoreApps: '忽略这些应用（逗号分隔）',
-  ignoreAppsPlaceholder: '例如：obs64、teamviewer',
+  ignoreApps: '忽略这些应用（用英文逗号分隔）',
+  ignoreAppsPlaceholder: '例如：{apps}',
   watchedApps: '监视的应用：{apps}',
+  browserDetection: '在 Windows 上，也会检查正在使用麦克风的浏览器是否有会议窗口。要忽略浏览器会议，请输入 {apps}。',
   startStopAutomatically: '自动开始和停止录制',
   startStopAutomaticallyDescription:
-    '不再提示，而是在检测到的通话使用你的麦克风或摄像头后开始录制，并在通话结束时停止并保存。你自己手动开始的录制永远不会被停止。',
+    '在 Windows 上，自动录制检测到的通话，并在音频活动结束后保存。麦克风测试或其他浏览器标签页也可能触发录制。手动开始的录制由你决定何时停止。',
   badgeLabs: '实验室',
   couldNotChangeAutomation: '无法更改会议自动化',
 

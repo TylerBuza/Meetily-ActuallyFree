@@ -1,6 +1,7 @@
 import type { MessagePath, Translatable } from '../../types'
 import access from './access.ts'
 import app from './app.ts'
+import autoExport from './autoExport.ts'
 import common from './common.ts'
 import dates from './dates.ts'
 import exportDoc from './exportDoc.ts'
@@ -27,6 +28,7 @@ import ui from './ui.ts'
 export const en = {
   access,
   app,
+  autoExport,
   common,
   dates,
   exportDoc,

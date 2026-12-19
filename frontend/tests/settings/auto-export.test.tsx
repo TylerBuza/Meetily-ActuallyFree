@@ -5,6 +5,7 @@ import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { AutoExportSettings } from '../../src/components/AutoExportSettings';
 import { AUTO_EXPORT_CHANGED, type AutoExportSettings as Settings } from '../../src/lib/auto-export';
+import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale, type Locale } from '../../src/i18n';
 
 let tree: ReactTestRenderer;
 let saved: Settings;
@@ -60,10 +61,14 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => { tree.unmount(); });
   clearMocks();
+  setCurrentLocale('en');
   Reflect.deleteProperty(globalThis, 'window');
 });
 
 const mount = () => act(async () => { tree = create(<AutoExportSettings />); });
+const switchWindow = (locale: Locale) => act(() => {
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: LOCALE_STORAGE_KEY, newValue: locale }));
+});
 const content = () => JSON.stringify(tree.toJSON());
 const input = () => tree.root.findByType('input').props;
 const button = (label: string) => {
@@ -140,6 +145,46 @@ test('status events keep an unsaved draft, identify conflicts, and retry only on
   expect(content()).toContain('C:/synthetic');
   expect(button('Save changes').disabled).toBe(true);
   expect(changes).toEqual([]);
+});
+
+test('language switches preserve folder consent, executable pattern fields and failure recovery', async () => {
+  selected = { id: 'picker-token', folder: 'C:/synthetic/导出 {title}' };
+  await act(async () => { tree = create(<I18nProvider><AutoExportSettings /></I18nProvider>); });
+  await click('Choose folder');
+  const pattern = '会议 {date} {time} {title}';
+  edit(pattern);
+  act(() => { tree.root.findByType('select').props.onChange({ target: { value: 'pdf' } }); });
+  switchWindow('zh-CN');
+  expect(content()).toContain('文件包含说话人姓名，并且未加密');
+  expect(content()).toContain('正在写入的文件仍可能完成');
+  expect(content()).toContain('对于中文等其他文字，请选择 Markdown 或 Word');
+  expect(content()).toContain('使用 {date}、{time} 和 {title}');
+  expect(content()).toContain(selected.folder);
+  expect(content()).toContain('会议 2026-09-14 14-30-00 Design review~1a2b3c4d5e6f.pdf');
+  switchWindow('en');
+  switchWindow('zh-CN');
+  expect(input().value).toBe(pattern);
+  expect(changes).toEqual([]);
+  await click('开启自动导出');
+  expect(changes).toEqual([{ enabled: true, version: 0, selection: selected.id, format: 'pdf', pattern }]);
+
+  saved = { ...saved, failed: 1, failure: 'conflict', failedFile: 'Fixture {title}.pdf' };
+  await refresh();
+  expect(content()).toContain('你的副本保持不变');
+  expect(content()).toContain(saved.failedFile!);
+  switchWindow('en');
+  expect(content()).toContain('Move it aside');
+  switchWindow('zh-CN');
+  expect(retries).toBe(0);
+  reject = 'api_save_auto_export';
+  await click('关闭');
+  expect(content()).toContain('可能仍处于开启状态');
+  expect(content()).not.toContain('private address');
+  expect(saved.enabled).toBe(true);
+  switchWindow('en');
+  expect(content()).toContain('It may still be on');
+  await click('Retry exports');
+  expect(retries).toBe(1);
 });
 
 test('unverified settings and failed disable are visible and never report a successful switch', async () => {
