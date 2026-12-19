@@ -218,7 +218,7 @@ const models = {
   allLanguages: 'All languages',
   noMatches: 'No matches',
 
-  /** Display names for the transcription languages in LanguageSelection. */
+  /** Display names shared by the transcription and summary language pickers. */
   languages: {
     auto: 'Auto Detect (Original Language)',
     autoTranslate: 'Auto Detect (Translate to English)',

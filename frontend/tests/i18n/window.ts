@@ -20,7 +20,7 @@ export function installWindow() {
   Object.defineProperties(globalThis, {
     window: { value: view, configurable: true },
     localStorage: { value: storage, configurable: true },
-    document: { value: { documentElement: html }, configurable: true },
+    document: { value: Object.assign(new EventTarget(), { documentElement: html }), configurable: true },
   })
   function notify(newValue: string | null, key: string | null = LOCALE_STORAGE_KEY, storageArea: object = storage) {
     view.dispatchEvent(Object.assign(new Event('storage'), { key, newValue, storageArea }))

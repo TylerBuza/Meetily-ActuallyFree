@@ -219,7 +219,7 @@ const models: Messages['models'] = {
   allLanguages: '所有语言',
   noMatches: '无匹配结果',
 
-  /** 转写语言在界面中的显示名称。 */
+  /** 转写语言和摘要语言在界面中的显示名称。 */
   languages: {
     auto: '自动检测（原始语言）',
     autoTranslate: '自动检测（翻译为英语）',

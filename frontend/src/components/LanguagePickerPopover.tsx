@@ -6,6 +6,14 @@ import { useRecentLanguages } from "@/hooks/useRecentLanguages";
 import { Check, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { floatingSurface } from "@/components/ui/popover";
+import { LOCALES, translate, useI18n, type MessageKey } from "@/i18n";
+import { isComposing } from "@/lib/keyboard";
+
+// An open search keeps its matches when another window changes the interface.
+function matches(filter: string, code: string, labelKey: MessageKey): boolean {
+  return !filter || code.includes(filter) ||
+    LOCALES.some(({ id }) => translate(id, labelKey).toLowerCase().includes(filter));
+}
 
 interface LanguagePickerPopoverProps {
   value: string | null;
@@ -22,6 +30,7 @@ export function LanguagePickerPopover({
   mode = "meeting",
   autoSubtitle,
 }: LanguagePickerPopoverProps) {
+  const { t } = useI18n();
   const { recents } = useRecentLanguages();
   const [query, setQuery] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
@@ -36,7 +45,7 @@ export function LanguagePickerPopover({
       if (!containerRef.current?.contains(e.target as Node)) onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !isComposing(e)) onClose();
     };
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKey);
@@ -54,12 +63,7 @@ export function LanguagePickerPopover({
     const options = mode === "meeting"
       ? LANGUAGE_OPTIONS.filter((l) => !recentCodes.has(l.code))
       : LANGUAGE_OPTIONS;
-    if (!filter) return options;
-    return options.filter(
-      (l) =>
-        l.code.toLowerCase().includes(filter) ||
-        l.label.toLowerCase().includes(filter),
-    );
+    return options.filter((l) => matches(filter, l.code, l.labelKey));
   }, [filter, mode, recentCodes]);
 
   const recentsResolved = useMemo(
@@ -67,16 +71,11 @@ export function LanguagePickerPopover({
       recents
         .map((code) => LANGUAGE_OPTIONS.find((l) => l.code === code))
         .filter((l): l is (typeof LANGUAGE_OPTIONS)[number] => Boolean(l))
-        .filter(
-          (l) =>
-            !filter ||
-            l.code.toLowerCase().includes(filter) ||
-            l.label.toLowerCase().includes(filter),
-        ),
+        .filter((l) => matches(filter, l.code, l.labelKey)),
     [recents, filter],
   );
 
-  const showAuto = mode === "meeting" && (!filter || "auto".includes(filter));
+  const showAuto = mode === "meeting" && matches(filter, "auto", "models.autoLabel");
   const showRecents = mode === "meeting" && recentsResolved.length > 0;
   const hasNoResults =
     filteredAll.length === 0 && recentsResolved.length === 0 && !showAuto;
@@ -94,7 +93,7 @@ export function LanguagePickerPopover({
       ref={containerRef}
       className={cn("w-72 overflow-hidden", floatingSurface)}
       role="dialog"
-      aria-label="Pick summary language"
+      aria-label={t('models.pickSummaryLanguageAria')}
     >
       <div className="flex h-10 items-center gap-2 border-b border-af-border px-3">
         <Search className="h-4 w-4 shrink-0 text-af-text-4" aria-hidden="true" />
@@ -103,8 +102,8 @@ export function LanguagePickerPopover({
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search languages"
-          aria-label="Search languages"
+          placeholder={t('models.searchLanguages')}
+          aria-label={t('models.searchLanguages')}
           className="h-full min-w-0 flex-1 border-none bg-transparent text-[13px] text-af-text outline-none placeholder:text-af-text-4"
         />
       </div>
@@ -112,7 +111,7 @@ export function LanguagePickerPopover({
       <div className="max-h-80 overflow-y-auto p-1">
         {showRecents && (
           <>
-            <div className={sectionLabel}>Recently used</div>
+            <div className={sectionLabel}>{t('models.recentlyUsed')}</div>
             {recentsResolved.map((opt) => (
               <button
                 key={`recent-${opt.code}`}
@@ -122,7 +121,7 @@ export function LanguagePickerPopover({
                 className={row(value === opt.code)}
               >
                 <span className="truncate">
-                  {opt.label}
+                  {t(opt.labelKey)}
                   <span className="ml-1.5 text-[11px] font-normal text-af-text-4">{opt.code}</span>
                 </span>
                 {value === opt.code && tick}
@@ -140,7 +139,7 @@ export function LanguagePickerPopover({
             className={row(value === null)}
           >
             <span className="flex min-w-0 flex-col">
-              <span>Auto</span>
+              <span>{t('models.autoLabel')}</span>
               {autoSubtitle && <span className="text-[11px] font-normal text-af-text-3">{autoSubtitle}</span>}
             </span>
             {value === null && tick}
@@ -148,7 +147,7 @@ export function LanguagePickerPopover({
         )}
 
         {filteredAll.length > 0 && (
-          <div className={sectionLabel}>{mode === "meeting" ? "Other languages" : "All languages"}</div>
+          <div className={sectionLabel}>{mode === "meeting" ? t('models.otherLanguages') : t('models.allLanguages')}</div>
         )}
 
         {filteredAll.map((opt) => (
@@ -160,14 +159,14 @@ export function LanguagePickerPopover({
             className={row(value === opt.code)}
           >
             <span className="truncate">
-              {opt.label}
+              {t(opt.labelKey)}
               <span className="ml-1.5 text-[11px] font-normal text-af-text-4">{opt.code}</span>
             </span>
             {value === opt.code && tick}
           </button>
         ))}
 
-        {hasNoResults && <div className="px-2.5 py-2 text-[13px] text-af-text-4">No matches</div>}
+        {hasNoResults && <div className="px-2.5 py-2 text-[13px] text-af-text-4">{t('models.noMatches')}</div>}
       </div>
     </div>
   );
