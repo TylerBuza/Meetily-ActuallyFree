@@ -31,7 +31,7 @@ export default function Home() {
 
   const { transcriptModelConfig, selectedDevices } = useConfig();
   const recordingState = useRecordingState();
-  const { isRecording, status, isStopping, isProcessing } = recordingState;
+  const { isRecording, status, isStopping, isProcessing, canRecoverTranscripts } = recordingState;
 
   const { hasMicrophone } = usePermissionCheck();
   const { refetchMeetings } = useSidebar();
@@ -56,19 +56,19 @@ export default function Home() {
 
   // A Start (including preflight) retires the old dialog and its pending navigation.
   useEffect(() => {
-    if (recordingState.canStart) void checkForRecoverableTranscripts();
+    if (canRecoverTranscripts) void checkForRecoverableTranscripts();
     else setShowRecoveryDialog(false);
     return () => clearTimeout(recoveryNavigation.current);
-  }, [checkForRecoverableTranscripts, recordingState.canStart]);
+  }, [checkForRecoverableTranscripts, canRecoverTranscripts]);
 
   // Offer recovery once per session.
   useEffect(() => {
-    if (!recordingState.canStart || recoverableMeetings.length === 0) return;
+    if (!canRecoverTranscripts || recoverableMeetings.length === 0) return;
     if (!sessionStorage.getItem('recovery_dialog_shown')) {
       setShowRecoveryDialog(true);
       sessionStorage.setItem('recovery_dialog_shown', 'true');
     }
-  }, [recoverableMeetings, recordingState.canStart]);
+  }, [recoverableMeetings, canRecoverTranscripts]);
 
   const handleRecovery = async (meetingId: string) => {
     try {
@@ -115,7 +115,7 @@ export default function Home() {
     <div className="flex h-full flex-col bg-af-panel">
       <SettingsModals modals={modals} messages={messages} onClose={hideModal} />
 
-      {recordingState.canStart && recoverableMeetings.length > 0 && (
+      {canRecoverTranscripts && recoverableMeetings.length > 0 && (
         <TranscriptRecovery
           isOpen={showRecoveryDialog}
           onClose={handleDialogClose}

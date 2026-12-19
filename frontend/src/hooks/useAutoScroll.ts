@@ -23,15 +23,18 @@ export function useAutoScroll(
     if (!scroller || !list) return;
 
     let lastFollowTop: number | undefined;
+    let disposed = false;
     const onScroll = () => {
       // A second resize can land between our write and its deferred scroll
       // event. The gap at that point belongs to the next layout, not a gesture.
-      if (following.current && scroller.scrollTop === lastFollowTop) return;
+      const ownScroll = lastFollowTop !== undefined && Math.abs(scroller.scrollTop - lastFollowTop) < 1;
+      lastFollowTop = undefined;
+      if (ownScroll) return;
       following.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
     };
     const follow = () => {
-      if (!following.current || paused) return;
-      scroller.scrollTop = scroller.scrollHeight;
+      if (disposed || !following.current || paused) return;
+      scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       lastFollowTop = scroller.scrollTop;
     };
 
@@ -44,6 +47,7 @@ export function useAutoScroll(
     // rows. At the bottom that measurement can change scrollHeight by pages.
     scroller.addEventListener('scroll', onScroll, { passive: true, capture: true });
     return () => {
+      disposed = true;
       observer.disconnect();
       scroller.removeEventListener('scroll', onScroll, true);
     };

@@ -1,9 +1,11 @@
 use sqlx::{
     migrate::{MigrateDatabase, MigrateError, Migrator},
-    Result, Sqlite, SqlitePool, Transaction,
+    Connection, Result, Sqlite, SqliteConnection, SqlitePool, Transaction,
 };
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -20,54 +22,102 @@ const PEOPLE_WORKSPACE_COLUMNS: &str = ", email TEXT, company TEXT, role TEXT, p
 #[derive(Clone)]
 pub struct DatabaseManager {
     pool: SqlitePool,
+    exports_changed: Arc<Notify>,
 }
 
 impl DatabaseManager {
     pub async fn new(tauri_db_path: &str, backend_db_path: &str) -> Result<Self> {
-        if let Some(parent_dir) = Path::new(tauri_db_path).parent() {
-            if !parent_dir.exists() {
-                fs::create_dir_all(parent_dir).map_err(|e| sqlx::Error::Io(e))?;
-            }
+        let target = Path::new(tauri_db_path);
+        let parent = target.parent().unwrap_or(Path::new("."));
+        if !parent.exists() {
+            fs::create_dir_all(parent).map_err(sqlx::Error::Io)?;
         }
 
-        if !Path::new(tauri_db_path).exists() {
-            if Path::new(backend_db_path).exists() {
-                log::info!(
-                    "Copying database from {} to {}",
-                    backend_db_path,
-                    tauri_db_path
-                );
-                fs::copy(backend_db_path, tauri_db_path).map_err(|e| sqlx::Error::Io(e))?;
-            } else {
-                log::info!("Creating database at {}", tauri_db_path);
-                Sqlite::create_database(tauri_db_path).await?;
+        // A failed or interrupted import must not be mistaken for an existing
+        // installation on restart. Publish the copy only after clearing its
+        // export grants, pending work and file ownership.
+        let import = if target.exists() {
+            None
+        } else if Path::new(backend_db_path).exists() {
+            log::info!(
+                "Copying database from {} to {}",
+                backend_db_path,
+                tauri_db_path
+            );
+            let staged = tempfile::NamedTempFile::new_in(parent)
+                .map_err(sqlx::Error::Io)?
+                .into_temp_path();
+            fs::copy(backend_db_path, &staged).map_err(sqlx::Error::Io)?;
+            Some(staged)
+        } else {
+            log::info!("Creating database at {}", tauri_db_path);
+            Sqlite::create_database(tauri_db_path).await?;
+            None
+        };
+        // Own the migration connection through close. Returning a checkout to
+        // a pool is asynchronous and can leave the staged database open when
+        // Windows tries to rename it. No app connections exist at this point.
+        let mut migration = match &import {
+            Some(staged) => {
+                let options = sqlx::sqlite::SqliteConnectOptions::new().filename(staged);
+                SqliteConnection::connect_with(&options).await?
             }
+            None => SqliteConnection::connect(tauri_db_path).await?,
+        };
+        let migrated = async {
+            Self::run_migrations(&mut migration).await?;
+            if import.is_some() {
+                crate::auto_export::reset_imported_library(&mut migration).await?;
+                // Only the main file is published. Check the reset made it
+                // there without changing the library's journal mode.
+                let (busy, pages, written): (i64, i64, i64) =
+                    sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                        .fetch_one(&mut migration)
+                        .await?;
+                if busy != 0 || pages != written {
+                    return Err(sqlx::Error::Protocol(
+                        "Could not checkpoint the imported library".into(),
+                    ));
+                }
+            }
+            Ok::<_, sqlx::Error>(())
         }
+        .await;
+        migration.close().await?;
+        migrated?;
+        if let Some(staged) = import {
+            staged
+                .persist_noclobber(target)
+                .map_err(|e| sqlx::Error::Io(e.error))?;
+        }
+        let exports_changed = Arc::new(Notify::new());
+        let signal = exports_changed.clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .after_connect(move |conn, _| {
+                Box::pin(crate::auto_export::install_hooks(conn, signal.clone()))
+            })
+            .connect(tauri_db_path)
+            .await?;
 
-        let migration_pool = SqlitePool::connect(tauri_db_path).await?;
-
-        Self::run_migrations(&migration_pool).await?;
-        // A failed checksum pass can leave another pooled SQLite connection
-        // holding the pre-migration schema. Reopen before serving app queries.
-        migration_pool.close().await;
-        let pool = SqlitePool::connect(tauri_db_path).await?;
-
-        Ok(DatabaseManager { pool })
+        Ok(DatabaseManager {
+            pool,
+            exports_changed,
+        })
     }
 
-    async fn run_migrations(pool: &SqlitePool) -> Result<()> {
-        match MIGRATOR.run(pool).await {
+    async fn run_migrations(connection: &mut SqliteConnection) -> Result<()> {
+        match MIGRATOR.run_direct(connection).await {
             Ok(()) => Ok(()),
             Err(MigrateError::VersionMismatch(PEOPLE_MIGRATION_VERSION)) => {
-                Self::repair_people_migration_checksum(pool).await?;
-                MIGRATOR.run(pool).await.map_err(Into::into)
+                Self::repair_people_migration_checksum(connection).await?;
+                MIGRATOR.run_direct(connection).await.map_err(Into::into)
             }
             Err(error) => Err(error.into()),
         }
     }
 
-    async fn repair_people_migration_checksum(pool: &SqlitePool) -> Result<()> {
-        let mut transaction = pool.begin().await?;
+    async fn repair_people_migration_checksum(connection: &mut SqliteConnection) -> Result<()> {
+        let mut transaction = connection.begin().await?;
         let stored_checksum = sqlx::query_scalar::<_, String>(
             "SELECT upper(hex(checksum)) FROM _sqlx_migrations WHERE version = ? AND success = 1",
         )
@@ -211,7 +261,6 @@ impl DatabaseManager {
     // (Newly created .sqlite with the copied content from .db)
     pub async fn new_from_app_handle(app_handle: &tauri::AppHandle) -> Result<Self> {
         // Resolve the install-local data directory (portable / self-contained).
-        let _ = app_handle; // retained for signature compatibility
         let app_data_dir = crate::paths::install_data_root();
         if !app_data_dir.exists() {
             fs::create_dir_all(&app_data_dir).map_err(|e| sqlx::Error::Io(e))?;
@@ -236,7 +285,7 @@ impl DatabaseManager {
         log::info!("Legacy backend DB path: {}", backend_db_path);
 
         // Try to open database with defensive WAL handling
-        match Self::new(&tauri_db_path, &backend_db_path).await {
+        let database = match Self::new(&tauri_db_path, &backend_db_path).await {
             Ok(db_manager) => {
                 log::info!("Database opened successfully");
                 Ok(db_manager)
@@ -283,7 +332,13 @@ impl DatabaseManager {
                     Err(e)
                 }
             }
-        }
+        }?;
+        crate::auto_export::commands::watch(
+            app_handle.clone(),
+            database.pool(),
+            database.exports_changed.clone(),
+        );
+        Ok(database)
     }
 
     /// Check if this is the first launch (sqlite database doesn't exist yet)
@@ -388,7 +443,9 @@ mod tests {
         .await
         .unwrap();
 
-        DatabaseManager::run_migrations(&pool).await.unwrap();
+        DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
 
         let stored_checksum: String = sqlx::query_scalar(
             "SELECT upper(hex(checksum)) FROM _sqlx_migrations WHERE version = ?",
@@ -418,7 +475,9 @@ mod tests {
             .await
             .unwrap();
 
-        let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap_err();
         assert!(error
             .to_string()
             .contains("previously applied but has been modified"));
@@ -444,7 +503,9 @@ mod tests {
         .await
         .unwrap();
 
-        let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("schema differs"));
     }
 
@@ -464,7 +525,9 @@ mod tests {
         .await
         .unwrap();
 
-        let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("schema differs"));
     }
 }

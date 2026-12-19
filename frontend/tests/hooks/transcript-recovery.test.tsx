@@ -14,7 +14,7 @@ const row = (): MeetingMetadata => ({
   transcriptCount: 1, savedToSQLite: false, folderPath: 'own-folder',
 });
 let metadata: MeetingMetadata;
-let canStart: boolean;
+let canRecoverTranscripts: boolean;
 let recording: boolean;
 let epoch: number | null;
 let activeReadFails: boolean;
@@ -32,7 +32,7 @@ const commands: string[] = [];
 const marked: string[] = [];
 const deleted: string[] = [];
 mock.module('@/contexts/RecordingStateContext', () => ({
-  useRecordingState: () => ({ canStart }),
+  useRecordingState: () => ({ canRecoverTranscripts, canStart: false }),
 }));
 mock.module('@tauri-apps/api/core', () => ({
   invoke: async (name: string, args: unknown) => {
@@ -88,7 +88,7 @@ function Recorder() {
 }
 beforeEach(async () => {
   metadata = row();
-  canStart = true;
+  canRecoverTranscripts = true;
   epoch = 4;
   recording = activeReadFails = failRecovery = failDatabase = false;
   scan = audio = database = cleanup = undefined;
@@ -193,9 +193,9 @@ test('a delayed scan cannot re-open the list after a start, even once idle again
   let pending!: Promise<void>;
   await act(async () => { pending = api.checkForRecoverableTranscripts(); });
   expect(commands).toContain('has_audio_checkpoints');
-  canStart = false;
+  canRecoverTranscripts = false;
   await act(async () => { root.update(<Recorder />); });
-  canStart = true;
+  canRecoverTranscripts = true;
   await act(async () => { root.update(<Recorder />); });
   await act(async () => { scan!.release(); await pending; });
   expect(api.recoverableMeetings).toEqual([]);
@@ -227,7 +227,7 @@ test('an outstanding recovery cannot mark, save or clean after recording becomes
   let pending!: ReturnType<typeof api.recoverMeeting>;
   await act(async () => { pending = api.recoverMeeting('take'); });
   expect(commands).toContain('recover_audio_from_checkpoints');
-  canStart = false;
+  canRecoverTranscripts = false;
   await act(async () => { root.update(<Recorder />); });
   await act(async () => { audio!.release(); expect((await pending).success).toBe(false); });
   expect([...saves, ...marked, ...cleaned]).toEqual([]);

@@ -2,17 +2,48 @@
 
 const DAY_MS = 86_400_000;
 
-// Reuse the locale rules across the rows of both meeting lists. Calling
-// toLocaleString with options per cell constructs a formatter each time.
-const month = new Intl.DateTimeFormat(undefined, { month: 'long' });
-const monthYear = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
-const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-const shortDateYear = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const meetingDateTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+// JavaScriptCore can retain a Date's local fields after a system zone
+// change. Read them from a fresh copy of the instant, including for labels
+// such as "Yesterday" that must agree with the formatted clock time.
+function localDate(date: Date): Date {
+  return new Date(date.getTime());
+}
+
+// One lazy formatter per fixed shape. A list may contain thousands of distinct
+// dates; only the formatters need to survive a render.
+function localFormat(options: Intl.DateTimeFormatOptions) {
+  let formatter: Intl.DateTimeFormat | undefined;
+  return (date: Date): string => {
+    // Date.toLocale* returns "Invalid Date" here, whereas Intl.format throws.
+    const local = localDate(date);
+    const instant = local.getTime();
+    if (Number.isNaN(instant)) return date.toString();
+    // A default-zone formatter remembers the zone at construction. Format
+    // local clock fields in a fixed zone so independently warmed shapes
+    // agree after a system zone change. Use this instant's offset for DST.
+    const localTime = instant - local.getTimezoneOffset() * 60_000;
+    // The offset can push a valid date beyond Date's ±100 million day range.
+    if (Math.abs(localTime) > 100_000_000 * DAY_MS) return date.toLocaleString(undefined, options);
+    formatter ??= new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' });
+    return formatter.format(localTime);
+  };
+}
+
+const month = localFormat({ month: 'long' });
+const monthYear = localFormat({ month: 'long', year: 'numeric' });
+const weekday = localFormat({ weekday: 'long' });
+const monthDayYear = localFormat({ month: 'short', day: 'numeric', year: 'numeric' });
+const weekdayDate = localFormat({ weekday: 'short', month: 'short', day: 'numeric' });
+const weekdayDateYear = localFormat({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+export const formatMonthDay = localFormat({ month: 'short', day: 'numeric' });
+export const formatTime = localFormat({ hour: 'numeric', minute: '2-digit' });
+
+export function formatWeekdayDate(date: Date, includeYear = false): string {
+  return includeYear ? weekdayDateYear(date) : weekdayDate(date);
+}
 
 function startOfDay(date: Date): number {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  return localDate(date).setHours(0, 0, 0, 0);
 }
 
 export function parseDate(value?: string | null): Date | null {
@@ -27,20 +58,14 @@ export function dateSection(date: Date, now: Date = new Date()): string {
   if (days <= 0) return 'Today';
   if (days === 1) return 'Yesterday';
   if (days < 7) return 'Previous 7 days';
-  if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth()) return 'Earlier this month';
-  return (date.getFullYear() === now.getFullYear() ? month : monthYear).format(date);
-}
-
-export function formatTime(date: Date): string {
-  return clock.format(date);
+  const then = localDate(date);
+  const today = localDate(now);
+  if (then.getFullYear() !== today.getFullYear()) return monthYear(date);
+  return then.getMonth() === today.getMonth() ? 'Earlier this month' : month(date);
 }
 
 export function formatShortDate(date: Date, now: Date = new Date()): string {
-  return (date.getFullYear() === now.getFullYear() ? shortDate : shortDateYear).format(date);
-}
-
-export function formatMeetingDateTime(date: Date): string {
-  return meetingDateTime.format(date);
+  return localDate(date).getFullYear() === localDate(now).getFullYear() ? formatMonthDay(date) : monthDayYear(date);
 }
 
 /** "Today, 2:30 PM", "Yesterday, 9:00 AM", "Sep 12, 4:15 PM". */
@@ -49,7 +74,7 @@ export function formatWhen(date: Date, now: Date = new Date()): string {
   const time = formatTime(date);
   if (days === 0) return `Today, ${time}`;
   if (days === 1) return `Yesterday, ${time}`;
-  if (days > 1 && days < 7) return `${date.toLocaleDateString(undefined, { weekday: 'long' })}, ${time}`;
+  if (days > 1 && days < 7) return `${weekday(date)}, ${time}`;
   return `${formatShortDate(date, now)}, ${time}`;
 }
 

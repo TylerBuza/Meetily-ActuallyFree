@@ -54,3 +54,19 @@ test('long runs stay together, while overlap, gaps and speaker changes start new
   act(() => { view = create(<VirtualizedTranscriptView textMode="verbatim" segments={[...run, ...rest]} />); });
   expect(paragraphs()).toEqual([run.map(row => row.text.trim()).join(' '), ...rest.map(row => row.text)]);
 });
+
+test('live text shows completed Unicode fragments, corrections and relabels immediately', () => {
+  const first = line('a', 'You', 0, '中文开场📣𠀀🌱𠮷');
+  const second = line('b', 'You', 2, 'Next fragment');
+  const render = (segments: TranscriptSegmentData[]) => (
+    <VirtualizedTranscriptView segments={segments} isRecording textMode="verbatim" />
+  );
+  act(() => { view = create(render([first])); });
+  expect(paragraphs()).toEqual([first.text]);
+  act(() => view.update(render([first, second])));
+  expect(paragraphs()).toEqual([`${first.text} ${second.text}`]);
+  const corrected = { ...second, text: 'Corrected 📣', speaker: 'Taylor' };
+  act(() => view.update(render([first, corrected])));
+  expect(paragraphs()).toEqual([first.text, corrected.text]);
+  expect(view.root.findByProps({ id: 'segment-b' })).toBeDefined();
+});

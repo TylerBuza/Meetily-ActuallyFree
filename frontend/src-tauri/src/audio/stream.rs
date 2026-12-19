@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::TrySendError;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::capture_worker::{capture_end_seconds, CaptureWorker};
+#[cfg(windows)]
+use super::capture_worker::wasapi_callback_time;
 use std::sync::Arc;
 use anyhow::Result;
 use cpal::traits::StreamTrait;
@@ -489,14 +491,28 @@ impl AudioStream {
             let sample_rate = config.sample_rate().0;
             let channels = config.channels();
             let mut missing_samples = 0usize;
+            #[cfg(windows)]
+            let mut previous_callback = None;
             Box::new(move |samples, info| {
                 if !state.is_recording() || state.is_paused() {
                     missing_samples = 0;
+                    #[cfg(windows)]
+                    {
+                        previous_callback = None;
+                    }
                     return;
                 }
                 let times = info.timestamp();
+                let elapsed = state.active_elapsed().unwrap_or_default();
+                #[cfg(windows)]
+                let elapsed = wasapi_callback_time(
+                    &mut previous_callback,
+                    times.callback,
+                    elapsed,
+                    cpal::StreamInstant::duration_since,
+                );
                 let timestamp = capture_end_seconds(
-                    state.get_active_recording_duration().unwrap_or(0.0),
+                    elapsed.as_secs_f64(),
                     samples.len(), channels, sample_rate,
                     times.callback.duration_since(&times.capture),
                 );

@@ -12,6 +12,7 @@ import Analytics from "@/lib/analytics"
 import { useConfig } from "@/contexts/ConfigContext"
 import { readUserName, saveUserName } from "@/hooks/useUserName"
 import { ThemePicker } from "@/components/settings/ThemePicker"
+import { AutoExportSettings } from "./AutoExportSettings"
 import { patchRecordingPreferences } from "@/lib/recording-preferences"
 import { displaySpeaker } from "@/utils/speakerUtils"
 
@@ -157,6 +158,8 @@ export function PreferenceSettings() {
           )}
         </div>
       </div>
+
+      <AutoExportSettings />
 
       {/* Data Storage Locations Section */}
       <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 pane-lg:p-5">

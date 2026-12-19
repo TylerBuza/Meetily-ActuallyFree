@@ -38,8 +38,8 @@ const GROUPS: Array<{ title: string; features: Feature[] }> = [
         icon: Workflow,
         title: 'Meeting automation',
         description:
-          'Start recording when meeting detection sees a call using your microphone or camera, and stop and save it when the call ends. Recordings you start yourself are never stopped.',
-        where: 'Turns on meeting detection. A notice says when a call starts or ends a recording.',
+          'On Windows, start recording when a watched app uses your microphone. A microphone test or another browser tab can also trigger recording.',
+        where: 'Turns on meeting detection. Only recordings started this way stop and save automatically.',
       },
     ],
   },

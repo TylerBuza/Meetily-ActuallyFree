@@ -354,6 +354,33 @@ fn decode_recording_preferences(value: Option<serde_json::Value>) -> Result<Reco
     Ok(prefs)
 }
 
+/// Use the same checked store as recording, without applying capture settings
+/// or replacing a rejected macOS app-bundle path with the default.
+pub(super) fn recordings_folder_for_import<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf> {
+    let saved = recording_store(app).map(|store| store.get("preferences"));
+    import_folder_from_preferences(saved)
+}
+
+fn import_folder_from_preferences(saved: Result<Option<serde_json::Value>>) -> Result<PathBuf> {
+    let folder = saved
+        .and_then(decode_recording_preferences)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Could not read recording preferences. Check {RECORDING_STORE} before importing again: {error}"
+            )
+        })?
+        .save_folder;
+    // Joining a meeting name onto an empty PathBuf writes into the working directory.
+    anyhow::ensure!(
+        !folder.to_string_lossy().trim().is_empty(),
+        "The saved recordings folder path is blank. Choose a folder in Settings > General > Meeting Recordings."
+    );
+    #[cfg(target_os = "macos")]
+    reject_current_app_bundle_path(&folder)
+        .map_err(|error| anyhow::anyhow!("Cannot import into '{}': {error}", folder.display()))?;
+    Ok(folder)
+}
+
 /// Only an absent preference gets defaults. Other failures must reach Start
 /// and read-modify-write callers without widening capture or enabling saves.
 pub async fn load_recording_preferences<R: Runtime>(
@@ -754,6 +781,53 @@ pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn import_folder_from_file(path: &Path) -> Result<PathBuf> {
+        let saved = read_recording_store(path).map(|mut entries| entries.remove("preferences"));
+        import_folder_from_preferences(saved)
+    }
+
+    #[test]
+    fn import_folder_uses_the_saved_path_even_with_live_auto_save_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECORDING_STORE);
+        let custom = dir.path().join("会議 & café").join("Meeting recordings");
+        let stored = serde_json::json!({
+            "preferences": {"save_folder": custom, "file_format": "mp4", "auto_save": false},
+            "future_key": 7
+        })
+        .to_string();
+        std::fs::write(&path, &stored).unwrap();
+        assert_eq!(import_folder_from_file(&path).unwrap(), custom);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        assert!(!custom.exists());
+    }
+
+    #[test]
+    fn import_folder_defaults_only_when_preferences_are_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECORDING_STORE);
+        let default = get_default_recordings_folder();
+        assert_eq!(import_folder_from_file(&path).unwrap(), default);
+        assert!(!path.exists());
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(import_folder_from_file(&path).unwrap(), default);
+
+        // A directory in place of the file gives a deterministic read error even as root.
+        let error = import_folder_from_file(dir.path()).unwrap_err().to_string();
+        assert!(error.contains(RECORDING_STORE));
+        for invalid in [
+            "{",
+            r#"{"preferences":null}"#,
+            r#"{"preferences":{"file_format":"mp4","auto_save":true}}"#,
+            r#"{"preferences":{"save_folder":"","file_format":"mp4","auto_save":true}}"#,
+            r#"{"preferences":{"save_folder":"  ","file_format":"mp4","auto_save":true}}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(import_folder_from_file(&path).is_err(), "{invalid}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
 
     #[test]
     fn capture_preferences_reject_unreadable_or_corrupt_stores_without_overwriting() {

@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::audio_processing::create_meeting_folder;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
-use super::recording_preferences::get_default_recordings_folder;
+use super::recording_preferences::recordings_folder_for_import;
 
 /// Global flag to track if import is in progress
 static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -311,6 +311,33 @@ pub async fn start_import<R: Runtime>(
     result
 }
 
+fn copy_import_source(
+    base_folder: PathBuf,
+    title: &str,
+    source: &Path,
+    on_copy: impl FnOnce(),
+) -> Result<(PathBuf, String)> {
+    let meeting_folder = create_meeting_folder(&base_folder, title, false).map_err(|error| {
+        anyhow!(
+            "Could not create an import folder in '{}': {error}. \
+             Check write access or choose another folder in Settings > General > Meeting Recordings.",
+            base_folder.display()
+        )
+    })?;
+    on_copy();
+    let extension = source.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let dest_filename = format!("audio.{extension}");
+    let dest_path = meeting_folder.join(&dest_filename);
+    std::fs::copy(source, &dest_path).map_err(|error| {
+        anyhow!(
+            "Could not copy the selected file to '{}': {error}. \
+             Check file access and available disk space.",
+            dest_path.display()
+        )
+    })?;
+    Ok((meeting_folder, dest_filename))
+}
+
 /// Internal function to run import
 async fn run_import<R: Runtime>(
     app: AppHandle<R>,
@@ -348,29 +375,18 @@ async fn run_import<R: Runtime>(
         return Err(anyhow!("Import cancelled"));
     }
 
-    // Create meeting folder
-    let base_folder = get_default_recordings_folder();
-    let meeting_folder = create_meeting_folder(&base_folder, &title, false)?;
-
-    // Copy audio file to meeting folder
-    emit_progress(&app, "copying", 10, "Copying audio file...");
-
-    let dest_filename = format!(
-        "audio.{}",
-        source
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4")
-    );
+    // Resolve once per import. Opening a configured network folder can block just like the copy.
+    let app_for_copy = app.clone();
+    let copy_title = title.clone();
+    let (meeting_folder, dest_filename) = tokio::task::spawn_blocking(move || {
+        let base_folder = recordings_folder_for_import(&app_for_copy)?;
+        copy_import_source(base_folder, &copy_title, &source, || {
+            emit_progress(&app_for_copy, "copying", 10, "Copying audio file...");
+        })
+    })
+    .await
+    .map_err(|e| anyhow!("Copy task join error: {}", e))??;
     let dest_path = meeting_folder.join(&dest_filename);
-
-    let src = source.clone();
-    let dst = dest_path.clone();
-    tokio::task::spawn_blocking(move || std::fs::copy(&src, &dst))
-        .await
-        .map_err(|e| anyhow!("Copy task join error: {}", e))?
-        .map_err(|e| anyhow!("Failed to copy audio file: {}", e))?;
-
     info!("Copied audio to: {}", dest_path.display());
 
     // Check for cancellation
@@ -1058,6 +1074,60 @@ mod tests {
         let source = Path::new("recording.mp4");
         assert!(!is_import_title_manual("recording.mp4", source));
         assert!(is_import_title_manual("Customer Interview", source));
+    }
+
+    #[test]
+    fn import_folder_copies_audio_and_video_into_distinct_meetings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("会議 & café").join("Meeting recordings");
+        let mut folders = Vec::new();
+        for ext in ["WAV", "mp4", "mkv", "webm"] {
+            let source = dir.path().join(format!("Original résumé.{ext}"));
+            std::fs::write(&source, ext).unwrap();
+            let (folder, name) =
+                copy_import_source(root.clone(), "Review / 1", &source, || {}).unwrap();
+            assert_eq!(folder.parent(), Some(root.as_path()));
+            assert!(!folders.contains(&folder));
+            assert!(!folder.join(".checkpoints").exists());
+            assert_eq!(name, format!("audio.{ext}"));
+            assert_eq!(std::fs::read_to_string(folder.join(name)).unwrap(), ext);
+            assert_eq!(std::fs::read_to_string(source).unwrap(), ext);
+            folders.push(folder);
+        }
+    }
+
+    #[test]
+    fn import_folder_reports_a_blocked_destination_before_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Original.wav");
+        let root = dir.path().join("Blocked 会議");
+        std::fs::write(&source, "original").unwrap();
+        std::fs::write(&root, "existing").unwrap();
+        let error = copy_import_source(root.clone(), "Review", &source, || panic!("copy started"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(root.to_str().unwrap()), "{error}");
+        assert!(error.contains("Settings"), "{error}");
+        assert_eq!(std::fs::read_to_string(root).unwrap(), "existing");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "original");
+    }
+
+    #[test]
+    fn import_folder_reports_the_media_path_on_copy_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Original.webm");
+        let root = dir.path().join("Custom recordings");
+        std::fs::write(&source, "original").unwrap();
+        let error = copy_import_source(root.clone(), "Review", &source, || {
+            let mut entries = std::fs::read_dir(&root).unwrap();
+            let folder = entries.next().unwrap().unwrap().path();
+            std::fs::create_dir(folder.join("audio.webm")).unwrap();
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(root.to_str().unwrap()), "{error}");
+        assert!(error.contains("audio.webm"), "{error}");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "original");
     }
 
     #[test]

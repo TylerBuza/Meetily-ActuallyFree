@@ -147,12 +147,13 @@ impl TranscriptsRepository {
         let mut results: Vec<TranscriptSearchResult> = Vec::new();
 
         // 1. Transcript text matches — richest context (a snippet around the hit).
+        // The first match supplies each meeting's snippet, even when an index changes the join order.
         let transcript_rows = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT m.id, m.title, t.transcript, t.timestamp
              FROM meetings m
              JOIN transcripts t ON m.id = t.meeting_id
              WHERE LOWER(t.transcript) LIKE ?
-             ORDER BY m.updated_at DESC",
+             ORDER BY m.updated_at DESC, t.rowid",
         )
         .bind(&search_query)
         .fetch_all(pool)
@@ -326,6 +327,132 @@ fn matches_timestamp_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::repositories::person::PeopleRepository;
+
+    // (meeting index, ANALYZE). Each case gets fresh planner statistics.
+    const SEARCH_LAYOUTS: [(bool, bool); 4] =
+        [(false, false), (false, true), (true, false), (true, true)];
+
+    async fn search_pool(indexed: bool, analyze: bool) -> sqlx::Result<SqlitePool> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        // Exercise both library layouts even when the embedded migrations include #72.
+        sqlx::query(if indexed {
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_meeting_id ON transcripts(meeting_id)"
+        } else {
+            "DROP INDEX IF EXISTS idx_transcripts_meeting_id"
+        })
+        .execute(&pool)
+        .await?;
+        // A and B tie, but their turns arrive in reverse meeting order. Unrelated
+        // rows give ANALYZE a reason to choose a meeting-first join.
+        sqlx::raw_sql(
+            "INSERT INTO meetings(id, title, created_at, updated_at) VALUES
+                ('a', 'A', '2026-09-02', '2026-09-02'),
+                ('b', 'B', '2026-09-02', '2026-09-02'),
+                ('old', 'Old', '2026-09-01', '2026-09-03'),
+                ('new', 'New', '2026-09-03', '2026-09-01');
+             INSERT INTO transcripts(id, meeting_id, transcript, timestamp, audio_start_time, speaker) VALUES
+                ('z', 'b', 'needle B first', '12:00', 9, 'Pat'),
+                ('a', 'a', 'needle A first', '12:00', 9, 'Pat'),
+                ('y', 'b', 'needle B second', '12:00', NULL, 'Pat'),
+                ('b', 'a', 'needle A second', '12:00', NULL, 'Pat'),
+                ('c', 'new', 'needle new', '12:00', 15, 'Pat'),
+                ('d', 'old', 'needle old', '12:00', NULL, 'Pat'),
+                ('e', 'b', 'later alias', '12:00', 9, 'P. Lee'),
+                ('f', 'a', 'earlier clock', '11:59', 9, 'Pat'),
+                ('g', 'a', 'not mapped here', '10:00', 1, 'P. Lee');
+             UPDATE transcripts SET duration = 1.5 WHERE audio_start_time IS NOT NULL;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO transcripts(id, meeting_id, transcript, timestamp, audio_start_time, speaker)
+                SELECT m.id || i, m.id, 'unrelated', '12:00', 9, 'Other' FROM meetings m, n;
+             INSERT INTO people(id, display_name, normalized_name, created_at, updated_at)
+                VALUES ('p', 'Pat', 'pat', '2026-09-02', '2026-09-02');
+             INSERT INTO person_speakers(person_id, meeting_id, speaker_label)
+                VALUES ('p', 'b', 'P. Lee'), ('p', 'b', 'Pat'), ('p', 'a', 'Pat');",
+        )
+        .execute(&pool)
+        .await?;
+        if analyze {
+            sqlx::query("ANALYZE").execute(&pool).await?;
+        }
+        Ok(pool)
+    }
+
+    #[tokio::test]
+    async fn search_ties_keep_first_snippet_per_meeting_in_update_order() -> sqlx::Result<()> {
+        for (indexed, analyze) in SEARCH_LAYOUTS {
+            let pool = search_pool(indexed, analyze).await?;
+            let hits = TranscriptsRepository::search_transcripts(&pool, "needle").await?;
+            let snippets: Vec<_> = hits
+                .iter()
+                .map(|h| (h.id.as_str(), h.match_context.as_str()))
+                .collect();
+            assert_eq!(
+                snippets,
+                [
+                    ("old", "needle old"),
+                    ("b", "needle B first"),
+                    ("a", "needle A first"),
+                    ("new", "needle new"),
+                ],
+                "indexed={indexed}, analyze={analyze}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_ties_keep_global_candidates_before_ranking() -> sqlx::Result<()> {
+        for (indexed, analyze) in SEARCH_LAYOUTS {
+            let pool = search_pool(indexed, analyze).await?;
+            // The SQL limit cuts through NULL starts at 2 and equal timed
+            // starts at 4. Final ranking still compares the result IDs.
+            for (limit, expected) in [(2, vec!["c", "y"]), (4, vec!["b", "c", "y", "z"])] {
+                let hits = PeopleRepository::global_search(&pool, "needle", Some(limit)).await?;
+                let ids: Vec<_> = hits.iter().map(|h| h.id.as_str()).collect();
+                assert_eq!(ids, expected, "indexed={indexed}, analyze={analyze}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_ties_keep_person_excerpts_and_context_scoped() -> sqlx::Result<()> {
+        for (indexed, analyze) in SEARCH_LAYOUTS {
+            let pool = search_pool(indexed, analyze).await?;
+            // Pat is linked only in A and B, and the second alias only in B.
+            let profile = PeopleRepository::get_profile(&pool, "p").await?;
+            let (_, meetings) = PeopleRepository::load_person_context(&pool, "p").await?;
+            assert_eq!(profile.meetings.len(), 2);
+            assert_eq!(meetings.len(), 2);
+            for meeting in meetings {
+                let excerpt = profile
+                    .meetings
+                    .iter()
+                    .find(|m| m.meeting_id == meeting.meeting_id)
+                    .unwrap()
+                    .excerpt
+                    .as_deref();
+                let texts: Vec<_> = meeting.messages.iter().map(|m| m.text.as_str()).collect();
+                let expected = match meeting.meeting_id.as_str() {
+                    "a" => ["earlier clock", "needle A first", "needle A second"],
+                    "b" => ["needle B first", "later alias", "needle B second"],
+                    _ => panic!("unmapped meeting in person context"),
+                };
+                assert_eq!(texts, expected, "indexed={indexed}, analyze={analyze}");
+                assert_eq!(
+                    excerpt,
+                    Some(expected[0]),
+                    "indexed={indexed}, analyze={analyze}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn save_links_live_named_speaker_for_enrollment() {

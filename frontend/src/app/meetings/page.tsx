@@ -35,7 +35,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { createGroupFromPicker, GroupChip, GroupDot, groupOptions } from '@/components/groups/GroupBits';
 import { ExportMeetingsDialog } from '@/components/meetings/ExportMeetingsDialog';
 import { MeetingRowMenu, MeetingRowTitle } from '@/components/meetings/MeetingRowControls';
-import { dateSection, formatDuration, formatMeetingDateTime, parseDate } from '@/lib/dates';
+import { dateSection, formatDuration, formatMonthDay, formatTime, parseDate } from '@/lib/dates';
 import { displayTitle } from '@/lib/meeting-titles';
 import { deleteMeetings, moveMeetingsToGroup } from '@/lib/meeting-actions';
 import { onWorkspaceChange, type GroupSummary } from '@/lib/workspace-api';
@@ -333,6 +333,7 @@ export default function MeetingsPage() {
                         key={meeting.id}
                         meeting={meeting}
                         group={groupById(meeting.group_id)}
+                        timeZoneOffset={parseDate(meeting.created_at)?.getTimezoneOffset()}
                         selected={selected.has(meeting.id)}
                         renaming={renaming === meeting.id}
                         actions={actions}
@@ -416,13 +417,15 @@ const LibraryRow = memo(function LibraryRow({
 }: {
   meeting: CurrentMeeting;
   group?: GroupSummary;
+  // Invalidate retained rows when the local offset at their saved instant changes.
+  timeZoneOffset?: number;
   selected: boolean;
   renaming: boolean;
   actions: MeetingListActions;
   onExport: (ids: string[]) => void;
 }) {
   const date = parseDate(meeting.created_at);
-  const when = date ? formatMeetingDateTime(date) : '';
+  const when = date ? `${formatMonthDay(date)}, ${formatTime(date)}` : '';
   const duration = formatDuration(meeting.duration_seconds);
   const title = displayTitle(meeting.title, meeting.created_at);
 

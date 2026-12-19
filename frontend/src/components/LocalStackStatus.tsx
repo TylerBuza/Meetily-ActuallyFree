@@ -226,7 +226,7 @@ export function LocalStackStatus() {
           </div>
           <p className="mt-2 text-xs text-[var(--af-text-3)]">
             {status?.networkNote ||
-              'Nothing leaves this PC unless you add a cloud API key and choose that provider for summaries.'}
+              'Cloud providers you choose receive audio or text. Even with local models, assistants can send approved content to other services.'}
           </p>
         </div>
       </div>

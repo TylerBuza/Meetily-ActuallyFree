@@ -70,7 +70,7 @@ function Page() {
   start = useRecordingStart().handleRecordingStart;
   return <Settings />;
 }
-const app = () => <ConfigProvider><Page /></ConfigProvider>;
+const app = () => <ConfigProvider savedDevices={{ micDevice: null, systemDevice: null }}><Page /></ConfigProvider>;
 let root: ReactTestRenderer;
 // Compact Settings also has a section picker. Scope the assertions to Whisper.
 const language = () => root.root.findByType(LanguageSelection);

@@ -7,6 +7,12 @@ use log;
 use env_logger;
 
 fn main() {
+    // The client owns this stdio child. Never enter single-instance handoff,
+    // logging, crash reporting or database startup on an MCP invocation.
+    if let Some(code) = meetily_mcp::dispatch() {
+        std::process::exit(code);
+    }
+
     // A short-lived copy of the app reports TCC's uncached Audio Capture status
     // (see audio/permissions.rs). Exit before logging or Tauri start.
     #[cfg(target_os = "macos")]

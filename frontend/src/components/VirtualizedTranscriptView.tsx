@@ -15,8 +15,8 @@
  * paginated (usePaginatedTranscripts) conversions.
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { elementScroll, useVirtualizer } from '@tanstack/react-virtual';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { GitMerge, Mic, Play } from 'lucide-react';
 import { useAutoScroll } from '@/hooks/useAutoScroll';
 import type { PlaybackClock } from '@/hooks/useMeetingAudio';
@@ -67,6 +67,8 @@ export interface VirtualizedTranscriptViewProps {
   reviewIndex?: number;
   /** Scroll to and briefly flash the turn containing this line. */
   highlightSegmentId?: string | null;
+  /** Identity of a link, even while its target is absent during pagination or refresh. */
+  highlightRequestKey?: string | null;
   /** Empty state for the idle recorder (it shows its own home content). */
   emptyState?: React.ReactNode;
   /** Space kept clear under the last line, e.g. for a floating control bar (px). */
@@ -106,24 +108,28 @@ function shownText(text: string, mode: TranscriptTextMode): string {
 /** One turn per speaker run, joining fragments up to 2.5s apart. */
 function mergeTurns(segments: TranscriptSegmentData[], maxGapSecs = 2.5): Turn[] {
   const out: Turn[] = [];
+  const fragments: string[] = [];
+  const finishTurn = () => {
+    if (!fragments.length) return;
+    out[out.length - 1].text = fragments.join(' ').replace(/\s+/g, ' ').trim();
+    fragments.length = 0;
+  };
   for (const segment of segments) {
     const last = out[out.length - 1];
     const lastEnd = last?.endTime ?? last?.timestamp ?? 0;
     const gap = segment.timestamp - lastEnd;
     if (last && speakerKey(last.speaker) === speakerKey(segment.speaker) && gap >= 0 && gap <= maxGapSecs) {
-      last.text += ` ${segment.text}`;
+      if (!fragments.length) fragments.push(last.text);
+      fragments.push(segment.text);
       last.endTime = segment.endTime ?? segment.timestamp;
       last.memberIds.push(segment.id);
       if (segment.confidence != null) last.confidence = Math.min(last.confidence ?? 1, segment.confidence);
     } else {
+      finishTurn();
       out.push({ ...segment, memberIds: [segment.id] });
     }
   }
-  // A long uninterrupted speaker run can include hundreds of fragments.
-  // Normalize each joined string once; leave original single lines untouched.
-  for (const turn of out) {
-    if (turn.memberIds.length > 1) turn.text = turn.text.replace(/\s+/g, ' ').trim();
-  }
+  finishTurn();
   return out;
 }
 
@@ -274,6 +280,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   followPlayback = false,
   onSeek,
   highlightSegmentId,
+  highlightRequestKey = highlightSegmentId,
   reviewIndex,
   emptyState,
   bottomInset = 0,
@@ -295,25 +302,20 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   const loadMoreTriggerRef = useRef<HTMLDivElement>(null);
   const useVirtualization = turns.length >= VIRTUALIZATION_THRESHOLD;
   const getItemKey = useCallback((index: number) => turns[index]?.id ?? index, [turns]);
-  const live = isRecording && !disableAutoScroll;
+  const recorder = isRecording || isStopping || isProcessing;
+  const live = isRecording && !isStopping && !isProcessing && !disableAutoScroll;
   const following = useAutoScroll(scrollRef, contentRef, live, isPaused);
 
   const virtualizer = useVirtualizer({
-    enabled: useVirtualization,
+    // Measure the short recorder list in normal flow so ten wrapped turns
+    // never replace nine measured turns with a shorter estimated scroll range.
+    enabled: recorder || useVirtualization,
     count: turns.length,
     getScrollElement: () => scrollRef.current,
     // The tenth turn enables the virtualizer on an already scrollable list.
     // Its default initial offset of zero would move the reader back to turn 1.
     initialOffset: () => scrollRef.current?.scrollTop ?? 0,
-    scrollToFn: (offset, options, instance) => {
-      // A measured row normally anchors the first visible item. While following
-      // live speech the bottom edge owns that adjustment; applying both moves
-      // the viewport up and looks like a reader scrolling away.
-      // Pause freezes this same anchor until resume or a manual scroll.
-      if (live && following.current && options.adjustments !== undefined) return;
-      elementScroll(offset, options, instance);
-    },
-    estimateSize: () => 90,
+    estimateSize: () => 64,
     // Heights are cached per turn, not per position. When a relabel (a
     // rename, or diarization after the call) merges two turns, the turns
     // after it move up a slot; keyed by position they kept the old slot's
@@ -321,6 +323,17 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     getItemKey,
     overscan: 10,
   });
+  // Populate measurement entries even while rendering the short list in flow.
+  // Its ref callbacks can then record each height before the layout switches.
+  const totalSize = virtualizer.getTotalSize();
+  useLayoutEffect(() => {
+    if (!recorder) return;
+    // The bottom observer owns tail corrections, including during a pause.
+    // For earlier text, only compensate for rows fully above the viewport.
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, list) =>
+      !(live && following.current) && item.end <= (list.scrollOffset ?? 0);
+    return () => { virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined; };
+  }, [recorder, live, virtualizer, following]);
 
   // Ignore sub-second clock ticks until they move the highlight to a new turn.
   const activeIndex = useSyncExternalStore(
@@ -333,8 +346,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     [turns, highlightSegmentId],
   );
 
-  const scrollToTurn = (index: number) => {
-    if (index < 0) return;
+  const scrollToTurn = useCallback((index: number) => {
+    if (!turns[index]) return;
     if (useVirtualization) {
       virtualizer.scrollToIndex(index, { align: 'center' });
     } else {
@@ -342,58 +355,58 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         block: reviewing ? 'nearest' : 'center', behavior: scrollBehavior(),
       });
     }
-  };
+  }, [turns, useVirtualization, virtualizer, reviewing]);
 
   const selectedId = reviewIndex === undefined ? undefined : turns[reviewIndex]?.id;
   useEffect(() => {
     if (reviewIndex === undefined || !selectedId) return;
     const frame = requestAnimationFrame(() => scrollToTurn(reviewIndex));
     return () => cancelAnimationFrame(frame);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reviewIndex, selectedId]);
+  }, [reviewIndex, selectedId, scrollToTurn]);
 
   // Follow playback.
   const lastFollowed = useRef(-1);
   useEffect(() => {
-    if (!followPlayback) {
+    if (!followPlayback || activeIndex < 0) {
       lastFollowed.current = -1;
       return;
     }
-    if (activeIndex < 0 || activeIndex === lastFollowed.current) return;
+    if (activeIndex === lastFollowed.current) return;
     lastFollowed.current = activeIndex;
     scrollToTurn(activeIndex);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [followPlayback, activeIndex]);
+  }, [followPlayback, activeIndex, scrollToTurn]);
 
-  // Deep link: bring the matching turn into view once it is loaded.
-  const flashedFor = useRef<string | null>(null);
+  // Refresh can drop and restore the same target. Consume the request only
+  // when its scroll runs; a different link or a cleared link permits a jump.
+  const consumedRequest = useRef<string | null | undefined>(null);
   useEffect(() => {
-    if (!highlightSegmentId) {
-      flashedFor.current = null;
-      return;
-    }
-    if (flashIndex < 0 || flashedFor.current === highlightSegmentId) return;
+    if (consumedRequest.current === highlightRequestKey) return;
+    consumedRequest.current = null;
+    if (!highlightRequestKey || flashIndex < 0) return;
     const frame = requestAnimationFrame(() => {
-      flashedFor.current = highlightSegmentId;
+      consumedRequest.current = highlightRequestKey;
       scrollToTurn(flashIndex);
     });
     return () => cancelAnimationFrame(frame);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [highlightSegmentId, flashIndex]);
+  }, [highlightRequestKey, flashIndex, scrollToTurn]);
 
   // Infinite scroll.
   useEffect(() => {
     if (!onLoadMore || !hasMore || isLoadingMore || isRecording || turns.length === 0) return;
     const trigger = loadMoreTriggerRef.current;
     if (!trigger) return;
+    let disposed = false;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting && hasMore && !isLoadingMore) onLoadMore();
+        if (!disposed && entries[0]?.isIntersecting) onLoadMore();
       },
       { root: null, rootMargin: '100px', threshold: 0 },
     );
     observer.observe(trigger);
-    return () => observer.disconnect();
+    return () => {
+      disposed = true;
+      observer.disconnect();
+    };
   }, [hasMore, isLoadingMore, onLoadMore, isRecording, turns.length]);
 
   useEffect(() => {
@@ -489,7 +502,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
           )
         ) : useVirtualization ? (
           <>
-            <div style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
+            <div style={{ height: totalSize, width: '100%', position: 'relative' }}>
               {virtualizer.getVirtualItems().map((item) => {
                 const turn = turns[item.index];
                 return (
@@ -510,7 +523,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
           <>
             <div>
               {turns.map((turn, index) => (
-                <div key={turn.id}>
+                <div key={turn.id} data-index={recorder ? index : undefined} ref={recorder ? virtualizer.measureElement : undefined}>
                   {row(turn, index)}
                 </div>
               ))}

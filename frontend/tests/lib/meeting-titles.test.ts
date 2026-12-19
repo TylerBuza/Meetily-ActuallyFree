@@ -1,6 +1,7 @@
 // Run with: node --test tests/lib/meeting-titles.test.ts
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { dateSection, formatMonthDay, formatShortDate, formatTime, formatWeekdayDate, formatWhen } from '../../src/lib/dates.ts';
 import {
   DEFAULT_PREFIX,
   defaultMeetingTitle,
@@ -12,6 +13,74 @@ import {
 } from '../../src/lib/meeting-titles.ts';
 
 const start = new Date(2026, 8, 28, 14, 30);
+
+test('cached dates and automatic titles use the local day and time after zone changes, including DST', () => {
+  const original = process.env.TZ;
+  const systemZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const early = new Date('2026-01-01T02:30:00Z');
+  const time = (date: Date) => date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  const day = (date: Date) => date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  try {
+    process.env.TZ = 'UTC';
+    // A library row can warm the time formatter before a title needs a weekday.
+    assert.equal(formatTime(early), time(early));
+    // The same Date object can have been used for relative labels before the switch.
+    const later = new Date('2026-01-01T09:30:00Z');
+    assert.equal(early.getTimezoneOffset(), 0);
+    assert.equal(dateSection(early, later), 'Today');
+    for (const zone of ['America/Los_Angeles', 'Asia/Kathmandu', 'UTC']) {
+      process.env.TZ = zone;
+      const local = new Date(early.getTime());
+      const expected = `${DEFAULT_PREFIX}${day(local)} · ${time(local).replace(/\u202f/g, ' ')}`;
+      assert.equal(defaultMeetingTitle(early), expected);
+      assert.equal(defaultMeetingTitle(local), expected);
+      assert.equal(displayTitle('New Meeting', local.toISOString()), expected);
+      const end = new Date(early.getTime() + 15 * 60_000);
+      const from = time(local).replace(/\u202f/g, ' ').replace(/\s?(AM|PM)$/i, '');
+      const to = time(end).replace(/\u202f/g, ' ');
+      assert.equal(finalizeDefaultTitle(expected, early, end), `${DEFAULT_PREFIX}${day(local)} · ${from}–${to}`);
+      const short = local.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      assert.equal(formatMonthDay(local), short);
+      assert.equal(groupMeetingTitle('Plan', local, [`Plan — ${short}`]), `Plan — ${short}, ${time(local).replace(/\u202f/g, ' ')}`);
+      const now = new Date('2026-02-15T12:00:00Z');
+      const year = local.getFullYear() === now.getFullYear() ? undefined : 'numeric';
+      assert.equal(formatShortDate(local, now), local.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year }));
+      assert.equal(dateSection(local, now), local.toLocaleDateString(undefined, { month: 'long', year }));
+      assert.equal(formatWhen(local, local), `Today, ${time(local)}`);
+      const relative = zone === 'America/Los_Angeles' ? 'Yesterday' : 'Today';
+      assert.equal(formatWhen(early, later), `${relative}, ${time(local)}`);
+      assert.equal(dateSection(early, later), relative);
+      assert.equal(formatShortDate(early, now), formatShortDate(local, now));
+      assert.equal(dateSection(early, now), dateSection(local, now));
+      if (zone === 'America/Los_Angeles') {
+        // Successive local midnights can be 23 or 25 hours apart.
+        for (const [month, day] of [[2, 8], [10, 1]]) {
+          const date = new Date(2026, month, day, 12);
+          const tomorrow = new Date(2026, month, day + 1, 12);
+          assert.equal(dateSection(date, tomorrow), 'Yesterday');
+          assert.equal(formatWhen(date, tomorrow), `Yesterday, ${time(date)}`);
+        }
+      }
+      const limit = new Date((zone === 'America/Los_Angeles' ? -1 : 1) * 8_640_000_000_000_000);
+      assert.equal(formatTime(limit), time(limit));
+      assert.equal(formatWeekdayDate(limit), day(limit));
+      for (const stamp of ['2026-03-08T09:59:00Z', '2026-03-08T10:01:00Z', '2026-11-01T08:59:00Z', '2026-11-01T09:01:00Z']) {
+        const date = new Date(stamp);
+        assert.equal(formatTime(date), time(date));
+        assert.equal(formatWeekdayDate(date), day(date));
+        assert.equal(defaultMeetingTitle(date), `${DEFAULT_PREFIX}${day(date)} · ${time(date).replace(/\u202f/g, ' ')}`);
+      }
+      assert.equal(defaultMeetingTitle(new Date(NaN)), `${DEFAULT_PREFIX}Invalid Date · Invalid Date`);
+    }
+  } finally {
+    // Bun keeps the last applied zone when TZ is deleted.
+    process.env.TZ = original ?? systemZone;
+    if (original === undefined) {
+      new Date().getTimezoneOffset();
+      delete process.env.TZ;
+    }
+  }
+});
 
 test('default titles carry the day and start time', () => {
   const title = defaultMeetingTitle(start);

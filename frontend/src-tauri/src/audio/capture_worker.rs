@@ -46,6 +46,36 @@ impl NativeCleanup {
     }
 }
 
+/// WASAPI samples the performance counter (QPC) before CPAL invokes us. The
+/// recording clock read after conversion and scheduling is an upper bound on
+/// active time at that callback. The previous bound plus the QPC interval is
+/// another: Windows `Instant` uses QPC too, and pauses only reduce active time.
+/// Use the tighter bound so a late read cannot masquerade as a capture gap.
+///
+/// Keep one mapping per stream. CPAL's `StreamInstant` has no public constructor;
+/// accepting its `duration_since` operation also lets tests replay QPC readings.
+#[cfg(any(windows, test))]
+pub(crate) fn wasapi_callback_time<T>(
+    previous: &mut Option<(T, Duration)>,
+    callback: T,
+    observed: Duration,
+    since: impl FnOnce(&T, &T) -> Option<Duration>,
+) -> Duration {
+    let mapped = previous
+        .as_ref()
+        .and_then(|(stamp, at)| {
+            let elapsed = since(&callback, stamp)?;
+            if elapsed.is_zero() {
+                return None;
+            }
+            at.checked_add(elapsed)
+        })
+        .unwrap_or(observed)
+        .min(observed);
+    *previous = Some((callback, mapped));
+    mapped
+}
+
 /// Convert CPAL's first-sample capture age into a recording-relative block end.
 /// WASAPI packets can wait in the driver before delivery: using callback time
 /// would turn a scheduling stall into a fake gap and then discard the backlog.
@@ -202,6 +232,92 @@ mod tests {
         assert!((second - 12.520).abs() < 1e-9);
         assert_eq!(capture_end_seconds(0.005, 480, 1, 48_000, Some(Duration::from_millis(80))), 0.0);
         assert_eq!(capture_end_seconds(1.0, 480, 1, 48_000, None), 1.0);
+    }
+
+    #[test]
+    fn wasapi_callback_time_uses_the_earliest_bound_and_restarts_on_invalid_intervals() {
+        let mut last = None;
+        let mut map = |stamp: u64, observed_ms| {
+            wasapi_callback_time(&mut last, stamp, Duration::from_millis(observed_ms), |a, b| {
+                a.checked_sub(*b).map(Duration::from_millis)
+            })
+            .as_millis()
+        };
+        // First callback reached the app late. The next read supplies an
+        // earlier bound; the third must not inherit another scheduling delay.
+        assert_eq!(map(4000, 16), 16);
+        assert_eq!(map(4010, 20), 20);
+        assert_eq!(map(4020, 150), 30);
+        assert_eq!(map(4150, 161), 160);
+        // A stalled or regressing QPC must not freeze subsequent timestamps.
+        assert_eq!(map(4150, 170), 170);
+        assert_eq!(map(1000, 180), 180);
+        assert_eq!(map(1010, 300), 190);
+        // Loopback delivered no callbacks through a 15 s recording pause.
+        // Active time advanced 120 ms including the previous scheduling stall.
+        assert_eq!(map(16130, 310), 310);
+        assert_eq!(map(16140, 360), 320);
+    }
+
+    #[test]
+    #[ignore = "Opt-in offline issue #73 counterexample; simulated clocks only"]
+    fn issue_73_slow_clock_and_frame_loss_can_share_cpal_timestamps() {
+        // Twenty minutes at -100 ppm, in packets of 10 ms worth of nominal frames.
+        const PACKETS: u64 = 119_988;
+        let qpc = |s: f64| Duration::from_nanos((s * 1e7).round() as u64 * 100);
+        for (rate, expected_loss) in [(16_000u32, 1_920), (44_100, 5_292), (48_000, 5_760)] {
+            let hz = f64::from(rate);
+            let frames = u64::from(rate / 100);
+            let mut nominal_end = 0;
+            let mut missing = 0;
+            let mut exact_stamps_differ = false;
+            let mut previous = None;
+            let mut read = Duration::ZERO;
+            for packet in 0..PACKETS {
+                // A delivers every frame. B loses one frame per 9,999 delivered;
+                // round its cumulative loss to whole frames at packet boundaries.
+                let first = packet * frames;
+                let slow_time = first as f64 / (hz * 0.9999);
+                let nominal_first = first + (first + 4_999) / 9_999;
+                let gap = nominal_first - nominal_end;
+                assert!(gap <= 1);
+                missing += gap;
+                nominal_end = nominal_first + frames;
+
+                // Model a first-frame estimate rounded to the nearest nominal frame,
+                // then WASAPI's 100 ns units. Only the latter is an API guarantee.
+                let capture = qpc((slow_time * hz).round() / hz);
+                let nominal_capture = qpc(nominal_first as f64 / hz);
+                exact_stamps_differ |= qpc(slow_time) != nominal_capture;
+                assert_eq!(capture, nominal_capture, "{rate} Hz, packet {packet}");
+                assert!((capture.as_secs_f64() - slow_time).abs() <= 0.5 / hz + 1e-7);
+
+                // The same callback schedule is possible in both histories, including
+                // a 200 ms stall and burst every 1,000 packets. Check causality.
+                let wait = if packet % 1_000 == 400 { 200 } else { 0 };
+                let callback = (capture + Duration::from_millis(12 + wait))
+                    .max(read + Duration::from_micros(1));
+                assert!(callback.as_secs_f64() >= (first + frames) as f64 / (hz * 0.9999));
+                assert!(callback.as_secs_f64() >= nominal_end as f64 / hz);
+                let late_read = if packet % 1_000 == 700 { 128 } else { 0 };
+                read = callback + Duration::from_millis(late_read);
+                let mapped =
+                    wasapi_callback_time(&mut previous, callback, read, |a, b| a.checked_sub(*b));
+                assert_eq!(mapped, callback);
+                let end = capture_end_seconds(
+                    mapped.as_secs_f64(),
+                    frames as usize,
+                    1,
+                    rate,
+                    Some(callback - capture),
+                );
+                assert!((end - nominal_end as f64 / hz).abs() < 1e-7);
+            }
+            assert!(exact_stamps_differ);
+            assert_eq!(nominal_end, 1_200 * u64::from(rate));
+            assert_eq!(missing, expected_loss);
+            assert_eq!(missing * 1_000_000, nominal_end * 100);
+        }
     }
 
     #[test]

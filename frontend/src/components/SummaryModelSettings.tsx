@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { ModelConfig, ModelSettingsModal } from '@/components/ModelSettingsModal';
 import { SummaryLanguageSettings } from '@/components/SummaryLanguageSettings';
+import { SummaryTemplateSettings } from '@/components/SummaryTemplateSettings';
 import { SummaryTimeoutSettings } from '@/components/SummaryTimeoutSettings';
 import { Switch } from './ui/switch';
 import { useConfig } from '@/contexts/ConfigContext';
@@ -136,6 +137,7 @@ export function SummaryModelSettings({ refetchTrigger }: SummaryModelSettingsPro
       </div>
 
       <SummaryLanguageSettings />
+      <SummaryTemplateSettings />
       <SummaryTimeoutSettings />
 
       <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
