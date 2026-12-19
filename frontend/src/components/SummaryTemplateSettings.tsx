@@ -27,10 +27,20 @@ export function SummaryTemplateSettings() {
   );
 }
 
-export function MeetingTemplateManager({ templates, onClose }: { templates: Templates; onClose: () => void }) {
+export function MeetingTemplateManager({ templates, opener, onClose }: {
+  templates: Templates;
+  opener?: HTMLButtonElement;
+  onClose: () => void;
+}) {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent
+        className="max-w-2xl"
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          opener?.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>Summary templates</DialogTitle>
           <DialogDescription>Manage your templates here. Set the default in Settings → Summaries.</DialogDescription>
@@ -43,7 +53,7 @@ export function MeetingTemplateManager({ templates, onClose }: { templates: Temp
 
 function TemplateList({ templates, canSetDefault }: { templates: Templates; canSetDefault?: boolean }) {
   const { availableTemplates, loadError, refreshTemplates } = templates;
-  const [editor, setEditor] = useState<{ id: string | null } | null>(null);
+  const [editor, setEditor] = useState<{ id: string | null; opener: HTMLButtonElement } | null>(null);
   const [deleting, setDeleting] = useState<TemplateInfo | null>(null);
   const [savingDefault, setSavingDefault] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -86,7 +96,7 @@ function TemplateList({ templates, canSetDefault }: { templates: Templates; canS
           variant="secondary"
           size="sm"
           disabled={!availableTemplates.length || loadError || !!savingDefault}
-          onClick={() => { setError(''); setEditor({ id: null }); }}
+          onClick={event => { setError(''); setEditor({ id: null, opener: event.currentTarget }); }}
         >
           <Plus />
           New template
@@ -130,7 +140,7 @@ function TemplateList({ templates, canSetDefault }: { templates: Templates; canS
                       size="xs"
                       aria-label={`Edit ${template.name}`}
                       disabled={!!savingDefault}
-                      onClick={() => { setError(''); setEditor({ id: template.id }); }}
+                      onClick={event => { setError(''); setEditor({ id: template.id, opener: event.currentTarget }); }}
                     >
                       <Pencil className="size-3.5" />
                       Edit
@@ -152,7 +162,12 @@ function TemplateList({ templates, canSetDefault }: { templates: Templates; canS
       )}
       {error && <p role="alert" className="mt-3 text-[13px] text-af-danger">{error}</p>}
       {editor && (
-        <TemplateEditorModal editId={editor.id} onClose={() => setEditor(null)} availableTemplates={availableTemplates} />
+        <TemplateEditorModal
+          editId={editor.id}
+          opener={editor.opener}
+          onClose={() => setEditor(null)}
+          availableTemplates={availableTemplates}
+        />
       )}
       {deleting && (
         <ConfirmDialog

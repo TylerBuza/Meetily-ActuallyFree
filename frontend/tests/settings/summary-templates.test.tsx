@@ -3,12 +3,12 @@ import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'rea
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import type { TemplateDefinition } from '../../src/lib/summary-templates';
 
-// Render portal children in place; the list, editor, confirmation and catalog
-// hook below are the same components used on both routes.
+// Keep the real Radix root and Close button. Render the DOM-dependent portal
+// and layer in place; Escape and outside presses reach the same onOpenChange.
+const { Root, Close, Trigger, Title, Description } = await import('@radix-ui/react-dialog');
 const wrap = ({ children }: { children: React.ReactNode }) => <>{children}</>;
 mock.module('@radix-ui/react-dialog', () => ({
-  Root: wrap, Portal: wrap, Content: 'div', Title: 'h2', Description: 'p',
-  Close: 'button', Overlay: 'div', Trigger: 'button',
+  Root, Close, Trigger, Title, Description, Portal: wrap, Content: 'div', Overlay: 'div',
 }));
 const errors: string[] = [];
 mock.module('sonner', () => ({ toast: { success: () => {}, error: (message: string) => errors.push(message) } }));
@@ -62,13 +62,15 @@ mock.module('@tauri-apps/api/core', () => ({ invoke: async (command: string, arg
 } }));
 
 const { TooltipProvider } = await import('../../src/components/ui/tooltip');
+const { DialogContent } = await import('../../src/components/ui/dialog');
 const { Select } = await import('../../src/components/ui/select');
 const { SummaryTemplateSettings, MeetingTemplateManager } = await import('../../src/components/SummaryTemplateSettings');
 const { useTemplates } = await import('../../src/hooks/meeting-details/useTemplates');
 let picker: ReturnType<typeof useTemplates>;
 function Meeting({ id }: { id: string }) {
   picker = useTemplates(id);
-  return <MeetingTemplateManager templates={picker} onClose={() => {}} />;
+  const [open, setOpen] = React.useState(true);
+  return open ? <MeetingTemplateManager templates={picker} onClose={() => setOpen(false)} /> : null;
 }
 
 let view: ReactTestRenderer;
@@ -90,6 +92,8 @@ const field = (name: string) => view.root.find(n =>
 const type = (name: string, value: string) => act(() => { field(name).props.onChange({ target: { value } }); });
 const alert = () => text(view.root.findByProps({ role: 'alert' }));
 const markedDefault = () => view.root.findAllByType('li').filter(n => text(n).includes('Default')).map(text);
+const dismissTop = () => act(() => view.root.findAllByType(Root).at(-1)!.props.onOpenChange(false));
+const saves = () => calls.filter(([cmd]) => cmd === 'api_save_custom_template');
 const fixture = {
   name: 'Review', description: 'Short', extra: { future: true },
   sections: [{ title: 'Risks', instruction: 'Rank them', format: 'table' as const,
@@ -212,6 +216,130 @@ test('failed reads retry, failed saves keep the draft and failed changes leave t
   await click('Delete template');
   expect(alert()).toContain('Could not delete');
   expect(buttons('Edit Review')).toHaveLength(1);
+});
+
+for (const meeting of [undefined, 'meeting']) {
+  const route = meeting ? 'Meeting manager' : 'Settings';
+
+  test(`${route}: closing an unfinished template needs an explicit discard and leaves the list open`, async () => {
+    await show(meeting);
+    await click('New template');
+    type('Section instruction', 'Keep even an incomplete section');
+    await click('Save template');
+    expect(alert()).toContain('Enter a template name');
+
+    for (const close of [dismissTop, () => click('Close'), () => click('Cancel')]) {
+      await close();
+      expect(buttons('Discard changes')).toHaveLength(1);
+      expect(buttons('Discard changes')[0].props.autoFocus).toBeFalsy();
+      expect(buttons('Keep editing')).toHaveLength(1);
+      await dismissTop();
+      expect(buttons('Discard changes')).toHaveLength(0);
+      expect(field('Section instruction').props.value).toBe('Keep even an incomplete section');
+      expect(alert()).toContain('Enter a template name');
+    }
+    await dismissTop();
+    await click('Discard changes');
+    expect(buttons('Save template')).toHaveLength(0);
+    expect(buttons('New template')).toHaveLength(1);
+    expect(saves()).toHaveLength(0);
+    await click('New template');
+    expect(field('Section instruction').props.value).toBe('');
+    await dismissTop();
+    expect(buttons('Save template')).toHaveLength(0);
+    expect(buttons('Discard changes')).toHaveLength(0);
+    if (meeting) {
+      await dismissTop();
+      expect(buttons('New template')).toHaveLength(0);
+    }
+  });
+
+  test(`${route}: pending saves block dismissal; a failed edit keeps the draft, error and retry`, async () => {
+    custom.set('review', fixture);
+    await show(meeting);
+    await click('Edit Review');
+    type('Item format', 'Revised table');
+    failing = 'api_save_custom_template';
+    const finish = delayNext(failing);
+    await act(async () => { void buttons('Save template')[0].props.onClick(); });
+    await dismissTop();
+    expect(buttons('Cancel')[0].props.disabled).toBe(true);
+    expect(buttons('Discard changes')).toHaveLength(0);
+    await act(async () => finish());
+    expect(alert()).toContain('Could not save');
+    await dismissTop();
+    await click('Keep editing');
+    expect(alert()).toContain('Could not save');
+    expect(field('Item format').props.value).toBe('Revised table');
+    expect(custom.get('review')).toEqual(fixture);
+    failing = '';
+    await click('Save template');
+    expect(saves()).toHaveLength(2);
+    expect(custom.get('review')?.sections[0].item_format).toBe('Revised table');
+    expect(buttons('Discard changes')).toHaveLength(0);
+    expect(buttons('Save template')).toHaveLength(0);
+    expect(buttons('Edit Review')).toHaveLength(1);
+  });
+}
+
+test('an edit compares the complete draft to the loaded template, including reverted changes', async () => {
+  custom.set('review', fixture);
+  await show();
+  await click('Edit Review');
+  act(() => view.root.findByType(Select).props.onValueChange('list'));
+  await click('Cancel');
+  await click('Discard changes');
+  await click('Edit Review');
+  expect(view.root.findByType(Select).props.value).toBe('table');
+  type('template-name', 'Changed');
+  type('template-name', fixture.name);
+  await click('Add section');
+  await dismissTop();
+  await click('Keep editing');
+  await click('Remove section', 1);
+  await click('Cancel');
+  expect(buttons('Discard changes')).toHaveLength(0);
+  expect(buttons('Save template')).toHaveLength(0);
+  expect(saves()).toHaveLength(0);
+  expect(custom.get('review')).toEqual(fixture);
+});
+
+test('an outside press after a failed create preserves focus and leaves dismissal to Radix', async () => {
+  await show();
+  const opener = { focus: mock(() => {}) };
+  act(() => buttons('New template')[0].props.onClick({ currentTarget: opener }));
+  type('template-name', 'Planning');
+  type('template-description', 'Agenda');
+  type('Section title', 'Risks');
+  type('Section instruction', 'Include impact');
+  failing = 'api_save_custom_template';
+  await click('Save template');
+  const editor = view.root.findByType(DialogContent);
+  const control = { isConnected: true, focus: mock(() => {}) };
+  editor.props.onFocusCapture({ target: control });
+  const pointer = new Event('pointerdown', { cancelable: true });
+  const outside = new CustomEvent('dismissableLayer.pointerDownOutside', {
+    cancelable: true, detail: { originalEvent: pointer },
+  });
+  act(() => editor.props.onPointerDownOutside(outside));
+  expect(pointer.defaultPrevented).toBe(true);
+  expect(outside.defaultPrevented).toBe(false);
+  expect(buttons('Discard changes')).toHaveLength(0);
+  await dismissTop();
+  const returnToDraft = view.root.findAllByType(DialogContent).at(-1)!.props.onCloseAutoFocus;
+  await click('Keep editing');
+  returnToDraft(new Event('close'));
+  expect(control.focus).toHaveBeenCalledTimes(1);
+  expect(opener.focus).not.toHaveBeenCalled();
+  expect(field('template-name').props.value).toBe('Planning');
+  expect(alert()).toContain('Could not save');
+  const returnToList = editor.props.onCloseAutoFocus;
+  await click('Cancel');
+  await click('Discard changes');
+  returnToList(new Event('close'));
+  expect(opener.focus).toHaveBeenCalledTimes(1);
+  expect(saves()).toHaveLength(1);
+  expect(custom.size).toBe(0);
 });
 
 test('navigation during a write, late catalog reads and deletion of the meeting override preserve the correct selection', async () => {

@@ -78,7 +78,7 @@ export interface MeetingDocumentProps {
   selectedTemplate: string;
   onTemplateSelect: (id: string, name: string) => void;
   onRetryTemplates?: () => void;
-  onManageTemplates: () => void;
+  onManageTemplates: (opener: HTMLButtonElement) => void;
   /** Prefill for the regenerate dialog, e.g. after a speaker rename. */
   regenerateRequest: { open: boolean; context: string; reason?: string } | null;
   onRegenerateRequestHandled: () => void;
@@ -297,6 +297,7 @@ function NotesTab({
   const hasSummary = !!aiSummary && !!markdown.trim();
 
   // ---- Summary options (model, template, language) -------------------------
+  const optionsButton = useRef<HTMLButtonElement>(null);
   const [language, setLanguage] = useState<string | null>(null);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -408,7 +409,7 @@ function NotesTab({
               <SaveIndicator state={summarySaver.state} />
               <Popover>
                 <PopoverTrigger asChild>
-                  <Button variant="ghost" size="sm" className="h-7 px-2 text-xs">
+                  <Button ref={optionsButton} variant="ghost" size="sm" className="h-7 px-2 text-xs">
                     <Settings2 />
                     Options
                     <ChevronDown className="!size-3" />
@@ -451,7 +452,12 @@ function NotesTab({
                         Could not load templates. <button type="button" className="underline" onClick={onRetryTemplates}>Retry</button>
                       </p>
                     )}
-                    <button type="button" onClick={onManageTemplates} className="text-[11px] text-af-accent hover:underline">
+                    {/* The popover unmounts when the manager opens. Return focus to its persistent trigger. */}
+                    <button
+                      type="button"
+                      onClick={() => { if (optionsButton.current) onManageTemplates(optionsButton.current); }}
+                      className="text-[11px] text-af-accent hover:underline"
+                    >
                       Create or edit templates…
                     </button>
                   </div>

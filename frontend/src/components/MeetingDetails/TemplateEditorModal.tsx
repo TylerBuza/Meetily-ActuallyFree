@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Plus, X } from 'lucide-react';
 import {
   getTemplateDefinition, saveCustomTemplate, type TemplateDefinition, type TemplateInfo, type TemplateSection,
 } from '@/lib/summary-templates';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
@@ -24,6 +25,7 @@ const FORMATS: Array<{ value: Format; label: string }> = [
 
 interface TemplateEditorModalProps {
   editId: string | null;
+  opener: HTMLButtonElement;
   onClose: () => void;
   availableTemplates: TemplateInfo[];
 }
@@ -32,10 +34,15 @@ const emptySection = (): TemplateSection => ({ title: '', instruction: '', forma
 
 export function TemplateEditorModal({
   editId,
+  opener,
   onClose,
   availableTemplates,
 }: TemplateEditorModalProps) {
   const [draft, setDraft] = useState<TemplateDefinition>({ name: '', description: '', sections: [emptySection()] });
+  const original = useRef(draft);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const editorFocus = useRef<HTMLElement | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [loading, setLoading] = useState(!!editId);
   const [reload, setReload] = useState(0);
   const [error, setError] = useState('');
@@ -48,6 +55,7 @@ export function TemplateEditorModal({
     setError('');
     void getTemplateDefinition(editId).then((definition) => {
       if (disposed) return;
+      original.current = definition;
       setDraft(definition);
       setLoading(false);
     }).catch(() => {
@@ -63,8 +71,16 @@ export function TemplateEditorModal({
     setSections(previous => previous.map((s, idx) => idx === i ? { ...s, ...patch } : s));
   };
 
+  // Compare the complete JSON only on dismissal. Immutable edits keep the
+  // loaded definition intact, including through failed saves and retries.
+  const requestClose = () => {
+    if (saving || confirmDiscard) return;
+    if (loading || JSON.stringify(draft) === JSON.stringify(original.current)) onClose();
+    else setConfirmDiscard(true);
+  };
+
   const save = async () => {
-    if (loading || saving) return;
+    if (loading || saving || confirmDiscard) return;
     if (!name.trim()) return setError('Enter a template name.');
     if (!description.trim()) return setError('Enter a description.');
     if (!sections.length || sections.some(s => !s.title.trim() || !s.instruction.trim())) {
@@ -87,8 +103,23 @@ export function TemplateEditorModal({
   };
 
   return (
-    <Dialog open onOpenChange={(next) => !next && !saving && onClose()}>
-      <DialogContent className="max-w-2xl gap-5" showCloseButton={!saving}>
+    <Dialog open onOpenChange={open => { if (!open) requestClose(); }}>
+      <DialogContent
+        className="max-w-2xl gap-5"
+        showCloseButton={!saving}
+        onFocusCapture={event => {
+          if (event.target !== event.currentTarget) editorFocus.current = event.target;
+        }}
+        onPointerDownOutside={event => {
+          // Radix still requests dismissal. Suppress the mouse press that would
+          // otherwise blur Keep editing just after the confirmation opens.
+          event.detail.originalEvent.preventDefault();
+        }}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          opener.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{editId ? 'Edit summary template' : 'New summary template'}</DialogTitle>
           <DialogDescription>
@@ -108,6 +139,7 @@ export function TemplateEditorModal({
               <div className="space-y-1.5">
                 <label htmlFor="template-name" className="text-xs font-medium text-af-text-2">Template name</label>
                 <Input
+                  ref={nameInput}
                   id="template-name"
                   value={name}
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
@@ -192,14 +224,33 @@ export function TemplateEditorModal({
 
         {error && <p role="alert" className="text-sm text-af-danger">{error}</p>}
         <DialogFooter>
-          <Button variant="ghost" onClick={onClose} disabled={saving}>
-            Cancel
-          </Button>
+          <DialogClose asChild>
+            <Button variant="ghost" disabled={saving}>Cancel</Button>
+          </DialogClose>
           <Button onClick={save} loading={saving} disabled={loading}>
             Save template
           </Button>
         </DialogFooter>
       </DialogContent>
+      {confirmDiscard && (
+        <ConfirmDialog
+          open
+          title="Discard template changes?"
+          description="Your unsaved changes to this template will be lost."
+          cancelLabel="Keep editing"
+          confirmLabel="Discard changes"
+          variant="danger"
+          initialFocus="cancel"
+          onOpenChange={setConfirmDiscard}
+          onConfirm={onClose}
+          onCloseAutoFocus={event => {
+            event.preventDefault();
+            // A removed section can take the last focused control with it.
+            const control = editorFocus.current;
+            (control?.isConnected ? control : nameInput.current)?.focus();
+          }}
+        />
+      )}
     </Dialog>
   );
 }

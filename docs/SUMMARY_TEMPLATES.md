@@ -8,14 +8,28 @@ Choosing a template in the meeting picker changes that meeting view only.
 Selecting the default row resumes following the saved setting. Changing templates
 leaves saved summaries, notes and action items alone.
 
+In either editor, Escape, clicking outside, **Close** and **Cancel** ask before
+discarding unsaved changes. **Keep editing** has initial focus. Pressing Escape
+or clicking outside the confirmation also keeps the draft and any save error.
+**Discard changes** closes only the editor and leaves the saved template alone.
+An unchanged or reverted draft closes directly.
+
 ## Ownership and submission
 
 - `SummaryTemplateSettings.tsx` and `MeetingDetails/TemplateEditorModal.tsx`
   share the IPC client in `frontend/src/lib/summary-templates.ts`. The client
   waits for a pending write across navigation and notifies mounted lists on
   success. `useTemplates.ts` ignores superseded reads, scopes overrides by meeting
-  ID and clears a deleted choice. List and editor load failures offer retry;
-  save failures leave the draft open.
+  ID and clears a deleted choice. List and editor load failures offer retry.
+- `TemplateEditorModal` compares the draft to the blank or loaded definition
+  when Radix requests dismissal. The editor stays mounted during confirmation
+  and while a save is pending. Only a successful save or explicit discard
+  closes a changed draft. Drafts live in memory until the editor unmounts;
+  reloading or exiting the app loses unsaved changes.
+- The editor uses `ConfirmDialog` with `initialFocus="cancel"` and restores
+  focus to the previous control on **Keep editing**. `TemplateList` tracks
+  the button that opened the editor. `MeetingDocument` passes the **Options**
+  button to `onManageTemplates` because the popover closes when the manager opens.
 - `app/meeting-details/page-content.tsx` passes the displayed selection to
   `MeetingDocument` and the explicit override to `useSummaryGeneration.ts`.
   Generate, Regenerate and the post-call auto-summary effect all submit
@@ -67,8 +81,10 @@ manually supplied files.
 
 Run the Bun files in **separate processes** from `frontend/`:
 
-- `tests/settings/summary-templates.test.tsx` exercises the list, editor,
-  confirmation, failure handling, stale reads and navigation during a write.
+- `tests/settings/summary-templates.test.tsx` exercises both lists, new and
+  edited drafts, dismissal and explicit discard, failed and pending saves,
+  stale reads and navigation during a write. It renders portal children
+  inline; verify actual focus and event handling in a browser as well.
 - `tests/hooks/summary-recovery.test.tsx` checks submissions before the picker
   loads, pending writes, navigation, Stop and per-meeting overrides. A rejected
   override must leave an edited summary intact.
@@ -83,6 +99,14 @@ The latter checks the real outgoing system prompt against a loopback HTTP
 server using a synthetic transcript. `summary::service::tests::` covers cache
 reuse and invalidation, including a format-only edit. No model or recording
 is needed.
+
+In Settings and the meeting manager, change a section and press Escape. Check
+that Tab and Shift+Tab stay inside the confirmation, Enter on **Keep editing**
+returns to the editor, and Escape closes only the top layer (including an open
+section format menu). Repeat with the overlay, **Close** and **Cancel** after
+a failed save. Verify retry saves once, and that saving or discarding returns
+focus to **New template** or the corresponding **Edit** button. Closing the
+meeting manager itself should return focus to **Options**.
 
 For a desktop smoke test, create a template with a distinctive section,
 select it as default, rename it, restart, then finish a test recording with

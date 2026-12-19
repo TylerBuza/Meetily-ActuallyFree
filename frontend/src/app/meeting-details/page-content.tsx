@@ -90,7 +90,7 @@ export default function PageContent({
   const { modelConfig, setModelConfig } = useConfig();
   const { people } = useWorkspace();
 
-  const [templateEditorOpen, setTemplateEditorOpen] = useState(false);
+  const [templateManagerOpener, setTemplateManagerOpener] = useState<HTMLButtonElement | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [postCallDoneFor, setPostCallDoneFor] = useState<string | null>(null);
   const [documentWidth, setDocumentWidth] = useState(520);
@@ -555,7 +555,7 @@ export default function PageContent({
             selectedTemplate={templates.selectedTemplate}
             onTemplateSelect={templates.handleTemplateSelection}
             onRetryTemplates={templates.loadError ? templates.refreshTemplates : undefined}
-            onManageTemplates={() => setTemplateEditorOpen(true)}
+            onManageTemplates={setTemplateManagerOpener}
             regenerateRequest={regenerateRequest}
             onRegenerateRequestHandled={() => setRegenerateRequest(null)}
           />
@@ -589,7 +589,13 @@ export default function PageContent({
         onMerge={mergeSpeakers}
         colorIndexOf={colorIndexOf}
       />
-      {templateEditorOpen && <MeetingTemplateManager templates={templates} onClose={() => setTemplateEditorOpen(false)} />}
+      {templateManagerOpener && (
+        <MeetingTemplateManager
+          templates={templates}
+          opener={templateManagerOpener}
+          onClose={() => setTemplateManagerOpener(null)}
+        />
+      )}
       <MeetingExportDialog
         open={exportOpen}
         onOpenChange={setExportOpen}
