@@ -46,6 +46,36 @@ impl NativeCleanup {
     }
 }
 
+/// WASAPI samples the performance counter (QPC) before CPAL invokes us. The
+/// recording clock read after conversion and scheduling is an upper bound on
+/// active time at that callback. The previous bound plus the QPC interval is
+/// another: Windows `Instant` uses QPC too, and pauses only reduce active time.
+/// Use the tighter bound so a late read cannot masquerade as a capture gap.
+///
+/// Keep one mapping per stream. CPAL's `StreamInstant` has no public constructor;
+/// accepting its `duration_since` operation also lets tests replay QPC readings.
+#[cfg(any(windows, test))]
+pub(crate) fn wasapi_callback_time<T>(
+    previous: &mut Option<(T, Duration)>,
+    callback: T,
+    observed: Duration,
+    since: impl FnOnce(&T, &T) -> Option<Duration>,
+) -> Duration {
+    let mapped = previous
+        .as_ref()
+        .and_then(|(stamp, at)| {
+            let elapsed = since(&callback, stamp)?;
+            if elapsed.is_zero() {
+                return None;
+            }
+            at.checked_add(elapsed)
+        })
+        .unwrap_or(observed)
+        .min(observed);
+    *previous = Some((callback, mapped));
+    mapped
+}
+
 /// Convert CPAL's first-sample capture age into a recording-relative block end.
 /// WASAPI packets can wait in the driver before delivery: using callback time
 /// would turn a scheduling stall into a fake gap and then discard the backlog.
@@ -202,6 +232,31 @@ mod tests {
         assert!((second - 12.520).abs() < 1e-9);
         assert_eq!(capture_end_seconds(0.005, 480, 1, 48_000, Some(Duration::from_millis(80))), 0.0);
         assert_eq!(capture_end_seconds(1.0, 480, 1, 48_000, None), 1.0);
+    }
+
+    #[test]
+    fn wasapi_callback_time_uses_the_earliest_bound_and_restarts_on_invalid_intervals() {
+        let mut last = None;
+        let mut map = |stamp: u64, observed_ms| {
+            wasapi_callback_time(&mut last, stamp, Duration::from_millis(observed_ms), |a, b| {
+                a.checked_sub(*b).map(Duration::from_millis)
+            })
+            .as_millis()
+        };
+        // First callback reached the app late. The next read supplies an
+        // earlier bound; the third must not inherit another scheduling delay.
+        assert_eq!(map(4000, 16), 16);
+        assert_eq!(map(4010, 20), 20);
+        assert_eq!(map(4020, 150), 30);
+        assert_eq!(map(4150, 161), 160);
+        // A stalled or regressing QPC must not freeze subsequent timestamps.
+        assert_eq!(map(4150, 170), 170);
+        assert_eq!(map(1000, 180), 180);
+        assert_eq!(map(1010, 300), 190);
+        // Loopback delivered no callbacks through a 15 s recording pause.
+        // Active time advanced 120 ms including the previous scheduling stall.
+        assert_eq!(map(16130, 310), 310);
+        assert_eq!(map(16140, 360), 320);
     }
 
     #[test]
