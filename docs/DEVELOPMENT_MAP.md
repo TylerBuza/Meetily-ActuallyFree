@@ -44,6 +44,11 @@ Windows CPAL mic/system blocks and macOS CPAL mic blocks use bounded workers, wi
 capture timestamps, queued mute state, and stop/drain ordering owned by
 `audio/stream.rs`, `audio/pipeline.rs`, and `audio/recording_manager.rs`.
 CPAL capture age is converted to block-end recording seconds before processing.
+On Windows, each CPAL stream uses WASAPI intervals to bound the callback's
+active recording time. See [Windows track timing and issue #73](WINDOWS_TRACK_TIMING.md)
+for the 20-minute saved-track comparison, 1,209-second replay and
+[opt-in offline counterexamples](WINDOWS_TRACK_TIMING.md#opt-in-offline-counterexamples)
+showing why lag alone cannot distinguish callback delay, upstream loss and clock error.
 The shared mixer uses its full 400 ms missing-source allowance and drains input
 before enforcing further waiting; it no longer pops queued samples off the front.
 Per-instance local logs count inserted silence and discarded late samples.
