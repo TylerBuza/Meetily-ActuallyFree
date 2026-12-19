@@ -111,9 +111,9 @@ left the recorder at `stopping` with only the first save dispatched. The
 350 ms navigation timer had enabled Start while the original Stop still
 owned the provider's guard. `useRecordingStop` now awaits the navigation
 delay after save and recovery marking, clears live state, then releases
-the guard before idle. `RecordingPostProcessingProvider` ignores a replay
-of the most recent unique native folder before writing session metadata.
-Without a folder, only concurrent completions can be deduplicated.
+the guard before idle. `RecordingPostProcessingProvider` ignores replays of
+the last native recording ID before writing session metadata; legacy payloads
+fall back to checking the folder.
 
 The existing completion metrics are snapshotted as scalars. Local counter
 operations run serially outside Stop, with one active and one waiting job
@@ -133,10 +133,12 @@ Stop returned the UI to idle with no SQLite insert. The command registered
 in `src-tauri/src/lib.rs` always returns an empty queue; there is no native
 `transcription-complete` event. `audio/recording_commands.rs` already owns
 the worker wait, then sends `recording-stop-complete` to the main window.
-`useRecordingStop` now uses its `call_api` instruction directly. A save
-still allows 4 s for late WebView events, flushes the buffer and allows
-500 ms for state updates. A no-save/error callback does not insert or
-mark the recovery record saved.
+`useRecordingStop` uses its `call_api` instruction directly. With a recording
+ID and turn count, it reconciles missing events from scoped native history
+within 4 s, then flushes to a synchronous snapshot. Legacy completions still
+allow 4 s for late WebView events. A no-save/error callback does not insert or
+mark the recovery record saved. See [speaker attribution](SPEAKER_ATTRIBUTION.md)
+for the history ownership and recovery contract.
 
 The handoff authorizes saving available text, not a claim of complete
 speech recognition. `RecordingPostProcessingProvider` warns separately on

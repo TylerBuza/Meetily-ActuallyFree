@@ -1,30 +1,17 @@
 //! Transcription worker pool: consumes VAD speech segments and produces
 //! transcript lines, which are emitted to the UI as `transcript-update` events.
 //!
-//! ## Where the input comes from
-//! Segments arrive from `AudioPipeline` and are **mixed** mic+system audio at
-//! 16 kHz. Their `device_type` is a placeholder and carries no speaker
-//! information — see the pipeline module docs.
-//!
-//! ## Speaker labelling
-//! Each segment is labelled before being emitted:
-//!
-//! 1. **Live diarization** (preferred) — `crate::diarization::online` embeds the
-//!    segment and matches it against voices heard so far, yielding
-//!    "Speaker 1/2/3". Active only when the diarization models are installed.
-//! 2. **Capture-source fallback** — reads `device_type`, which for mixed audio
-//!    can only ever produce "You". Retained purely so transcripts still carry
-//!    some label without the models.
-//!
-//! The label travels to the frontend as `TranscriptUpdate.source`, which
-//! `TranscriptContext` maps onto `Transcript.speaker` for rendering. Running the
-//! "Speakers" action on a finished meeting re-runs full offline diarization and
-//! overwrites these live labels with more accurate ones.
+//! The pipeline sends independent 16 kHz mic and system turns. Keep the track
+//! in `capture_source` before ASR consumes the chunk. The older `source` field
+//! carries a display label (including optional profile names), which the user
+//! can change without changing the origin of the words.
 
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
+use crate::audio::capture_source::CaptureSource;
 use crate::database::repositories::vocabulary::VocabularyRepository;
+use crate::diarization::{live_nemotron, online, voice_profiles};
 use crate::diagnostics::{track, LiveEngine, LiveError, LivePhase, LiveWorker, Stage};
 use crate::state::AppState;
 use log::{error, info, warn};
@@ -47,9 +34,15 @@ pub fn reset_speech_detected_flag() {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TranscriptUpdate {
+    #[serde(default)]
+    pub recording_id: String,
     pub text: String,
     pub timestamp: String, // Wall-clock time for reference (e.g., "14:30:05")
     pub source: String,
+    #[serde(default, deserialize_with = "CaptureSource::optional")]
+    pub capture_source: Option<CaptureSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_person_id: Option<String>,
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
     pub is_partial: bool,
@@ -72,13 +65,14 @@ fn should_emit_transcript(transcript: &str, _confidence: Option<f32>) -> bool {
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
-/// Optimized parallel transcription task ensuring ZERO chunk loss
+/// The dispatcher owns the workers and the ID of the take they can publish to.
 pub fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    recording_id: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        info!("🚀 Starting optimized parallel transcription task - guaranteeing zero chunk loss");
+        info!("Starting transcription task");
 
         let vocabulary = match app.try_state::<AppState>() {
             Some(state) => match VocabularyRepository::get_effective(state.db_manager.pool(), None).await {
@@ -120,8 +114,9 @@ pub fn start_transcription_task<R: Runtime>(
 
         info!("📊 Starting {} transcription worker{} (serial mode for ordered emission)", NUM_WORKERS, if NUM_WORKERS == 1 { "" } else { "s" });
 
-        // Spawn worker tasks
-        let mut worker_handles = Vec::new();
+        // A timed-out Stop aborts this dispatcher. Dropping a plain JoinHandle
+        // would detach a worker that could emit old turns into the next take.
+        let mut workers = tokio::task::JoinSet::new();
         for worker_id in 0..NUM_WORKERS {
             let engine_clone = match &transcription_engine {
                 TranscriptionEngine::Whisper(e) => TranscriptionEngine::Whisper(e.clone()),
@@ -129,13 +124,14 @@ pub fn start_transcription_task<R: Runtime>(
                 TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
             };
             let app_clone = app.clone();
+            let recording_id = recording_id.clone();
             let vocabulary_clone = vocabulary.clone();
             let work_receiver_clone = work_receiver.clone();
             let chunks_completed_clone = chunks_completed.clone();
             let input_finished_clone = input_finished.clone();
             let chunks_queued_clone = chunks_queued.clone();
 
-            let worker_handle = tokio::spawn(async move {
+            workers.spawn(async move {
                 let live = LiveWorker::start(match &engine_clone {
                     TranscriptionEngine::Whisper(_) => LiveEngine::Whisper,
                     TranscriptionEngine::Parakeet(_) => LiveEngine::Parakeet,
@@ -206,38 +202,18 @@ pub fn start_transcription_task<R: Runtime>(
                             // diarize into Speaker N when models are available.
                             crate::audio::common::mark_stt_activity();
                             live.enter(LivePhase::SpeakerAssignment);
-                        let nemotron_remote = matches!(chunk.device_type, crate::audio::recording_state::DeviceType::System)
-                            && crate::diarization::live_nemotron::active();
-                        let profile_samples = nemotron_remote.then(|| chunk.data.clone());
-                        let mut chunk_source = match &chunk.device_type {
-                                crate::audio::recording_state::DeviceType::Microphone => {
-                                    // Still feed the online diarizer so it learns the
-                                    // user's voice embedding for later offline refine.
-                                    let _ = crate::diarization::online::assign_speaker(
-                                        &chunk.data,
-                                        true,
-                                    );
-                                    "You".to_string()
-                                }
-                                crate::audio::recording_state::DeviceType::System => {
-                                    match crate::diarization::online::assign_speaker(
-                                        &chunk.data,
-                                        false,
-                                    ) {
-                                        Some(s) if s.is_user => {
-                                            // System path shouldn't be the user; keep a speaker id.
-                                            format!("Speaker {}", s.index + 1)
-                                        }
-                                        Some(s) => s.profile_name.unwrap_or_else(|| format!("Speaker {}", s.index + 1)),
-                                        None => "Guest".to_string(),
-                                    }
-                                }
-                                // Mixed is for disk only — never STT'd.
-                                crate::audio::recording_state::DeviceType::Mixed => {
-                                    chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
-                                    continue;
-                                }
+                            let Some(capture_source) = CaptureSource::from_device(&chunk.device_type) else {
+                                // The playback mix never goes through ASR.
+                                chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
+                                continue;
                             };
+                            let nemotron = live_nemotron::active();
+                            let needs_speaker = if nemotron {
+                                capture_source == CaptureSource::System
+                            } else {
+                                online::is_active()
+                            };
+                            let speaker_samples = needs_speaker.then(|| chunk.data.clone());
 
                             // Transcribe with provider-agnostic approach
                             live.enter(LivePhase::Transcribing);
@@ -254,19 +230,35 @@ pub fn start_transcription_task<R: Runtime>(
                                 Err(TranscriptionError::UnsupportedLanguage(_)) => Err(LiveError::UnsupportedLanguage),
                             });
                             match result {
-                            Ok((transcript, confidence_opt, is_partial)) => {
-                                if nemotron_remote {
-                                    live.enter(LivePhase::SpeakerLookup);
-                                    // Inference runs concurrently with ASR. Wait only for bounded
-                                    // lookahead here, never on the capture or Tokio worker thread.
-                                    chunk_source = tokio::task::spawn_blocking(move || {
-                                        let label = crate::diarization::live_nemotron::label(chunk_timestamp, chunk_duration)?;
-                                        let name = profile_samples.as_deref()
-                                            .and_then(|samples| crate::diarization::voice_profiles::name_live_nemotron_turn(&label, samples));
-                                        Some(name.unwrap_or(label))
-                                    }).await.ok().flatten().unwrap_or_else(|| "Guest".into());
+                                Ok((transcript, confidence_opt, is_partial)) => {
+                                    // One bounded turn at a time on the serial ASR worker.
+                                    // Neither embedding nor waiting for the streaming timeline
+                                    // belongs on the capture thread or a Tokio runtime thread.
+                                    let speaker = if let Some(samples) = speaker_samples.filter(|_| !transcript.trim().is_empty()) {
+                                        live.enter(LivePhase::SpeakerLookup);
+                                        tokio::task::spawn_blocking(move || {
+                                            if !nemotron {
+                                                return online::assign_speaker(&samples, capture_source);
+                                            }
+                                            let channel = live_nemotron::channel(chunk_timestamp, chunk_duration)?;
+                                            Some(online::LiveSpeaker {
+                                                index: channel.index,
+                                                is_user: false,
+                                                profile: if channel.clear {
+                                                    voice_profiles::match_live_nemotron_turn(&samples)
+                                                } else {
+                                                    None
+                                                },
+                                            })
+                                        }).await.unwrap_or_else(|error| {
+                                            warn!("Live speaker lookup failed: {error}");
+                                            None
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let (source, matched_person_id) = online::display_fields(capture_source, speaker);
                                     live.enter(LivePhase::HandlingResult);
-                                }
                                     let confidence_str = match confidence_opt {
                                         Some(c) => format!("{:.2}", c),
                                         None => "N/A".to_string(),
@@ -302,19 +294,14 @@ pub fn start_transcription_task<R: Runtime>(
                                         let audio_start_time = chunk_timestamp; // Already in seconds from recording start
                                         let audio_end_time = chunk_timestamp + chunk_duration;
 
-                                        // Save structured transcript segment to recording manager (only final results)
-                                        // Save ALL segments (partial and final) to ensure complete JSON
-                                        // Create structured segment with full timestamp data
-                                        // NOTE: This is now handled via the transcript-update event emission below
-                                        // The recording_commands module listens to these events and saves them
-                                        // This decouples the transcription worker from direct RECORDING_MANAGER access
-
-                                        // Emit transcript update with NEW recording-relative timestamps
-
+                                        // The same event feeds native history and the WebView.
                                         let update = TranscriptUpdate {
+                                            recording_id: recording_id.clone(),
                                             text: transcript,
                                             timestamp: format_current_timestamp(), // Wall-clock for reference
-                                            source: chunk_source.clone(),
+                                            source,
+                                            capture_source: Some(capture_source),
+                                            matched_person_id,
                                             sequence_id,
                                             chunk_start_time: chunk_timestamp, // Legacy compatibility
                                             is_partial,
@@ -423,8 +410,6 @@ pub fn start_transcription_task<R: Runtime>(
                 live.enter(LivePhase::Finished);
                 info!("👷 Worker {} completed", worker_id);
             });
-
-            worker_handles.push(worker_handle);
         }
 
         // Main dispatcher: receive chunks and distribute to workers
@@ -457,11 +442,9 @@ pub fn start_transcription_task<R: Runtime>(
         }));
 
         // Wait for all workers to complete
-        for (worker_id, handle) in worker_handles.into_iter().enumerate() {
-            if let Err(e) = handle.await {
-                error!("❌ Worker {} panicked: {:?}", worker_id, e);
-            } else {
-                info!("✅ Worker {} completed successfully", worker_id);
+        while let Some(result) = workers.join_next().await {
+            if let Err(error) = result {
+                error!("Transcription worker failed: {error}");
             }
         }
 

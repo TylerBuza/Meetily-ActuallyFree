@@ -9,6 +9,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { TranscriptUpdate, Transcript } from '@/types';
 
+type RecordingHistoryTurn = Pick<Transcript, 'id' | 'speaker'> &
+  Pick<TranscriptUpdate, 'sequence_id' | 'text' | 'confidence' | 'audio_start_time' |
+    'audio_end_time' | 'duration' | 'capture_source' | 'matched_person_id'> &
+  { display_time: string };
+
 export interface TranscriptionStatus {
   chunks_in_queue: number;
   is_processing: boolean;
@@ -32,10 +37,10 @@ export interface ModelDownloadCompletePayload {
 export class TranscriptService {
   /**
    * Get transcript history from backend (for reload sync)
-   * @returns Promise<Transcript[]>
+   * Native history uses display_time in place of timestamp.
    */
-  async getTranscriptHistory(): Promise<Transcript[]> {
-    return invoke<Transcript[]>('get_transcript_history');
+  async getTranscriptHistory(recordingId?: string): Promise<RecordingHistoryTurn[]> {
+    return invoke<RecordingHistoryTurn[]>('get_transcript_history', { recordingId });
   }
 
   /**

@@ -244,26 +244,35 @@ pub(crate) fn create_transcript_segments(
     transcripts
         .iter()
         .map(|(text, start_ms, end_ms)| {
-            let start_seconds = start_ms / 1000.0;
-            let end_seconds = end_ms / 1000.0;
-            let duration = end_seconds - start_seconds;
-
-            Ok(TranscriptSegment {
-                id: format!("transcript-{}", Uuid::new_v4()),
-                text: text.trim().to_string(),
-                timestamp: crate::database::repositories::transcript::timestamp_from_offset(
-                    recording_started_at,
-                    start_seconds,
-                )?,
-                audio_start_time: Some(start_seconds),
-                audio_end_time: Some(end_seconds),
-                duration: Some(duration),
-                // Import/retranscribe path: no live capture, so no speaker
-                // hint exists; offline diarization can label these later.
-                speaker: None,
-            })
+            create_transcript_segment(text, *start_ms, *end_ms, recording_started_at, None)
         })
         .collect()
+}
+
+pub(crate) fn create_transcript_segment(
+    text: &str,
+    start_ms: f64,
+    end_ms: f64,
+    recording_started_at: DateTime<Utc>,
+    capture_source: Option<super::capture_source::CaptureSource>,
+) -> Result<TranscriptSegment> {
+    let start_seconds = start_ms / 1000.0;
+    let end_seconds = end_ms / 1000.0;
+    Ok(TranscriptSegment {
+        id: format!("transcript-{}", Uuid::new_v4()),
+        text: text.trim().to_string(),
+        timestamp: crate::database::repositories::transcript::timestamp_from_offset(
+            recording_started_at,
+            start_seconds,
+        )?,
+        audio_start_time: Some(start_seconds),
+        audio_end_time: Some(end_seconds),
+        duration: Some(end_seconds - start_seconds),
+        speaker: capture_source.map(|source| source.default_label().to_string()),
+        capture_source,
+        speaker_edited: false,
+        matched_person_id: None,
+    })
 }
 
 /// Write transcripts.json to a meeting folder (atomic write with temp file)
@@ -284,6 +293,8 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
                 "audio_end_time": s.audio_end_time,
                 "duration": s.duration,
                 "speaker": s.speaker,
+                "capture_source": s.capture_source,
+                "speaker_edited": s.speaker_edited,
                 "sequence_id": i
             })
         }).collect::<Vec<_>>()
@@ -470,6 +481,9 @@ mod tests {
             audio_end_time: Some(18.88),
             duration: Some(3.91),
             speaker: Some("You".to_string()),
+            capture_source: Some(crate::audio::capture_source::CaptureSource::Mic),
+            speaker_edited: false,
+            matched_person_id: None,
         }];
 
         write_transcripts_json(dir.path(), &segments).unwrap();
@@ -479,5 +493,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(json["segments"][0]["speaker"], "You");
+        assert_eq!(json["segments"][0]["capture_source"], "mic");
+        assert_eq!(json["segments"][0]["speaker_edited"], false);
     }
 }

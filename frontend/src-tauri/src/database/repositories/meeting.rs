@@ -7,6 +7,23 @@ use tracing::{error, info};
 
 pub struct MeetingsRepository;
 
+// Full and paginated reads must expose the same provenance and edit state.
+impl From<Transcript> for MeetingTranscript {
+    fn from(row: Transcript) -> Self {
+        Self {
+            id: row.id,
+            text: row.transcript,
+            timestamp: row.timestamp,
+            audio_start_time: row.audio_start_time,
+            audio_end_time: row.audio_end_time,
+            duration: row.duration,
+            speaker: row.speaker,
+            capture_source: row.capture_source,
+            speaker_edited: row.speaker_edited,
+        }
+    }
+}
+
 #[derive(sqlx::FromRow)]
 pub struct DeletedMeeting {
     pub summary_process_id: Option<String>,
@@ -73,7 +90,9 @@ impl MeetingsRepository {
         if let Some(meeting) = meeting {
             // Get all transcripts for this meeting
             let transcripts =
-                sqlx::query_as::<_, Transcript>("SELECT * FROM transcripts WHERE meeting_id = ?")
+                sqlx::query_as::<_, Transcript>(
+                    "SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time, rowid",
+                )
                     .bind(meeting_id)
                     .fetch_all(&mut *transaction)
                     .await?;
@@ -83,15 +102,7 @@ impl MeetingsRepository {
             // Convert Transcript to MeetingTranscript
             let meeting_transcripts = transcripts
                 .into_iter()
-                .map(|t| MeetingTranscript {
-                    id: t.id,
-                    text: t.transcript,
-                    timestamp: t.timestamp,
-                    audio_start_time: t.audio_start_time,
-                    audio_end_time: t.audio_end_time,
-                    duration: t.duration,
-                    speaker: t.speaker,
-                })
+                .map(MeetingTranscript::from)
                 .collect::<Vec<_>>();
 
             Ok(Some(MeetingDetails {
@@ -335,7 +346,9 @@ mod tests {
                 audio_start_time REAL,
                 audio_end_time REAL,
                 duration REAL,
-                speaker TEXT
+                speaker TEXT,
+                capture_source TEXT,
+                speaker_edited INTEGER NOT NULL DEFAULT 0
             )",
         )
         .execute(&pool)

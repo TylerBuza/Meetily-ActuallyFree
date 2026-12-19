@@ -32,6 +32,9 @@ pub enum ReconnectResult {
 
 /// Simplified recording manager that coordinates all audio components
 pub struct RecordingManager {
+    /// Identifies this capture across WebView reloads. The saved SQLite
+    /// meeting gets its own ID when Stop commits the transcript.
+    pub(super) recording_id: String,
     state: Arc<RecordingState>,
     stream_manager: AudioStreamManager,
     pipeline_manager: AudioPipelineManager,
@@ -56,6 +59,7 @@ impl RecordingManager {
         let (device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
 
         Self {
+            recording_id: format!("meeting-{}", uuid::Uuid::new_v4()),
             state,
             stream_manager,
             pipeline_manager,

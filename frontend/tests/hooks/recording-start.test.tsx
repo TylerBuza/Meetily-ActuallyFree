@@ -13,6 +13,9 @@ const changes: string[] = [];
 const error = mock(noop);
 const message = mock(noop);
 const discard = mock(async (_folderPath: string) => {});
+const discardRecording = mock((_id?: string) => {});
+const reconcile = mock(async (_completion: unknown) => {});
+const canCompleteRecording = (id: string) => id !== 'wrong-take';
 const flush = mock(noop);
 const markedSaved = mock(noop);
 const statusRead = mock(async () => { throw new Error('fixture status IPC rejected'); });
@@ -161,6 +164,7 @@ mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedDev
 mock.module('@/services/configService', () => ({ configService: { getTranscriptConfig: async () => null } }));
 mock.module('@/contexts/TranscriptContext', () => ({ useTranscripts: () => ({
   clearTranscripts: noop, setMeetingTitle: noop, transcriptsRef, flushBuffer: flush, markMeetingAsSaved: markedSaved,
+  discardRecording, reconcileStoppedRecording: reconcile, canCompleteRecording,
 }) }));
 mock.module('@/lib/live-session', () => ({
   automaticTitle: (_at: Date, group: string | undefined) => group || 'fixture', beginLiveSession: noop, endLiveSession: noop,
@@ -286,6 +290,8 @@ beforeEach(() => {
   completed.mockClear();
   pageView.mockClear();
   discard.mockClear();
+  discardRecording.mockClear();
+  reconcile.mockClear();
   failStart = false;
   rejectModel = false;
   dropStartEvent = false;
@@ -342,6 +348,57 @@ test('a short discard returns to the dashboard and allows same-page tray retry',
   await trayStart();
   expect({ dashboard, attempts: starts.length }).toEqual({ dashboard: true, attempts: 2 });
   expect(state.isRecording).toBe(true);
+});
+
+test('Stop reconciles the exact native take before its SQLite snapshot, including after missed Start', async () => {
+  await mount();
+  dropStartEvent = true;
+  await click('Start recording');
+  await click('Mute microphone');
+  await act(async () => emit('recording-started', {
+    recording_id: 'one', is_microphone_muted: false, is_system_audio_muted: false,
+  }));
+  expect(state.recordingId).toBe('one');
+  expect(state.isMicrophoneMuted).toBe(true);
+  await act(async () => emit('recording-stop-complete', {
+    call_api: true, recording_id: 'wrong-take', folder_path: 'other', transcript_count: 0,
+  }));
+  expect(session.has('last_recording_folder_path')).toBe(false);
+  expect(discardRecording).not.toHaveBeenCalled();
+  expect(session.has('recording_started_at')).toBe(true);
+  setSystemTime(Date.now() + 20_000);
+  const completion = { recording_id: 'one', call_api: true, transcript_count: 1 };
+  reconcile.mockImplementationOnce(async () => {
+    await Promise.resolve();
+    transcriptsRef.current.push({ text: 'from native history', audio_start_time: 0, audio_end_time: 2 });
+  });
+  await drainStop(() => {
+    emit('recording-stopped', completion);
+    emit('recording-stop-complete', completion);
+  });
+  expect(reconcile).toHaveBeenCalledWith(completion);
+  expect(markedSaved).toHaveBeenCalledWith('one');
+  expect(savedText).toEqual([['from native history']]);
+  expect(state.recordingId).toBeNull();
+  await act(async () => {
+    emit('recording-started', { recording_id: 'one' });
+    emit('recording-stopped', completion);
+    emit('recording-stop-complete', completion);
+  });
+  expect(state.canStart).toBe(true);
+  expect(reconcile).toHaveBeenCalledTimes(1);
+  await click('Start recording');
+  await act(async () => emit('recording-started', { recording_id: 'two' }));
+  await act(async () => emit('recording-stopped', { recording_id: 'one' }));
+  expect(state.recordingId).toBe('two');
+  expect(state.isRecording).toBe(true);
+  setSystemTime(Date.now() + 1000);
+  await drainStop(() => {
+    emit('recording-stopped', { recording_id: 'two' });
+    emit('recording-stop-complete', { ...completion, recording_id: 'two' });
+  });
+  expect(discardRecording).toHaveBeenCalledWith('two');
+  expect(savedText).toHaveLength(1);
 });
 
 test('cleanup of a discarded take cannot swallow a fast retry and its Stop', async () => {

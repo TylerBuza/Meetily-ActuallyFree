@@ -25,6 +25,7 @@ import { useRecordingClock } from '@/components/recording/RecordingPill';
 import { LivePanel, type LivePanelTab } from '@/components/recording/LivePanel';
 import { automaticTitle, onLiveSessionChange, readLiveTitle, writeLiveTitle, type LiveTitle } from '@/lib/live-session';
 import { formatClock } from '@/lib/dates';
+import { convertTranscriptsToSegments } from '@/lib/transcript-turns';
 import type { LiveLine } from '@/lib/live-context';
 import { speakerKey, replaceSpeakerComponent } from '@/utils/speakerUtils';
 
@@ -148,18 +149,7 @@ export function LiveSession({
     setMeetingTitle(next);
   };
 
-  const segments = useMemo(
-    () =>
-      transcripts.map((t) => ({
-        id: t.id,
-        timestamp: t.audio_start_time ?? 0,
-        endTime: t.audio_end_time,
-        text: t.text,
-        confidence: t.confidence,
-        speaker: t.speaker,
-      })),
-    [transcripts],
-  );
+  const segments = useMemo(() => convertTranscriptsToSegments(transcripts), [transcripts]);
   const lines = useMemo<LiveLine[]>(
     () => transcripts.map((t) => ({ id: t.id, time: t.audio_start_time ?? 0, speaker: t.speaker, text: t.text })),
     [transcripts],

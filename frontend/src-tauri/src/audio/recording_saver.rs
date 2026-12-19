@@ -8,6 +8,8 @@ use serde::{Serialize, Deserialize};
 use std::path::PathBuf;
 
 use super::recording_state::AudioChunk;
+use super::capture_source::CaptureSource;
+use super::transcription::TranscriptUpdate;
 use super::audio_processing::create_meeting_folder;
 use super::incremental_saver::IncrementalAudioSaver;
 
@@ -22,11 +24,31 @@ pub struct TranscriptSegment {
     pub display_time: String,   // Formatted time for display like "[02:15]"
     pub confidence: f32,
     pub sequence_id: u64,
-    /// Live speaker label ("You" / "Guest" / "Speaker N"). Must ride along from
-    /// the transcript-update event into transcripts.json — the post-call UI and
-    /// offline diarize both depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    #[serde(default, deserialize_with = "CaptureSource::optional", skip_serializing_if = "Option::is_none")]
+    pub capture_source: Option<CaptureSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_person_id: Option<String>,
+}
+
+// Both recording start commands retain the same event for history and disk.
+impl From<TranscriptUpdate> for TranscriptSegment {
+    fn from(update: TranscriptUpdate) -> Self {
+        Self {
+            id: format!("seg_{}", update.sequence_id),
+            text: update.text,
+            audio_start_time: update.audio_start_time,
+            audio_end_time: update.audio_end_time,
+            duration: update.duration,
+            display_time: update.timestamp,
+            confidence: update.confidence,
+            sequence_id: update.sequence_id,
+            speaker: (!update.source.trim().is_empty()).then_some(update.source),
+            capture_source: update.capture_source,
+            matched_person_id: update.matched_person_id,
+        }
+    }
 }
 
 /// Meeting metadata structure
@@ -174,6 +196,8 @@ impl RecordingSaver {
             confidence: 1.0,
             sequence_id: 0,
             speaker: None,
+            capture_source: None,
+            matched_person_id: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -328,7 +352,7 @@ impl RecordingSaver {
         use std::io::Write;
 
         // Clone segments to avoid holding lock during I/O
-        let segments_clone = if let Ok(segments) = self.transcript_segments.lock() {
+        let mut segments_clone = if let Ok(segments) = self.transcript_segments.lock() {
             segments.clone()
         } else {
             error!("Failed to lock transcript segments for writing");
@@ -338,6 +362,12 @@ impl RecordingSaver {
         info!("Writing {} transcript segments to JSON", segments_clone.len());
 
         let transcript_path = folder.join("transcripts.json");
+
+        // Only live history and recovery need the acoustic match to verify
+        // the link at save. Keep local contact IDs out of the shared file.
+        for segment in &mut segments_clone {
+            segment.matched_person_id = None;
+        }
 
         // Create JSON structure
         let json = serde_json::json!({
@@ -446,9 +476,9 @@ impl RecordingSaver {
         if let Err(e) = app.emit("recording-saved", &save_event) {
             warn!("Failed to emit recording-saved event: {}", e);
         }
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            segments.clear();
-        }
+        // Release this saver's reference without clearing the shared history
+        // that the main window can still need for the final SQLite save.
+        self.transcript_segments = Default::default();
         Ok(Some(final_audio_path.to_string_lossy().to_string()))
     }
 
@@ -574,6 +604,8 @@ mod tests {
             confidence: 0.9,
             sequence_id: 1,
             speaker: Some("You".to_string()),
+            capture_source: Some(CaptureSource::Mic),
+            matched_person_id: None,
         }
     }
 
@@ -625,6 +657,7 @@ mod tests {
             sequence_id: 2,
             id: "seg_2".into(),
             speaker: Some("Speaker 1".into()),
+            capture_source: Some(CaptureSource::System),
             audio_start_time: 2.75,
             audio_end_time: 3.75,
             ..segment("late")
@@ -740,11 +773,26 @@ mod tests {
         saver.set_meeting_name(Some("Text only".to_string()));
         drop(saver.start_accumulation(false).unwrap());
         let folder = saver.get_meeting_folder().unwrap().clone();
+        let mut remote = TranscriptSegment {
+            id: "seg_0".into(),
+            sequence_id: 0,
+            speaker: Some("Mae".into()),
+            capture_source: Some(CaptureSource::System),
+            matched_person_id: Some("local-contact".into()),
+            ..segment("early")
+        };
+        saver.add_transcript_segment(remote.clone());
+        let history = saver.get_transcript_segments();
+        assert_eq!(history[0].matched_person_id.as_deref(), Some("local-contact"));
+        remote.matched_person_id = None;
+        let incremental: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("transcripts.json")).unwrap()).unwrap();
+        assert_eq!(incremental["segments"][0], serde_json::json!(remote));
         RecordingSaver::upsert_transcript_segment(&saver.transcript_segments_handle(), segment("final"));
         assert!(saver.persist_stop(Some(2.0)).await.unwrap().is_none());
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(folder.join("transcripts.json")).unwrap()).unwrap();
-        assert_eq!(saved["segments"], serde_json::json!([segment("final")]));
+        assert_eq!(saved["segments"], serde_json::json!([remote, segment("final")]));
         assert!(!folder.join(".checkpoints").exists());
     }
 

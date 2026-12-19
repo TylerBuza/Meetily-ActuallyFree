@@ -11,10 +11,8 @@
  * is highlighted (and followed if asked), timestamps seek the audio, speaker
  * names open a person card, and a search hit can be flashed into view.
  *
- * ⚠️ Speaker labels only appear if every converter copies `speaker`:
- *   1. `app/_components/TranscriptPanel.tsx`            (live)
- *   2. `components/MeetingDetails/TranscriptPanel.tsx`  (non-paginated)
- *   3. `hooks/usePaginatedTranscripts.ts`               (paginated)
+ * `lib/transcript-turns` keeps speaker and capture track together when
+ * projecting transcript lines into display turns.
  */
 
 import { memo, startTransition, useEffect, useMemo, useReducer, useRef } from 'react';
@@ -28,6 +26,7 @@ import { TranscriptSegmentData } from '@/types';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
 import { cleanTranscriptText } from '@/lib/labs';
+import { mergeTurns, type Turn } from '@/lib/transcript-turns';
 import { displaySpeaker, isUserSpeaker, speakerColor, speakerColorIndexMap, speakerColorValue, speakerDot, speakerKey } from '@/utils/speakerUtils';
 
 /**
@@ -82,10 +81,6 @@ export interface VirtualizedTranscriptViewProps {
 
 const VIRTUALIZATION_THRESHOLD = 10;
 
-interface Turn extends TranscriptSegmentData {
-  memberIds: string[];
-}
-
 function clock(seconds: number | undefined): string {
   if (seconds === undefined || !Number.isFinite(seconds)) return '--:--';
   const total = Math.max(0, Math.floor(seconds));
@@ -104,25 +99,6 @@ function cleanFillers(text: string): string {
 function shownText(text: string, mode: TranscriptTextMode): string {
   if (mode === 'verbatim') return text;
   return mode === 'clean' ? cleanTranscriptText(text) : cleanFillers(text);
-}
-
-/** One turn per speaker run, joining fragments less than 2.5s apart. */
-function mergeTurns(segments: TranscriptSegmentData[], maxGapSecs = 2.5): Turn[] {
-  const out: Turn[] = [];
-  for (const segment of segments) {
-    const last = out[out.length - 1];
-    const lastEnd = last?.endTime ?? last?.timestamp ?? 0;
-    const gap = segment.timestamp - lastEnd;
-    if (last && speakerKey(last.speaker) === speakerKey(segment.speaker) && gap >= 0 && gap <= maxGapSecs) {
-      last.text = `${last.text.trim()} ${segment.text.trim()}`.replace(/\s+/g, ' ').trim();
-      last.endTime = segment.endTime ?? segment.timestamp;
-      last.memberIds.push(segment.id);
-      if (segment.confidence != null) last.confidence = Math.min(last.confidence ?? 1, segment.confidence);
-    } else {
-      out.push({ ...segment, memberIds: [segment.id] });
-    }
-  }
-  return out;
 }
 
 function activeTurnIndex(turns: Turn[], time: number | null | undefined): number {

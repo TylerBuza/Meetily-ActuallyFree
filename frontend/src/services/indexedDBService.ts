@@ -4,9 +4,11 @@
  * to enable recovery after app crashes or unexpected closures.
  */
 
+import type { CaptureSource, TranscriptUpdate } from '@/types';
+
 // Database schema interfaces
 export interface MeetingMetadata {
-  meetingId: string;          // Primary key: "meeting-{timestamp}"
+  meetingId: string;          // Recovery key for this recording
   title: string;              // Meeting title
   startTime: number;          // Unix timestamp (ms)
   lastUpdated: number;        // Unix timestamp (ms)
@@ -21,7 +23,12 @@ export interface StoredTranscript {
   text: string;               // Transcript text
   timestamp: string;          // ISO 8601 timestamp
   confidence: number;         // Whisper confidence score
-  sequenceId: number;         // Sequence number for ordering
+  sequenceId?: number;        // Older recovery records
+  sequence_id?: number;       // Native event ID, also the key for per-line edits
+  capture_source?: CaptureSource;
+  matched_person_id?: string;
+  source?: string;
+  speaker?: string;
   storedAt: number;           // Unix timestamp when saved
   audio_start_time?: number;  // Recording-relative start time in seconds
   audio_end_time?: number;    // Recording-relative end time in seconds
@@ -94,10 +101,17 @@ class IndexedDBService {
 
   // Meeting operations
 
-  /**
-   * Save or update meeting metadata
-   */
-  async saveMeetingMetadata(metadata: MeetingMetadata): Promise<void> {
+  saveMeetingMetadata(metadata: MeetingMetadata): Promise<void> {
+    return this.registerMeeting(metadata.meetingId, metadata.folderPath, metadata);
+  }
+
+  attachRecordingFolder(meetingId: string, folder: string): Promise<void> {
+    return this.registerMeeting(meetingId, folder);
+  }
+
+  // A WebView reload reattaches to the native ID. Preserve the original
+  // clock, count and saved flag. A late Stop may only fill a missing path.
+  private async registerMeeting(meetingId: string, folder?: string, initial?: MeetingMetadata): Promise<void> {
     try {
       if (!this.db) await this.init();
 
@@ -105,9 +119,17 @@ class IndexedDBService {
       const store = transaction.objectStore('meetings');
 
       await new Promise<void>((resolve, reject) => {
-        const request = store.put(metadata);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error);
+        const request = store.get(meetingId);
+        request.onsuccess = () => {
+          const existing: MeetingMetadata | undefined = request.result;
+          if (!existing) {
+            if (initial) store.add(initial);
+          } else if (folder && !existing.savedToSQLite && !existing.folderPath) {
+            store.put({ ...existing, folderPath: folder });
+          }
+        };
       });
     } catch (error) {
       console.warn('Failed to save meeting metadata to IndexedDB:', error);
@@ -224,49 +246,56 @@ class IndexedDBService {
 
   // Transcript operations
 
-  /**
-   * Save a transcript segment
-   */
-  async saveTranscript(meetingId: string, transcript: any): Promise<void> {
+  saveTranscript(meetingId: string, update: TranscriptUpdate): Promise<void> {
+    return this.storeUpdates(meetingId, [update], false);
+  }
+
+  /** A WebView reload can miss events between unmount and resubscription.
+   * Reconcile just once on history sync, keeping incremental writes O(1). */
+  saveMissingHistory(meetingId: string, history: TranscriptUpdate[]): Promise<void> {
+    return this.storeUpdates(meetingId, history, true);
+  }
+
+  private async storeUpdates(meetingId: string, updates: TranscriptUpdate[], reconcile: boolean): Promise<void> {
+    if (!updates.length) return;
     try {
       if (!this.db) await this.init();
-
-      const storedTranscript: StoredTranscript = {
-        ...transcript,
-        meetingId,
-        storedAt: Date.now()
-      };
-
-      const transaction = this.db!.transaction(['transcripts', 'meetings'], 'readwrite');
-      const transcriptsStore = transaction.objectStore('transcripts');
-      const meetingsStore = transaction.objectStore('meetings');
-
-      // Save transcript
+      // Serialize the history check and count update with live writes and
+      // markMeetingSaved. Never reopen a saved or discarded recording.
+      const tx = this.db!.transaction(['transcripts', 'meetings'], 'readwrite');
+      const turns = tx.objectStore('transcripts');
+      const meetings = tx.objectStore('meetings');
       await new Promise<void>((resolve, reject) => {
-        const request = transcriptsStore.add(storedTranscript);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        const request = meetings.get(meetingId);
+        request.onsuccess = () => {
+          const meeting: MeetingMetadata | undefined = request.result;
+          if (!meeting || meeting.savedToSQLite) return;
+          const insert = (existing?: StoredTranscript[]) => {
+            const seen = new Set(existing?.map(t => t.sequence_id ?? t.sequenceId));
+            const storedAt = Date.now();
+            let added = 0;
+            for (const update of updates) {
+              if (update.recording_id && update.recording_id !== meetingId) continue;
+              if (seen.has(update.sequence_id)) continue;
+              seen.add(update.sequence_id);
+              turns.add({ ...update, meetingId, storedAt });
+              added++;
+            }
+            if (added) {
+              meeting.lastUpdated = storedAt;
+              meeting.transcriptCount = (existing?.length ?? meeting.transcriptCount) + added;
+              meetings.put(meeting);
+            }
+          };
+          if (!reconcile) return insert();
+          const lookup = turns.index('meetingId').getAll(meetingId);
+          lookup.onsuccess = () => insert(lookup.result);
+        };
       });
-
-      // Update meeting metadata
-      const meeting = await new Promise<MeetingMetadata | null>((resolve, reject) => {
-        const request = meetingsStore.get(meetingId);
-        request.onsuccess = () => resolve(request.result || null);
-        request.onerror = () => reject(request.error);
-      });
-
-      if (meeting) {
-        meeting.lastUpdated = Date.now();
-        meeting.transcriptCount += 1;
-        await new Promise<void>((resolve, reject) => {
-          const request = meetingsStore.put(meeting);
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(request.error);
-        });
-      }
     } catch (error) {
       console.warn('Failed to save transcript to IndexedDB:', error);
-      // Fail silently - don't interrupt recording
     }
   }
 
@@ -285,8 +314,7 @@ class IndexedDBService {
         const request = index.getAll(meetingId);
         request.onsuccess = () => {
           const transcripts = request.result as StoredTranscript[];
-          // Sort by sequence ID
-          transcripts.sort((a, b) => a.sequenceId - b.sequenceId);
+          transcripts.sort((a, b) => (a.sequence_id ?? a.sequenceId ?? 0) - (b.sequence_id ?? b.sequenceId ?? 0));
           resolve(transcripts);
         };
         request.onerror = () => reject(request.error);

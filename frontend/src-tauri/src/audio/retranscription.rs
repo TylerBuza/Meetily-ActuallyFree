@@ -2,10 +2,12 @@
 
 use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_thresholds_and_progress;
-use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
-use super::constants::AUDIO_EXTENSIONS;
+use super::capture_source::{CaptureSource, RecordingAudio};
+use super::common::{create_transcript_segment, split_segment_at_silence, write_transcripts_json};
+use crate::api::TranscriptSegment;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::database::models::DateTimeUtc;
+use crate::database::repositories::transcript::{insert_segment, speaker_turns, SpeakerTurn, TurnSpan};
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
@@ -154,107 +156,198 @@ async fn start_retranscription<R: Runtime>(
     result
 }
 
-/// Find audio file in meeting folder
-/// Tries common names first, then scans for any file with an audio extension
-fn find_audio_file(folder: &Path) -> Result<PathBuf> {
-    let candidates = [
-        "audio.mp4", "audio.m4a", "audio.wav", "audio.mp3",
-        "audio.flac", "audio.ogg", "recording.mp4",
-        "audio.mkv", "audio.webm", "audio.wma",
-    ];
-
-    for name in candidates {
-        let path = folder.join(name);
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-
-    // Fallback: scan folder for any file with an audio extension
-    if let Ok(entries) = std::fs::read_dir(folder) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(ext) = path.extension() {
-                let ext = ext.to_string_lossy().to_lowercase();
-                if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-                    return Ok(path);
-                }
-            }
-        }
-    }
-
-    Err(anyhow!("No audio file found in: {}", folder.display()))
-}
-
 struct RetranscriptionSource {
     path: PathBuf,
     label: &'static str,
-    speaker_hint: Option<&'static str>,
+    capture_source: Option<CaptureSource>,
     positive_threshold: f32,
     negative_threshold: f32,
 }
 
-fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<RetranscriptionSource> {
-    let mic_path = folder.join("mic.mp4");
-    let system_path = folder.join("system.mp4");
-    let mut sources = Vec::new();
-
-    if mic_path.is_file() && system_path.is_file() {
-        sources.push(RetranscriptionSource {
-            path: mic_path,
-            label: "microphone",
-            speaker_hint: Some("You"),
-            positive_threshold: 0.20,
-            negative_threshold: 0.10,
-        });
-        sources.push(RetranscriptionSource {
-            path: system_path,
-            label: "system audio",
-            speaker_hint: Some("Guest"),
-            positive_threshold: 0.50,
-            negative_threshold: 0.35,
-        });
-    }
-    if sources.is_empty() {
-        sources.push(RetranscriptionSource {
-            path: fallback.to_path_buf(),
+fn retranscription_sources(recording: RecordingAudio) -> Vec<RetranscriptionSource> {
+    match recording {
+        RecordingAudio::Separate { mic, system, .. } => vec![
+            RetranscriptionSource {
+                path: mic,
+                label: "microphone",
+                capture_source: Some(CaptureSource::Mic),
+                positive_threshold: 0.20,
+                negative_threshold: 0.10,
+            },
+            RetranscriptionSource {
+                path: system,
+                label: "system audio",
+                capture_source: Some(CaptureSource::System),
+                positive_threshold: 0.50,
+                negative_threshold: 0.35,
+            },
+        ],
+        RecordingAudio::Mixed(path) => vec![RetranscriptionSource {
+            path,
             label: "mixed audio",
-            speaker_hint: None,
+            capture_source: None,
             positive_threshold: 0.50,
             negative_threshold: 0.35,
-        });
+        }],
     }
-
-    sources
 }
 
-fn is_manual_speaker_label(label: &str) -> bool {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let is_generated = trimmed.split(" + ").all(|part| {
-        let p = part.trim();
-        p.eq_ignore_ascii_case("guest")
-            || p.eq_ignore_ascii_case("you")
-            || p.eq_ignore_ascii_case("unknown")
-            || (p.to_ascii_lowercase().starts_with("speaker ")
-                && p[8..].trim().chars().all(|c| c.is_ascii_digit()))
-    });
-    !is_generated
+// Keep each accepted ASR result with its VAD boundaries and track through
+// filtering and splitting. A skipped chunk must never shift later labels.
+struct AcceptedTurn {
+    text: String,
+    start_ms: f64,
+    end_ms: f64,
+    capture_source: Option<CaptureSource>,
+}
+
+/// The dialog may have been opened on a different meeting. Check the folder
+/// here, after waiting for any earlier batch job and before reading audio.
+async fn recording_for_meeting(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    folder: &Path,
+) -> Result<RecordingAudio> {
+    let saved: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+        .bind(meeting_id)
+        .fetch_one(pool)
+        .await?;
+    anyhow::ensure!(
+        !folder.as_os_str().is_empty() && saved.as_deref().map(Path::new) == Some(folder),
+        "The selected recording folder does not belong to this meeting"
+    );
+    let folder = folder.to_owned();
+    tokio::task::spawn_blocking(move || RecordingAudio::in_folder(&folder)).await?
 }
 
 fn create_source_labeled_segments(
-    transcripts: &[(String, f64, f64)],
-    speaker_hints: &[Option<&str>],
+    transcripts: &[AcceptedTurn],
     recording_started_at: DateTime<Utc>,
-) -> Result<Vec<crate::api::TranscriptSegment>> {
-    debug_assert_eq!(transcripts.len(), speaker_hints.len());
-    let mut segments = create_transcript_segments(transcripts, recording_started_at)?;
-    for (segment, speaker_hint) in segments.iter_mut().zip(speaker_hints) {
-        segment.speaker = speaker_hint.map(str::to_string);
+) -> Result<Vec<TranscriptSegment>> {
+    // Splitting a long turn can place its last fragment after a reply on
+    // the other track. Keep the accepted order for exactly simultaneous turns.
+    let mut ordered: Vec<_> = transcripts.iter().collect();
+    ordered.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
+    ordered.into_iter()
+        .map(|turn| {
+            create_transcript_segment(
+                &turn.text, turn.start_ms, turn.end_ms, recording_started_at, turn.capture_source,
+            )
+        })
+        .collect()
+}
+
+fn restore_speaker_edit(segment: &mut TranscriptSegment, previous: &[SpeakerTurn]) {
+    let (Some(start), Some(end)) = (segment.audio_start_time, segment.audio_end_time) else {
+        return;
+    };
+    let Some(line) = TurnSpan::seconds(start, end) else { return };
+
+    // Rows arrive in start order. Require one unambiguous label covering at
+    // least half the new turn. Combine adjacent spans without double counting.
+    // NULL-to-NULL retains legacy mixed-file names. NULL never identifies
+    // which of two separate files produced a legacy name (even "You + Alice").
+    let mut candidate: Option<&SpeakerTurn> = None;
+    let mut through = line.start;
+    let mut covered = 0;
+    for row in previous {
+        let Some(span) = TurnSpan::of(row) else { continue };
+        if span.start >= line.end {
+            break;
+        }
+        let Some(overlap) = line.intersect(span) else { continue };
+        if overlap.duration() <= 50 {
+            continue;
+        }
+        if row.capture_source != segment.capture_source {
+            // The mix also contains speech from both dedicated files. A
+            // concurrent legacy edit cannot identify whose words survived.
+            if segment.capture_source.is_none() {
+                return;
+            }
+            continue;
+        }
+        // Known tracks have edit tracking. A guessed profile or composite is
+        // not an override. Older single-file imports only have their labels.
+        let legacy_name = row.capture_source.is_none()
+            && row.keep_label()
+            && row.speaker.as_deref().is_some_and(|label| {
+                !label.trim().eq_ignore_ascii_case("unknown") && !label.contains(" + ")
+            });
+        if !row.speaker_edited && !legacy_name {
+            return;
+        }
+        if let Some(other) = candidate {
+            if other.speaker != row.speaker {
+                return;
+            }
+        }
+        if candidate.is_none() || row.speaker_edited {
+            candidate = Some(row);
+        }
+        covered += overlap.end.saturating_sub(through.max(overlap.start));
+        through = through.max(overlap.end);
     }
-    Ok(segments)
+    if let Some(row) = candidate.filter(|_| covered >= line.duration().div_ceil(2)) {
+        segment.speaker = row.speaker.clone();
+        segment.speaker_edited = row.speaker_edited;
+    }
+}
+
+async fn replace_transcripts(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    segments: &mut [TranscriptSegment],
+    repair_start: Option<DateTime<Utc>>,
+) -> Result<()> {
+    anyhow::ensure!(!segments.is_empty(), "No transcript was produced; kept the existing transcript");
+    let mut tx = pool.begin().await?;
+    // Read inside the replacement transaction. A failed read or concurrent
+    // edit must not turn into a successful replacement with lost overrides.
+    let previous = speaker_turns(&mut tx, meeting_id).await?;
+    if previous.is_empty() {
+        sqlx::query("SELECT 1 FROM meetings WHERE id = ?")
+            .bind(meeting_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    }
+    let mut remaining = previous.as_slice();
+    for segment in segments.iter_mut() {
+        if let Some(start) = segment.audio_start_time {
+            // Both lists are chronological. Drop only expired prefixes: a
+            // long earlier turn can still contain a short overlapping reply.
+            while let Some(first) = remaining.first() {
+                if first.interval().is_some_and(|(_, end)| end > start) {
+                    break;
+                }
+                remaining = &remaining[1..];
+            }
+        }
+        restore_speaker_edit(segment, remaining);
+    }
+
+    let removed = crate::database::repositories::person::removed_speaker_names(
+        &previous, segments.iter().filter_map(|s| s.speaker.as_deref()),
+    );
+    if let Some(recording_started_at) = repair_start {
+        sqlx::query("UPDATE meetings SET created_at = ? WHERE id = ?")
+            .bind(recording_started_at)
+            .bind(meeting_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
+        .bind(meeting_id)
+        .execute(&mut *tx)
+        .await?;
+    for segment in segments {
+        insert_segment(&mut tx, meeting_id, &segment.id, &segment.timestamp, segment).await?;
+    }
+    crate::database::repositories::person::PeopleRepository::unlink_removed_speakers(
+        &mut tx, meeting_id, removed,
+    ).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Internal function to run retranscription
@@ -267,9 +360,18 @@ async fn run_retranscription<R: Runtime>(
     provider: Option<String>,
     vocabulary: Option<String>,
 ) -> Result<RetranscriptionResult> {
+    let app_state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| anyhow!("App state not available"))?;
+    let pool = app_state.db_manager.pool();
     let folder_path = PathBuf::from(&meeting_folder_path);
-    let audio_path = find_audio_file(&folder_path)?;
-    let sources = find_retranscription_sources(&folder_path, &audio_path);
+    let recording = recording_for_meeting(pool, &meeting_id, &folder_path).await?;
+    let audio_filename = recording.playback()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let sources = retranscription_sources(recording);
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
@@ -314,7 +416,7 @@ async fn run_retranscription<R: Runtime>(
         let app_for_vad = app.clone();
         let meeting_id_for_vad = meeting_id.clone();
         let source_label = source.label;
-        let speaker_hint = source.speaker_hint;
+        let capture_source = source.capture_source;
         let positive_threshold = source.positive_threshold;
         let negative_threshold = source.negative_threshold;
         let source_progress_span = 20.0 / source_count as f32;
@@ -354,7 +456,7 @@ async fn run_retranscription<R: Runtime>(
         speech_segments.extend(
             source_segments
                 .drain(..)
-                .map(|segment| (segment, speaker_hint)),
+                .map(|segment| (segment, capture_source)),
         );
     }
 
@@ -383,10 +485,10 @@ async fn run_retranscription<R: Runtime>(
             (total_speech_ms / 1000.0 / duration_seconds) * 100.0
         );
         // Log first 10 segments for detailed inspection
-        for (i, (seg, speaker_hint)) in speech_segments.iter().take(10).enumerate() {
+        for (i, (seg, capture_source)) in speech_segments.iter().take(10).enumerate() {
             let dur = seg.end_timestamp_ms - seg.start_timestamp_ms;
             debug!("  Segment {}: {:.0}ms-{:.0}ms ({:.0}ms, {} samples, {:?})",
-                i, seg.start_timestamp_ms, seg.end_timestamp_ms, dur, seg.samples.len(), speaker_hint);
+                i, seg.start_timestamp_ms, seg.end_timestamp_ms, dur, seg.samples.len(), capture_source);
         }
         if total_segments > 10 {
             debug!("  ... and {} more segments", total_segments - 10);
@@ -417,8 +519,8 @@ async fn run_retranscription<R: Runtime>(
     // for the lowest-energy window near the target split point and cut there.
     const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
 
-    let mut processable_segments: Vec<(crate::audio::vad::SpeechSegment, Option<&'static str>)> = Vec::new();
-    for (segment, speaker_hint) in &speech_segments {
+    let mut processable_segments = Vec::new();
+    for (segment, capture_source) in &speech_segments {
         if segment.samples.len() > MAX_SEGMENT_SAMPLES {
             debug!(
                 "Splitting large segment ({:.0}ms, {} samples) at silence boundaries",
@@ -431,10 +533,10 @@ async fn run_retranscription<R: Runtime>(
             processable_segments.extend(
                 sub_segments
                     .into_iter()
-                    .map(|segment| (segment, *speaker_hint)),
+                    .map(|segment| (segment, *capture_source)),
             );
         } else {
-            processable_segments.push((segment.clone(), *speaker_hint));
+            processable_segments.push((segment.clone(), *capture_source));
         }
     }
 
@@ -442,11 +544,10 @@ async fn run_retranscription<R: Runtime>(
     info!("Processing {} segments (after splitting)", processable_count);
 
     // Process each speech segment with progress updates
-    let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new(); // (text, start_ms, end_ms)
-    let mut speaker_hints: Vec<Option<&'static str>> = Vec::new();
+    let mut all_transcripts = Vec::new();
     let mut total_confidence = 0.0f32;
 
-    for (i, (segment, speaker_hint)) in processable_segments.iter().enumerate() {
+    for (i, (segment, capture_source)) in processable_segments.iter().enumerate() {
         // Check for cancellation before each segment
         if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
             return Err(anyhow!("Retranscription cancelled"));
@@ -520,8 +621,12 @@ async fn run_retranscription<R: Runtime>(
                 i + 1, processable_count, segment_duration_sec, conf,
                 if trimmed.len() > 80 { let mut end = 80; while !trimmed.is_char_boundary(end) { end -= 1; } &trimmed[..end] } else { trimmed }
             );
-            all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
-            speaker_hints.push(*speaker_hint);
+            all_transcripts.push(AcceptedTurn {
+                text,
+                start_ms: segment.start_timestamp_ms,
+                end_ms: segment.end_timestamp_ms,
+                capture_source: *capture_source,
+            });
             total_confidence += conf;
         } else {
             debug!("Segment {}/{}: {:.1}s — empty transcription", i + 1, processable_count, segment_duration_sec);
@@ -547,13 +652,6 @@ async fn run_retranscription<R: Runtime>(
 
     emit_progress(&app, &meeting_id, "saving", 80, "Saving transcripts...");
 
-    // Save to database
-    let app_state = app
-        .try_state::<AppState>()
-        .ok_or_else(|| anyhow!("App state not available"))?;
-
-    // Wrap delete+insert+update in a transaction to prevent data loss
-    let pool = app_state.db_manager.pool();
     let stored_recording_start: DateTimeUtc =
         sqlx::query_scalar("SELECT created_at FROM meetings WHERE id = ?")
             .bind(&meeting_id)
@@ -563,112 +661,12 @@ async fn run_retranscription<R: Runtime>(
     let recording_started_at = crate::api::recording_started_at_from_folder(&meeting_folder_path)
         .unwrap_or(stored_recording_start.0);
 
-    // Load existing transcripts before deleting them to preserve any manually assigned speaker names
-    let existing_transcripts: Vec<(Option<f64>, Option<f64>, Option<String>)> = sqlx::query_as(
-        "SELECT audio_start_time, audio_end_time, speaker FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC",
-    )
-    .bind(&meeting_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
-    let manual_ranges: Vec<(f64, f64, String)> = existing_transcripts
-        .into_iter()
-        .filter_map(|(s_opt, e_opt, spk_opt)| {
-            let spk = spk_opt?;
-            if is_manual_speaker_label(&spk) {
-                let s = s_opt?;
-                let e = e_opt?;
-                if e > s {
-                    Some((s, e, spk))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .collect();
-
     // Reconstructed timestamps must remain stable across repeated runs.
-    let mut segments =
-        create_source_labeled_segments(&all_transcripts, &speaker_hints, recording_started_at)?;
-
-    if !manual_ranges.is_empty() {
-        for segment in &mut segments {
-            // Keep mic audio deterministically as "You"
-            let is_mic = segment
-                .speaker
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case("you"))
-                .unwrap_or(false);
-            if is_mic {
-                continue;
-            }
-            if let (Some(seg_start), Some(seg_end)) =
-                (segment.audio_start_time, segment.audio_end_time)
-            {
-                if seg_end <= seg_start {
-                    continue;
-                }
-                let mut best_name: Option<String> = None;
-                let mut best_overlap: f64 = 0.0;
-                for (ms, me, name) in &manual_ranges {
-                    let overlap = (seg_end.min(*me) - seg_start.max(*ms)).max(0.0);
-                    if overlap > best_overlap {
-                        best_overlap = overlap;
-                        best_name = Some(name.clone());
-                    }
-                }
-                if let Some(name) = best_name {
-                    if best_overlap > 0.05 {
-                        segment.speaker = Some(name);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
-    let mut tx = sqlx::Connection::begin(&mut *conn)
+    let mut segments = create_source_labeled_segments(&all_transcripts, recording_started_at)?;
+    let repair_start = (recording_started_at != stored_recording_start.0).then_some(recording_started_at);
+    replace_transcripts(pool, &meeting_id, &mut segments, repair_start)
         .await
-        .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
-
-    if recording_started_at != stored_recording_start.0 {
-        sqlx::query("UPDATE meetings SET created_at = ? WHERE id = ?")
-            .bind(recording_started_at)
-            .bind(&meeting_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| anyhow!("Failed to repair meeting recording start: {}", e))?;
-    }
-
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
-
-    for segment in &segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .bind(&segment.speaker)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
-    }
-
-    tx.commit().await
-        .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
+        .map_err(|e| anyhow!("Failed to replace transcripts: {e}"))?;
 
     info!(
         "Updated {} transcripts for meeting {} in transaction",
@@ -683,18 +681,12 @@ async fn run_retranscription<R: Runtime>(
         warn!("Failed to write transcripts.json: {}", e);
     }
 
-    // Find audio filename for metadata
-    let audio_filename = audio_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("audio.mp4")
-        .to_string();
-
     if let Err(e) = write_retranscription_metadata(
         &folder_path,
         &meeting_id,
         duration_seconds,
         &audio_filename,
+        recording_started_at,
     ) {
         warn!("Failed to update metadata.json: {}", e);
     }
@@ -937,6 +929,7 @@ fn write_retranscription_metadata(
     meeting_id: &str,
     duration_seconds: f64,
     audio_filename: &str,
+    recording_started_at: DateTime<Utc>,
 ) -> Result<()> {
     let metadata_path = folder.join("metadata.json");
     let temp_path = folder.join(".metadata.json.tmp");
@@ -958,7 +951,9 @@ fn write_retranscription_metadata(
         serde_json::json!({
             "version": "1.0",
             "meeting_id": meeting_id,
-            "created_at": now,
+            // The next pass reads this timestamp to reconstruct absolute
+            // transcript times. Do not move an older recording to today.
+            "created_at": recording_started_at.to_rfc3339(),
             "completed_at": now,
             "retranscribed_at": now,
             "duration_seconds": duration_seconds,
@@ -1081,6 +1076,8 @@ pub async fn is_retranscription_in_progress_command(meeting_id: Option<String>) 
 
 #[cfg(test)]
 mod tests {
+    use crate::audio::common::create_transcript_segments;
+    use crate::audio::constants::AUDIO_EXTENSIONS;
     #[tokio::test]
     async fn stale_meeting_cancellation_cannot_cancel_another_job() {
         let guard = super::RetranscriptionGuard::acquire("meeting-b").unwrap();
@@ -1103,13 +1100,51 @@ mod tests {
             "audio_file":"voice.m4a", "summary_language":"fr",
             "detected_summary_language":"en", "custom_field":"keep"
         })).unwrap()).unwrap();
-        write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a").unwrap();
+        write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a", test_recording_start()).unwrap();
         let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(result["duration_seconds"], 5.16);
         assert_eq!(result["meeting_id"], "original");
         assert_eq!(result["summary_language"], "fr");
         assert_eq!(result["custom_field"], "keep");
         assert!(result.get("detected_summary_language").is_none());
+    }
+
+    #[tokio::test]
+    async fn retranscription_uses_its_own_folder_and_retains_the_original_recording_clock() {
+        let first = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for dir in [&first, &other] {
+            std::fs::write(dir.path().join("audio.mp4"), b"fixture").unwrap();
+        }
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO meetings (id,title,folder_path,created_at,updated_at)
+             VALUES ('m','Fixture',?,'2026-08-30T12:00:00Z','2026-08-30T12:00:00Z')",
+        )
+        .bind(first.path().to_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(recording_for_meeting(&pool, "m", other.path()).await.is_err());
+        assert!(recording_for_meeting(&pool, "deleted", first.path()).await.is_err());
+        let source = recording_for_meeting(&pool, "m", first.path()).await.unwrap();
+        assert_eq!(source.playback().unwrap(), first.path().join("audio.mp4"));
+        for _ in 0..2 {
+            write_retranscription_metadata(first.path(), "m", 3.0, "audio.mp4", test_recording_start()).unwrap();
+            assert_eq!(
+                crate::api::recording_started_at_from_folder(first.path().to_str().unwrap()),
+                Some(test_recording_start())
+            );
+        }
+        let mut replacement = create_transcript_segments(
+            &[("words".into(), 0.0, 1000.0)], test_recording_start(),
+        ).unwrap();
+        assert!(replace_transcripts(&pool, "deleted", &mut replacement, None).await.is_err());
     }
 
     fn test_recording_start() -> DateTime<Utc> {
@@ -1223,12 +1258,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         // No audio file → error
-        assert!(find_audio_file(dir.path()).is_err());
+        assert!(RecordingAudio::in_folder(dir.path()).is_err());
 
         // Create audio.mp4 — should be found first
         std::fs::write(dir.path().join("audio.mp4"), b"fake").unwrap();
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "audio.mp4");
+        let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+        assert_eq!(recording.playback().unwrap().file_name().unwrap(), "audio.mp4");
     }
 
     #[test]
@@ -1236,41 +1271,198 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
         std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
-        let fallback = dir.path().join("audio.mp4");
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
 
         assert_eq!(sources.len(), 2);
-        assert_eq!(sources[0].speaker_hint, Some("You"));
-        assert_eq!(sources[1].speaker_hint, Some("Guest"));
+        assert_eq!(sources[0].capture_source, Some(CaptureSource::Mic));
+        assert_eq!(sources[1].capture_source, Some(CaptureSource::System));
     }
 
     #[test]
     fn mixed_source_has_no_speaker_hint() {
         let dir = tempfile::tempdir().unwrap();
         let fallback = dir.path().join("audio.mp4");
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        std::fs::write(&fallback, b"mixed").unwrap();
+        let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
 
         assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].speaker_hint, None);
+        assert_eq!(sources[0].capture_source, None);
     }
 
     #[test]
     fn source_hints_stay_aligned_with_successful_transcripts() {
         let transcripts = vec![
-            ("Hello one two three".to_string(), 14_970.0, 18_880.0),
-            ("Remote speech".to_string(), 16_770.0, 26_980.0),
+            AcceptedTurn { text: "Hello one two three".into(), start_ms: 14_970.0, end_ms: 18_880.0, capture_source: Some(CaptureSource::Mic) },
+            AcceptedTurn { text: "Remote speech".into(), start_ms: 16_770.0, end_ms: 26_980.0, capture_source: Some(CaptureSource::System) },
         ];
         let segments = create_source_labeled_segments(
             &transcripts,
-            &[Some("You"), Some("Guest")],
             test_recording_start(),
         )
         .unwrap();
 
         assert_eq!(segments[0].speaker.as_deref(), Some("You"));
         assert_eq!(segments[1].speaker.as_deref(), Some("Guest"));
+        assert_eq!(segments[0].capture_source, Some(CaptureSource::Mic));
+        assert_eq!(segments[1].capture_source, Some(CaptureSource::System));
         assert_eq!(segments[0].audio_start_time, Some(14.97));
         assert_eq!(segments[0].timestamp, "2026-08-30T12:00:14.970Z");
+    }
+
+    #[test]
+    fn a_mixed_replacement_cannot_inherit_an_edit_overlapping_known_track_speech() {
+        let legacy = || SpeakerTurn {
+            id: "old".into(),
+            speaker: Some("Ada".into()),
+            capture_source: None,
+            speaker_edited: true,
+            audio_start_time: Some(0.0),
+            audio_end_time: Some(2.0),
+        };
+        for source in [CaptureSource::System, CaptureSource::Mic] {
+            let mut segment = create_transcript_segment(
+                "reply", 0.0, 2000.0, test_recording_start(), None,
+            ).unwrap();
+            let simultaneous = SpeakerTurn {
+                id: "other".into(),
+                capture_source: Some(source),
+                audio_start_time: Some(1.0),
+                ..legacy()
+            };
+            restore_speaker_edit(&mut segment, &[legacy(), simultaneous]);
+            assert_eq!(segment.speaker, None);
+            assert_eq!(segment.capture_source, None);
+            assert!(!segment.speaker_edited);
+            restore_speaker_edit(&mut segment, &[legacy()]);
+            assert_eq!(segment.speaker.as_deref(), Some("Ada"));
+            assert!(segment.speaker_edited);
+        }
+    }
+
+    #[test]
+    fn retranscription_edit_boundaries_use_recording_milliseconds_without_mutating_times() {
+        let track = Some(CaptureSource::System);
+        for (start, end, expected) in [
+            (0.0, 1.2, "Guest"),       // touches only
+            (1.2, 1.25, "Guest"),      // exactly 50 ms
+            (1.2, 1.299, "Guest"),     // less than half
+            (1.2, 1.3, "Ada"),         // exactly half
+            (1.3, 1.4, "Ada"),
+            (1.2, f64::NAN, "Guest"),
+        ] {
+            let mut segment = create_transcript_segment(
+                "reply", 1200.0, 1400.0, test_recording_start(), track,
+            ).unwrap();
+            let row = SpeakerTurn {
+                id: "old".into(), speaker: Some("Ada".into()), capture_source: track,
+                speaker_edited: true, audio_start_time: Some(start), audio_end_time: Some(end),
+            };
+            restore_speaker_edit(&mut segment, &[row]);
+            assert_eq!(segment.speaker.as_deref(), Some(expected));
+            assert_eq!(segment.speaker_edited, expected == "Ada");
+            assert_eq!((segment.audio_start_time, segment.audio_end_time), (Some(1.2), Some(1.4)));
+        }
+    }
+
+    #[tokio::test]
+    async fn retranscription_transfers_only_unambiguous_edits_on_the_same_capture_source() {
+        use crate::database::repositories::meeting::MeetingsRepository;
+        use CaptureSource::{Mic, System};
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO meetings (id,title,created_at,updated_at)
+                VALUES ('m','Sample','2026-01-01T12:00:00Z','2026-01-01T12:00:01Z');
+             INSERT INTO transcripts
+                (id,meeting_id,transcript,timestamp,speaker,capture_source,speaker_edited,audio_start_time,audio_end_time)
+             VALUES
+                ('a','m','a','a','You + Alice',NULL,0,0.0,4.0),
+                ('b','m','b','b','Local','mic',1,0.0,4.0),
+                ('c','m','c','c','Dana','system',1,0.0,1.0),
+                ('d','m','d','d','Dana','system',1,1.0,2.0),
+                ('e','m','e','e','You + Alice','system',0,2.0,4.0),
+                ('f','m','f','f','Dana','system',1,4.0,5.0),
+                ('g','m','g','g','Bob','system',1,5.0,6.0),
+                ('h','m','h','h','Speaker 4','system',1,6.0,7.0),
+                ('i','m','i','i',NULL,'mic',1,6.0,7.0),
+                ('j','m','j','j','Legacy',NULL,0,7.0,8.0),
+                ('k','m','k','k','Alice',NULL,1,8.0,9.0),
+                ('l','m','l','l','Dana','system',1,9.0,9.4),
+                ('n','m','n','n','Dana','system',1,9.0,9.4);",
+        ).execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO people(id,display_name,normalized_name,created_at,updated_at) VALUES
+                ('p1','Dana','dana','now','now'), ('p2','Alice','alice','now','now');
+             INSERT INTO person_speakers(person_id,meeting_id,speaker_label) VALUES
+                ('p1','m','Dana'), ('p2','m','Alice');",
+        ).execute(&pool).await.unwrap();
+        let accepted = |text: &str, track, start_ms, end_ms| AcceptedTurn {
+            text: text.into(), capture_source: track, start_ms, end_ms,
+        };
+        let input = [
+            accepted("Local start", Some(Mic), 0.0, 2000.0),
+            accepted("Local split", Some(Mic), 2000.0, 4000.0),
+            accepted("Remote 1", Some(System), 0.0, 2000.0),
+            accepted("Remote 2", Some(System), 2000.0, 4000.0),
+            accepted("Conflicting edits", Some(System), 4000.0, 6000.0),
+            accepted("Explicit number", Some(System), 6000.0, 7000.0),
+            accepted("Explicit blank", Some(Mic), 6000.0, 7000.0),
+            accepted("Mixed", None, 7000.0, 8000.0),
+            accepted("Unknown to system", Some(System), 8000.0, 9000.0),
+            accepted("Repeated short match", Some(System), 9000.0, 10000.0),
+        ];
+        let links = || sqlx::query_scalar::<_, String>(
+            "SELECT speaker_label FROM person_speakers WHERE meeting_id = 'm' ORDER BY speaker_label",
+        ).fetch_all(&pool);
+        // A contact-write error must roll back the replacement and retain
+        // both original links, even after every new ASR row was inserted.
+        sqlx::query("CREATE TRIGGER block_unlink BEFORE DELETE ON person_speakers
+                     BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+            .execute(&pool).await.unwrap();
+        let mut segments = create_source_labeled_segments(&input, test_recording_start()).unwrap();
+        assert!(replace_transcripts(&pool, "m", &mut segments, None).await.is_err());
+        assert_eq!(links().await.unwrap(), ["Alice", "Dana"]);
+        assert_eq!(speaker_turns(&mut *pool.acquire().await.unwrap(), "m").await.unwrap().len(), 13);
+        sqlx::query("DROP TRIGGER block_unlink").execute(&pool).await.unwrap();
+        for _ in 0..2 {
+            let mut segments = create_source_labeled_segments(&input, test_recording_start()).unwrap();
+            replace_transcripts(&pool, "m", &mut segments, Some(test_recording_start())).await.unwrap();
+            assert_eq!(links().await.unwrap(), ["Dana"]);
+            let meeting = MeetingsRepository::get_meeting(&pool, "m").await.unwrap().unwrap();
+            let rows = &meeting.transcripts;
+            assert_eq!(rows.iter().map(|r| (r.text.as_str(), r.capture_source, r.speaker.as_deref(), r.speaker_edited))
+                .collect::<Vec<_>>(), [
+                ("Local start", Some(Mic), Some("Local"), true),
+                ("Remote 1", Some(System), Some("Dana"), true),
+                ("Local split", Some(Mic), Some("Local"), true),
+                ("Remote 2", Some(System), Some("Guest"), false),
+                ("Conflicting edits", Some(System), Some("Guest"), false),
+                ("Explicit number", Some(System), Some("Speaker 4"), true),
+                ("Explicit blank", Some(Mic), None, true),
+                ("Mixed", None, Some("Legacy"), false),
+                ("Unknown to system", Some(System), Some("Guest"), false),
+                ("Repeated short match", Some(System), Some("Guest"), false),
+            ]);
+            for (stored, segment) in rows.iter().zip(&segments) {
+                assert_eq!(stored.id, segment.id);
+                assert_eq!(stored.timestamp, segment.timestamp);
+                assert_eq!(stored.audio_start_time, segment.audio_start_time);
+                assert_eq!(stored.audio_end_time, segment.audio_end_time);
+            }
+
+            // Abort after DELETE and the first INSERT, including the repair
+            // of the meeting timestamp. The original snapshot must survive.
+            segments[1].id = segments[0].id.clone();
+            let changed = test_recording_start() + chrono::Duration::seconds(60);
+            assert!(replace_transcripts(&pool, "m", &mut segments, Some(changed)).await.is_err());
+            assert!(replace_transcripts(&pool, "m", &mut [], None).await.is_err());
+            let restored = MeetingsRepository::get_meeting(&pool, "m").await.unwrap().unwrap();
+            assert_eq!(serde_json::json!(restored), serde_json::json!(meeting));
+        }
     }
 
     #[test]
@@ -1281,7 +1473,7 @@ mod tests {
         std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
         std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
 
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
 
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].label, "microphone");
@@ -1296,7 +1488,7 @@ mod tests {
         let fallback = dir.path().join("audio.mp4");
         std::fs::write(&fallback, b"mixed").unwrap();
 
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
 
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].label, "mixed audio");
@@ -1310,11 +1502,36 @@ mod tests {
         std::fs::write(&fallback, b"mixed").unwrap();
         std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
 
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
 
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].label, "mixed audio");
         assert_eq!(sources[0].path, fallback);
+        assert_eq!(sources[0].capture_source, None);
+    }
+
+    #[test]
+    fn incomplete_retained_tracks_cannot_replace_both_sides_when_the_mix_is_missing() {
+        for name in ["mic.mp4", "system.mp4"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), b"single").unwrap();
+            assert!(RecordingAudio::in_folder(dir.path()).is_err());
+            std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
+            std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
+            let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+            assert!(recording.playback().is_none());
+            let pair = retranscription_sources(recording);
+            assert_eq!(pair.len(), 2);
+            assert_eq!(pair[0].capture_source, Some(CaptureSource::Mic));
+            assert_eq!(pair[1].capture_source, Some(CaptureSource::System));
+
+            std::fs::write(dir.path().join("metadata.json"), br#"{"source":"import"}"#).unwrap();
+            std::fs::write(dir.path().join("audio.wav"), b"import").unwrap();
+            let single = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].path, dir.path().join("audio.wav"));
+            assert_eq!(single[0].capture_source, None);
+        }
     }
 
     #[test]
@@ -1323,8 +1540,8 @@ mod tests {
 
         // Create audio.wav (imported as .wav, not .mp4)
         std::fs::write(dir.path().join("audio.wav"), b"fake").unwrap();
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "audio.wav");
+        let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+        assert_eq!(recording.playback().unwrap().file_name().unwrap(), "audio.wav");
     }
 
     #[test]
@@ -1336,8 +1553,8 @@ mod tests {
         // Also add a non-audio file that should be ignored
         std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
 
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "my_recording.flac");
+        let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+        assert_eq!(recording.playback().unwrap().file_name().unwrap(), "my_recording.flac");
     }
 
     #[test]
@@ -1347,21 +1564,21 @@ mod tests {
         // Create both audio.m4a and audio.mp4 — mp4 should win (listed first in candidates)
         std::fs::write(dir.path().join("audio.m4a"), b"fake").unwrap();
         std::fs::write(dir.path().join("audio.mp4"), b"fake").unwrap();
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "audio.mp4");
+        let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+        assert_eq!(recording.playback().unwrap().file_name().unwrap(), "audio.mp4");
     }
 
     #[test]
     fn test_find_audio_file_empty_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let result = find_audio_file(dir.path());
+        let result = RecordingAudio::in_folder(dir.path());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No audio file found"));
     }
 
     #[test]
     fn test_find_audio_file_nonexistent_folder() {
-        let result = find_audio_file(Path::new("/nonexistent/path/12345"));
+        let result = RecordingAudio::in_folder(Path::new("/nonexistent/path/12345"));
         assert!(result.is_err());
     }
 

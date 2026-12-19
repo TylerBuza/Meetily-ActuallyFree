@@ -25,6 +25,7 @@ export enum RecordingStatus {
 }
 
 interface RecordingState {
+  recordingId: string | null;    // Recovery key, including after a missed Start event
   isRecording: boolean;           // Is a recording session active
   isPaused: boolean;              // Is the recording paused
   isMicrophoneMuted: boolean;     // Is only the microphone silenced
@@ -70,6 +71,7 @@ export const useRecordingState = () => {
 
 export function RecordingStateProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<RecordingState>({
+    recordingId: null,
     isRecording: false,
     isPaused: false,
     isMicrophoneMuted: false,
@@ -82,6 +84,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const activeRecordingId = useRef<string | null>(null);
+  const lastStoppedId = useRef<string | null>(null);
   // A mount read or poll can resolve after a newer lifecycle or source event.
   const eventRevision = useRef(0);
   const canStart = !state.isRecording && !state.isPaused &&
@@ -108,6 +112,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       const revision = eventRevision.current;
       const backendState = await recordingService.getRecordingState();
       if (revision !== eventRevision.current) return;
+      if (backendState.is_recording && backendState.recording_id) {
+        activeRecordingId.current = backendState.recording_id;
+      }
 
       // Reloading a window doesn't stop native capture. A mount read can
       // discover that session while the page is still preparing a new one.
@@ -119,6 +126,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       setState(prev => ({
         ...prev,
         ...(recovered && { status: RecordingStatus.RECORDING, statusMessage: undefined }),
+        // Stop takes the manager before draining ASR. Its last turns still
+        // belong to the same recording until the stopped event.
+        recordingId: backendState.is_recording ? backendState.recording_id ?? prev.recordingId : null,
         isRecording: backendState.is_recording,
         isPaused: backendState.is_paused,
         isMicrophoneMuted: backendState.is_microphone_muted,
@@ -156,10 +166,18 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
   // Native Start also awaits a notification. Commit the live session on the
   // event, or on command success if Rust could not deliver that event.
-  const recordingStarted = useCallback((mutes: InitialMutes) => {
+  const recordingStarted = useCallback((mutes: InitialMutes, recordingId?: string | null) => {
+    if (recordingId && recordingId === lastStoppedId.current) return;
     // Each live session owns one poll until Stop. A second acknowledgement
     // (e.g. the event following the command reply) carries *initial* mutes.
-    if (pollingIntervalRef.current !== null) return;
+    if (pollingIntervalRef.current !== null) {
+      if (recordingId && !activeRecordingId.current) {
+        activeRecordingId.current = recordingId;
+        setState(prev => ({ ...prev, recordingId }));
+      }
+      return;
+    }
+    activeRecordingId.current = recordingId ?? null;
     const owner = startOwner.current;
     startOwner.current = null;
     eventRevision.current++;
@@ -168,6 +186,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     } catch { /* duration is also available from the native state */ }
     setState(prev => ({
       ...prev,
+      recordingId: recordingId ?? null,
       isRecording: true,
       isPaused: false,
       isMicrophoneMuted: mutes.microphone,
@@ -214,11 +233,15 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         const unlistenStarted = await recordingService.onRecordingStarted(payload => recordingStarted({
           microphone: payload.is_microphone_muted,
           system: payload.is_system_audio_muted,
-        }));
+        }, payload.recording_id));
         unsubscribers.push(unlistenStarted);
 
         // Recording stopped
         const unlistenStopped = await recordingService.onRecordingStopped((payload) => {
+          if (payload.recording_id && (payload.recording_id === lastStoppedId.current ||
+              (activeRecordingId.current && payload.recording_id !== activeRecordingId.current))) return;
+          lastStoppedId.current = payload.recording_id ?? activeRecordingId.current;
+          activeRecordingId.current = null;
           eventRevision.current++;
           startOwner.current = null;
           console.log('[RecordingStateContext] Recording stopped event:', payload);
@@ -237,6 +260,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
               ...prev,
               status: newStatus,
               statusMessage: newStatus === RecordingStatus.STOPPING ? 'Stopping recording...' : prev.statusMessage,
+              recordingId: null,
               isRecording: false,
               isPaused: false,
               isMicrophoneMuted: false,

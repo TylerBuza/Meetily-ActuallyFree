@@ -38,7 +38,7 @@ type StartSource = 'home_page' | 'sidebar_auto' | 'sidebar_direct' | 'tray';
 export function useRecordingStart(
   showModal?: (name: 'modelSelector', message?: string) => void
 ): UseRecordingStartReturn {
-  const { clearTranscripts, setMeetingTitle } = useTranscripts();
+  const { setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive, meetings } = useSidebar();
   const { selectedDevices, ensureLanguageReady } = useConfig();
   const { setStatus, claimStart, cancelPreflight, isRecording: live } = useRecordingState();
@@ -207,7 +207,8 @@ export function useRecordingStart(
       // the user navigates away before the command returns.
       attempt.onStarted = () => {
         beginLiveSession(title, startedAt);
-        clearTranscripts();
+        // TranscriptProvider clears the previous take when its native ID
+        // changes. The command reply may arrive after the first words.
         setIsMeetingActive(true);
         markRecordingStarted(startedAt);
         Analytics.trackButtonClick('start_recording', source);
@@ -259,7 +260,6 @@ export function useRecordingStart(
     setStatus,
     selectedDevices,
     idleMutes,
-    clearTranscripts,
     setIsMeetingActive,
     markRecordingStarted,
   ]);

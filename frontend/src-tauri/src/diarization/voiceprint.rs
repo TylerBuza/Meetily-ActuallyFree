@@ -136,23 +136,39 @@ pub fn update_from_embeddings(embeddings: &[Vec<f32>], source: &str) -> Result<U
 /// Which cluster centroid best matches the enrolled user, if any.
 pub fn match_cluster(centroids: &[Vec<f32>]) -> Option<usize> {
     let vp = load()?;
-    if vp.embedding.is_empty() || centroids.is_empty() {
-        return None;
-    }
-    let mut best = 0usize;
+    matching_cluster(&vp.embedding, centroids)
+}
+
+fn matching_cluster(embedding: &[f32], centroids: &[Vec<f32>]) -> Option<usize> {
+    let mut best = None;
     let mut best_sim = f32::NEG_INFINITY;
     for (i, c) in centroids.iter().enumerate() {
-        let sim = cosine(&vp.embedding, c);
+        if embedding.len() != c.len() {
+            continue;
+        }
+        let sim = cosine(embedding, c);
+        if !sim.is_finite() || sim < MATCH_THRESHOLD {
+            continue;
+        }
         if sim > best_sim {
             best_sim = sim;
-            best = i;
+            best = Some(i);
+        } else if sim == best_sim {
+            // A tied match in a mixed file cannot be resolved by channel order.
+            best = None;
         }
     }
-    if best_sim >= MATCH_THRESHOLD {
-        Some(best)
-    } else {
-        None
-    }
+    best
+}
+
+#[test]
+fn mixed_voiceprint_needs_a_unique_compatible_match() {
+    let voice = [1.0, 0.0];
+    let tied = [vec![0.8, 0.6], vec![0.8, -0.6]];
+    assert_eq!(matching_cluster(&voice, &tied), None);
+    assert_eq!(matching_cluster(&voice, &[vec![1.0], vec![0.0, 1.0]]), None);
+    assert_eq!(matching_cluster(&voice, &[vec![f32::NAN, 0.0], voice.to_vec()]), Some(1));
+    assert_eq!(matching_cluster(&voice, &[tied[0].clone(), tied[1].clone(), voice.to_vec()]), Some(2));
 }
 
 fn l2_normalize(v: &mut [f32]) {

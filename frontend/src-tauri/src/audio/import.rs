@@ -740,18 +740,9 @@ async fn create_meeting_with_transcripts(
 
     // Insert transcripts
     for segment in segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        crate::database::repositories::transcript::insert_segment(
+            &mut tx, &meeting_id, &segment.id, &segment.timestamp, segment,
         )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .execute(&mut *tx)
         .await
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
     }
@@ -1060,6 +1051,36 @@ mod tests {
         assert!(is_import_title_manual("Customer Interview", source));
     }
 
+    #[tokio::test]
+    async fn import_persists_no_capture_source_even_for_speaker_like_words() {
+        use crate::database::repositories::meeting::MeetingsRepository;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let segments = create_transcript_segments(
+            &[("You".to_string(), 1_125.0, 2_000.0), ("Speaker 1".into(), 2_000.0, 3_000.0)],
+            test_recording_start(),
+        ).unwrap();
+        let id = create_meeting_with_transcripts(
+            &pool, "mic.mp4", &segments, dir.path().to_string_lossy().into_owned(),
+            test_recording_start(), false,
+        ).await.unwrap();
+        let rows = MeetingsRepository::get_meeting(&pool, &id).await.unwrap().unwrap().transcripts;
+        assert_eq!(rows.len(), 2);
+        for (stored, original) in rows.iter().zip(&segments) {
+            assert_eq!(stored.id, original.id);
+            assert_eq!(stored.text, original.text);
+            assert_eq!(stored.audio_start_time, original.audio_start_time);
+            assert_eq!(stored.capture_source, None);
+            assert_eq!(stored.speaker, None);
+            assert!(!stored.speaker_edited);
+        }
+    }
+
     #[test]
     fn test_create_transcript_segments_empty() {
         let transcripts: Vec<(String, f64, f64)> = vec![];
@@ -1227,6 +1248,9 @@ mod tests {
                 audio_end_time: Some(1.5),
                 duration: Some(1.5),
                 speaker: None,
+                capture_source: None,
+                speaker_edited: false,
+                matched_person_id: None,
             },
             TranscriptSegment {
                 id: "t-2".to_string(),
@@ -1236,6 +1260,9 @@ mod tests {
                 audio_end_time: Some(3.5),
                 duration: Some(1.5),
                 speaker: None,
+                capture_source: None,
+                speaker_edited: false,
+                matched_person_id: None,
             },
         ];
 

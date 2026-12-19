@@ -16,8 +16,8 @@
 //! Two things regularly catch people out:
 //!   1. The container is **`.mp4`**, not `.wav` — anything reading recordings
 //!      back (e.g. diarization) must decode it first.
-//!   2. The folder is **not** the app data root, so searching only there finds
-//!      nothing. See `diarization::find_meeting_audio` for the correct lookup.
+//!   2. Batch jobs use the meeting's saved folder. See
+//!      `audio::capture_source::RecordingAudio` for track and playback selection.
 
 use log::info;
 use once_cell::sync::Lazy;

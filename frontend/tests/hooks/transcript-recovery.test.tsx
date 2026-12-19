@@ -2,6 +2,8 @@ import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import type { MeetingMetadata } from '@/services/indexedDBService';
+import type { StorageService } from '@/services/storageService';
+import { persistSpeakerRename, persistTurnSpeaker } from '@/lib/live-speaker-edits';
 
 function gate() {
   let release!: () => void;
@@ -14,6 +16,7 @@ const row = (): MeetingMetadata => ({
   transcriptCount: 1, savedToSQLite: false, folderPath: 'own-folder',
 });
 let metadata: MeetingMetadata;
+let rows: unknown[];
 let canStart: boolean;
 let recording: boolean;
 let epoch: number | null;
@@ -27,7 +30,8 @@ let failRecovery: boolean;
 let recovery: { status: string; cleanup_token?: string };
 const cleaned: unknown[] = [];
 const attempts: unknown[] = [];
-const saves: unknown[][] = [];
+type SaveArgs = Parameters<StorageService['saveMeeting']>;
+const saves: SaveArgs[] = [];
 const commands: string[] = [];
 const marked: string[] = [];
 const deleted: string[] = [];
@@ -59,15 +63,13 @@ mock.module('@/services/indexedDBService', () => ({
     deleteSavedMeetings: async () => 0,
     getAllMeetings: async () => [{ ...metadata }],
     getMeetingMetadata: async () => ({ ...metadata }),
-    getTranscripts: async () => [{
-      sequenceId: 0, text: 'synthetic', source: 'You', audio_start_time: 1.2, audio_end_time: 2.4,
-    }],
+    getTranscripts: async () => rows,
     markMeetingSaved: async (id: string) => { marked.push(id); },
     deleteMeeting: async (id: string) => { deleted.push(id); },
   },
 }));
 mock.module('@/services/storageService', () => ({
-  storageService: { saveMeeting: async (...args: unknown[]) => {
+  storageService: { saveMeeting: async (...args: SaveArgs) => {
     saves.push(args);
     await database?.wait;
     if (failDatabase) throw new Error('write failed');
@@ -76,7 +78,6 @@ mock.module('@/services/storageService', () => ({
 }));
 mock.module('@/lib/summary-language-preferences', () => ({ applyPinnedSummaryLanguageToMeeting: async () => {} }));
 mock.module('@/lib/workspace-api', () => ({ announceChange: () => {} }));
-mock.module('@/lib/live-speaker-edits', () => ({ editedSpeaker: (_id: string, _n: number, s: string) => s }));
 mock.module('sonner', () => ({ toast: { warning: () => {} } }));
 
 const { useTranscriptRecovery } = await import('../../src/hooks/useTranscriptRecovery');
@@ -87,6 +88,14 @@ function Recorder() {
   return null;
 }
 beforeEach(async () => {
+  const values = new Map<string, string>();
+  globalThis.localStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => { values.set(key, value); },
+    removeItem: key => { values.delete(key); },
+    clear: () => values.clear(), key: () => null, get length() { return values.size; },
+  };
+  rows = [{ sequenceId: 0, text: 'synthetic', source: 'You', audio_start_time: 1.2, audio_end_time: 2.4 }];
   metadata = row();
   canStart = true;
   epoch = 4;
@@ -116,6 +125,31 @@ for (const status of ['failed', 'partial', 'none', 'success']) {
     expect(cleaned).toEqual(status === 'success' ? [{ meetingFolder: 'own-folder', cleanupToken: 'verified' }] : []);
   });
 }
+
+test('recovery retains native tracks and replays edits by event ID, never by display label or position', async () => {
+  rows = [
+    { sequence_id: 27, source: 'You', capture_source: 'mic', text: 'Yes.', audio_start_time: 1.125, audio_end_time: 2 },
+    { sequence_id: 31, source: 'Guest', capture_source: 'system', matched_person_id: 'stale', text: 'Yes.', audio_start_time: 1.125, audio_end_time: 2 },
+    { sequenceId: 42, source: 'Speaker 2', text: 'Legacy' },
+    { source: 'Guest', text: 'No ID' },
+    { sequence_id: 45, source: 'Dana', capture_source: 'system', matched_person_id: 'p1', text: 'Bye.' },
+  ];
+  persistSpeakerRename('take', 'You', 'Alicia');
+  persistTurnSpeaker('take', 31, 'Speaker 2');
+  persistTurnSpeaker('take', 42, 'Bob');
+  persistTurnSpeaker('take', 3, 'Never matched');
+  await search();
+  await confirm();
+  expect(saves[0][1]).toMatchObject([
+    { sequence_id: 27, speaker: 'Alicia', capture_source: 'mic', speaker_edited: true, text: 'Yes.', audio_start_time: 1.125, audio_end_time: 2 },
+    { sequence_id: 31, speaker: 'Speaker 2', capture_source: 'system', speaker_edited: true, text: 'Yes.', audio_start_time: 1.125, audio_end_time: 2 },
+    { sequence_id: 42, speaker: 'Bob', speaker_edited: true, capture_source: undefined },
+    { speaker: 'Guest', speaker_edited: false, capture_source: undefined },
+    { sequence_id: 45, speaker: 'Dana', speaker_edited: false, capture_source: 'system', matched_person_id: 'p1' },
+  ]);
+  expect(saves[0][1][1].matched_person_id).toBeUndefined();
+  expect(localStorage.getItem('meetily-speaker-edits:take')).toBeNull();
+});
 
 test('a response with no receipt or a transcript without its own folder cannot clean files', async () => {
   recovery = { status: 'success' };
@@ -161,9 +195,11 @@ test('a native ownership rejection is not a transcript-only success', async () =
 
 test('a database failure cannot consume the native receipt', async () => {
   await search();
+  persistTurnSpeaker('take', 0, 'Alicia');
   failDatabase = true;
   await act(async () => { await expect(api.recoverMeeting('take')).rejects.toThrow('write failed'); });
   expect([...marked, ...cleaned]).toEqual([]);
+  expect(localStorage.getItem('meetily-speaker-edits:take')).toContain('Alicia');
 });
 
 test('a new native epoch during the database save prevents marking or cleanup', async () => {
