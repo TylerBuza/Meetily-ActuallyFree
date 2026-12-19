@@ -8,6 +8,7 @@ import { toast } from "sonner"
 import Analytics from "@/lib/analytics"
 import { useConfig, NotificationSettings } from "@/contexts/ConfigContext"
 import { ThemePicker } from "@/components/settings/ThemePicker"
+import { AutoExportSettings } from "./AutoExportSettings"
 import { patchRecordingPreferences } from "@/lib/recording-preferences"
 
 export function PreferenceSettings() {
@@ -222,6 +223,8 @@ export function PreferenceSettings() {
           <Switch checked={notificationsEnabledValue} onCheckedChange={setNotificationsEnabled} />
         </div>
       </div>
+
+      <AutoExportSettings />
 
       {/* Data Storage Locations Section */}
       <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-5">

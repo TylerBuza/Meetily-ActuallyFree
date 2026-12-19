@@ -39,6 +39,7 @@ import { RecordingPill } from '@/components/recording/RecordingPill'
 import { TrayRecordingStart } from '@/components/recording/TrayRecordingStart'
 import { GroupEditorHost } from '@/components/groups/GroupEditor'
 import { RecordingNotice } from '@/components/RecordingNotice'
+import { AutoExportWorker } from '@/components/AutoExportWorker'
 
 // Development only: in a plain browser (no Tauri bridge) serve sample data so
 // screens can be reviewed at http://localhost:3118. Stripped from production.
@@ -519,6 +520,7 @@ export default function RootLayout({
                               <ImportDialogProvider onOpen={handleOpenImportDialog}>
                                 {onboardingCompleted && !showOnboarding && <GlobalSearchDialog />}
                                 {onboardingCompleted && !showOnboarding && <RouteWarmup />}
+                                {onboardingCompleted && !showOnboarding && <AutoExportWorker />}
                                 {/* Download progress toast provider - listens for background downloads */}
                                 <DownloadProgressToastProvider />
 

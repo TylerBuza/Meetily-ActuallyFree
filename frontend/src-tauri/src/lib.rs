@@ -37,6 +37,7 @@ pub mod analytics;
 pub mod api;
 pub mod app_update;
 pub mod audio;
+mod auto_export;
 pub mod claude_cli;
 pub mod config;
 pub mod console_utils;
@@ -532,6 +533,7 @@ pub fn run() {
             // data from the OS app-data dir into the install-local root. Runs
             // BEFORE model/DB init so migrated models + history are picked up.
             crate::paths::migrate_legacy_data(&_app.handle());
+            _app.manage(auto_export::AutoExport::new(crate::paths::install_data_root()));
 
             // Meeting detection: load persisted settings and start the monitor
             // if the user enabled it (default off).
@@ -857,6 +859,12 @@ pub fn run() {
             api::api_get_meeting_transcripts,
             api::api_save_meeting_title,
             api::api_save_transcript,
+            auto_export::commands::api_get_auto_export,
+            auto_export::commands::api_select_auto_export_folder,
+            auto_export::commands::api_save_auto_export,
+            auto_export::commands::api_retry_auto_exports,
+            auto_export::commands::api_next_auto_export,
+            auto_export::commands::api_finish_auto_export,
             api::open_meeting_folder,
             api::test_backend_connection,
             api::debug_backend_connection,

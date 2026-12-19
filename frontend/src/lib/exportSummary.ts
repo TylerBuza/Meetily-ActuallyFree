@@ -179,14 +179,16 @@ export async function exportSummaryAs(
     ? destination
     : `${destination}.${details.extension}`;
 
-  const encoder = new TextEncoder();
-  let bytes: Uint8Array;
-  if (format === 'pdf') bytes = createPdf(markdown);
-  else if (format === 'docx') bytes = await createDocx(markdown);
-  else if (format === 'txt') bytes = encoder.encode(markdownToPlainText(markdown));
-  else if (format === 'json') bytes = encoder.encode(createJson(markdown, baseName));
-  else bytes = encoder.encode(markdown);
-
-  await writeFile(outputPath, bytes);
+  await writeFile(outputPath, await encodeExport(format, markdown, baseName));
   return true;
+}
+
+/** Shared by the manual Save dialog and the automatic export worker. */
+export async function encodeExport(format: ExportFormat, markdown: string, baseName: string): Promise<Uint8Array> {
+  if (format === 'pdf') return createPdf(markdown);
+  if (format === 'docx') return createDocx(markdown);
+  const encoder = new TextEncoder();
+  if (format === 'txt') return encoder.encode(markdownToPlainText(markdown));
+  if (format === 'json') return encoder.encode(createJson(markdown, baseName));
+  return encoder.encode(markdown);
 }

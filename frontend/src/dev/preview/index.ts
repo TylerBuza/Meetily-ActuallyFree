@@ -52,6 +52,7 @@ const state = {
   summaryTimeout: { minutes: 5 } as { minutes: number } | 'unlimited',
   defaultTemplate: 'standard_meeting',
   customTemplates: new Map<string, TemplateDefinition>(),
+  autoExport: { version: 0, enabled: false, folder: null as string | null, format: 'markdown', pattern: '{date} {time} {title}' },
   actionItems: [] as ActionItemRow[],
   actionSynced: new Set<string>(),
   transcripts: new Map<string, fx.PreviewTranscript[]>(),
@@ -487,6 +488,21 @@ function handle(cmd: string, args: Args): unknown {
       return { provider: 'ollama', model: 'llama3.2:3b', whisperModel: 'large-v3', apiKey: null, ollamaEndpoint: null };
     case 'api_get_summary_timeout':
       return state.summaryTimeout;
+    case 'api_next_auto_export':
+      return { state: 'idle' };
+    case 'api_get_auto_export':
+      return { ...state.autoExport, pending: 0, failed: 0, failure: null, failedMeeting: null, failedFile: null };
+    case 'api_select_auto_export_folder':
+      return { id: 'preview', folder: 'C:/Users/preview/Documents/Meetings' };
+    case 'api_save_auto_export':
+      state.autoExport = {
+        version: state.autoExport.version + 1,
+        enabled: args.change.enabled,
+        folder: args.change.enabled ? 'C:/Users/preview/Documents/Meetings' : null,
+        format: args.change.format ?? state.autoExport.format,
+        pattern: args.change.pattern ?? state.autoExport.pattern,
+      };
+      return null;
     case 'api_save_summary_timeout':
       state.summaryTimeout = args.timeout;
       return null;

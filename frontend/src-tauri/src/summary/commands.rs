@@ -296,16 +296,7 @@ pub(super) async fn summary_snapshot(
 
             // A failed or cancelled generation can still have a saved result.
             let data = if for_export {
-                // Older pending jobs could have a stripped result alongside
-                // the original backup. Don't export a version recovery would replace.
-                let pending = matches!(status.as_str(), "pending" | "processing" | "summarizing");
-                if process.result_backup.is_some()
-                    && (process.result.is_none()
-                        || (pending && process.result != process.result_backup))
-                {
-                    return Err("Saved summary is awaiting recovery.".into());
-                }
-                process.result.map(parse_export_summary).transpose()?
+                saved_export_summary(&status, process.result, process.result_backup)?
             } else if let Some(result_str) = process.result {
                 match serde_json::from_str::<serde_json::Value>(&result_str) {
                     Ok(parsed) => Some(parsed),
@@ -360,6 +351,21 @@ pub(super) async fn summary_snapshot(
             Err(format!("Failed to retrieve summary: {}", e))
         }
     }
+}
+
+/// Manual and automatic export share the read-only recovery and decode rules.
+pub(crate) fn saved_export_summary(
+    status: &str,
+    result: Option<String>,
+    backup: Option<String>,
+) -> Result<Option<serde_json::Value>, String> {
+    // Older pending jobs could have a stripped result alongside the original
+    // backup. Don't export a version recovery would replace.
+    let pending = matches!(status, "pending" | "processing" | "summarizing");
+    if backup.is_some() && (result.is_none() || (pending && result != backup)) {
+        return Err("Saved summary is awaiting recovery.".into());
+    }
+    result.map(parse_export_summary).transpose()
 }
 
 fn parse_export_summary(raw: String) -> Result<serde_json::Value, String> {

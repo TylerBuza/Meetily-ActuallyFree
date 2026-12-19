@@ -320,6 +320,11 @@ do not initialize real models or qualify hardware or a reported freeze.
   See [meeting export integrity](MEETING_EXPORT.md) for the combined-document
   read checks in `meeting-export.ts` and shared transcript and summary handling
   in `meeting-export-content.ts`.
+- [Automatic export (#72)](AUTOMATIC_EXPORT.md) is opt-in under Settings →
+  General. SQLite triggers enqueue committed meeting changes. `src-tauri/src/auto_export/`
+  owns folder approval, snapshots, retries and publication; `AutoExportWorker`
+  runs the shared document renderers in a Web Worker. Keep retranscription and
+  attribution updates on the managed database pool so they wake the exporter.
 - Vocabulary IPC names are now model-neutral (`api_get_vocabulary`,
   `api_save_global_vocabulary`, `api_save_meeting_vocabulary`). Existing vocabulary
   database tables remain. `parakeet_engine/model.rs` owns glossary token boosts and
