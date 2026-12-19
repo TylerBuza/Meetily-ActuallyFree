@@ -1,0 +1,201 @@
+import React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+import type { TranscriptSegmentData } from '@/types';
+import type { VirtualizedTranscriptViewProps } from '@/components/VirtualizedTranscriptView';
+
+// Use the real React adapter and virtualizer. Preserve the caller's key
+// function identity while counting how often TanStack needs a key.
+const { useVirtualizer: useRealVirtualizer } = await import('@tanstack/react-virtual');
+type Options = Parameters<typeof useRealVirtualizer<HTMLDivElement, HTMLDivElement>>[0];
+let virtualizer: ReturnType<typeof useRealVirtualizer<HTMLDivElement, HTMLDivElement>>;
+let renders = 0;
+let keyCalls = 0;
+mock.module('@tanstack/react-virtual', () => ({
+  useVirtualizer(options: Options) {
+    renders++;
+    const key = options.getItemKey!;
+    const getItemKey = React.useCallback((index: number) => { keyCalls++; return key(index); }, [key]);
+    virtualizer = useRealVirtualizer({ ...options, getItemKey });
+    return virtualizer;
+  },
+}));
+mock.module('framer-motion', () => ({ motion: { div: 'div' } }));
+mock.module('@/hooks/useUserName', () => ({ useUserName: () => 'Local' }));
+const { VirtualizedTranscriptView } = await import('@/components/VirtualizedTranscriptView');
+
+const frames = new Map<number, FrameRequestCallback>();
+let frameId = 0;
+function frame() {
+  const pending = [...frames.values()];
+  frames.clear();
+  act(() => { for (const run of pending) run(performance.now()); });
+}
+const viewport = Object.assign(new EventTarget(), {
+  offsetWidth: 800, offsetHeight: 640, clientHeight: 640, scrollTop: 0, scrollHeight: 0,
+  scrollTo: mock(({ top }: { top: number }) => { viewport.scrollTop = top; }),
+  ownerDocument: { defaultView: {
+    // Keep the idle debounce outside the measured scroll burst.
+    setTimeout: () => 1, clearTimeout() {},
+    requestAnimationFrame: (run: FrameRequestCallback) => requestAnimationFrame(run),
+    cancelAnimationFrame: (id: number) => cancelAnimationFrame(id),
+  } },
+});
+const heights = new Map<number, number>();
+function createNodeMock(node: React.ReactElement) {
+  const index = node.props['data-index'];
+  if (index !== undefined) {
+    return { isConnected: true, offsetHeight: heights.get(index) ?? 64, getAttribute: () => String(index) };
+  }
+  return node.props.className?.includes('overflow-y-auto') ? viewport : {};
+}
+const lines = (count: number): TranscriptSegmentData[] => Array.from({ length: count }, (_, i) => ({
+  id: `t${i}`, text: `Line ${i}`, speaker: i % 2 ? 'You' : 'Speaker 1', timestamp: i * 2, endTime: i * 2 + 1,
+}));
+let root: ReactTestRenderer;
+function show(props: VirtualizedTranscriptViewProps) {
+  viewport.scrollHeight = props.segments.length * 64;
+  act(() => root.update(<VirtualizedTranscriptView disableAutoScroll {...props} />));
+}
+function scroll(top: number) {
+  viewport.scrollTop = top;
+  viewport.dispatchEvent(new Event('scroll'));
+}
+let intersect: () => void;
+beforeEach(() => {
+  Object.assign(globalThis, {
+    requestAnimationFrame: (run: FrameRequestCallback) => { frames.set(++frameId, run); return frameId; },
+    cancelAnimationFrame: (id: number) => frames.delete(id),
+    IntersectionObserver: class {
+      constructor(notify: (entries: { isIntersecting: boolean }[]) => void) {
+        intersect = () => notify([{ isIntersecting: true }]);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  });
+  viewport.scrollTop = 0;
+  viewport.scrollTo.mockClear();
+  root = create(<></>, { createNodeMock });
+});
+afterEach(() => {
+  act(() => root.unmount());
+  frames.clear();
+  heights.clear();
+  for (const key of ['requestAnimationFrame', 'cancelAnimationFrame', 'IntersectionObserver']) Reflect.deleteProperty(globalThis, key);
+});
+
+test('120 scroll events across 3,000 turns render once per range and measure only incoming rows', () => {
+  const segments = lines(3000);
+  show({ segments });
+  renders = keyCalls = 0;
+  const start = performance.now();
+  // Native events run outside React's test batch. act would coalesce the
+  // adapter's update and a redundant transition and hide a second render.
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+  try {
+    for (let i = 1; i <= 120; i++) scroll(i * 64);
+  } finally {
+    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+  }
+  if (process.env.MEETILY_MEASURE_UI) console.log('Scroll:', { renders, keyCalls, ms: performance.now() - start });
+  expect(root.root.findByProps({ id: 'segment-t120' })).toBeDefined();
+  expect(root.root.findAllByProps({ id: 'segment-t0' })).toHaveLength(0);
+  expect(renders).toBe(120);
+  expect(keyCalls).toBe(120);
+});
+
+test('playback ticks keep measurements and callback targets; playback follow moves at turn boundaries', () => {
+  const segments = lines(3000);
+  const onSeek = mock((_time: number, _id: string) => {});
+  const props = { segments, onSeek, followPlayback: true };
+  show({ ...props, playbackTime: 0 });
+  viewport.scrollTo.mockClear();
+  renders = keyCalls = 0;
+  const start = performance.now();
+  for (let i = 1; i <= 120; i++) show({ ...props, playbackTime: i / 100 });
+  if (process.env.MEETILY_MEASURE_UI) console.log('Playback:', { renders, keyCalls, ms: performance.now() - start });
+  expect(viewport.scrollTo).not.toHaveBeenCalled();
+  expect(renders).toBe(0);
+  expect(keyCalls).toBe(0);
+  root.root.findByProps({ 'aria-label': 'Play from 00:02' }).props.onClick();
+  expect(onSeek).toHaveBeenCalledWith(2, 't1');
+  show({ ...props, playbackTime: 74 });
+  expect(renders).toBe(1);
+  expect(viewport.scrollTop).toBe(37 * 64 - (640 - 64) / 2);
+  show({ ...props, playbackTime: 80, followPlayback: false });
+  expect(viewport.scrollTo).toHaveBeenCalledTimes(1);
+});
+
+test('relabeling merges live fragments without shifting cached heights to a different ID', () => {
+  heights.set(1, 96);
+  heights.set(3, 128);
+  const segments = lines(30);
+  show({ segments });
+  const onSpeakerClick = mock((_speaker: string, _id: string, _anchor: HTMLElement) => {});
+  const renamed = segments.map((line, i) => i === 1 ? { ...line, speaker: 'Speaker 1' } : line);
+  show({ segments: renamed, onSpeakerClick, highlightSegmentId: 't1' });
+  const items = virtualizer.getVirtualItems();
+  expect(items[1]).toMatchObject({ index: 1, key: 't3', size: 128 });
+  expect(items[2].start - items[1].start).toBe(128);
+  const merged = root.root.findByProps({ id: 'segment-t0' });
+  expect(merged.findByType('p').children).toEqual(['Line 0 Line 1 Line 2']);
+  expect(merged.findByType('p').parent!.props.className).toContain('animate-af-flash');
+  const anchor = {};
+  merged.findByType('button').props.onClick({ currentTarget: anchor });
+  expect(onSpeakerClick).toHaveBeenCalledWith('Speaker 1', 't0', anchor);
+  expect(segments[1].speaker).toBe('You');
+});
+
+test('a replacement with the same row count updates the key mapping and seek handler', () => {
+  const segments = lines(20);
+  const onSeek = mock((_time: number, _id: string) => {});
+  show({ segments, onSeek });
+  const replacement = segments.map((line, i) => i === 1 ? { ...line, id: 'new', text: 'Replacement' } : line);
+  const other = mock((_time: number, _id: string) => {});
+  show({ segments: replacement, onSeek: other });
+  expect(virtualizer.getVirtualItems()[1].key).toBe('new');
+  root.root.findByProps({ 'aria-label': 'Play from 00:02' }).props.onClick();
+  expect(other).toHaveBeenCalledWith(2, 'new');
+  expect(onSeek).not.toHaveBeenCalled();
+});
+
+test('speaker review keeps adjacent saved lines, current selection and each seek target', () => {
+  const segments = lines(20).map((line, i) => ({ ...line, speaker: 'Alice', missingAudioTime: i === 2 }));
+  const onSeek = mock((_time: number, _id: string) => {});
+  show({ segments, reviewIndex: 1, onSeek });
+  frame();
+  const current = root.root.findByProps({ id: 'review-t1' });
+  expect(current.props['aria-current']).toBe(true);
+  current.findByProps({ 'aria-label': 'Play from 00:02' }).props.onClick();
+  expect(onSeek).toHaveBeenCalledWith(2, 't1');
+  expect(root.root.findByProps({ id: 'review-t2' }).findAllByType('button')).toHaveLength(0);
+});
+
+test('replaced search and paging callbacks cannot scroll or request work from an old frame', () => {
+  const segments = lines(200);
+  const onLoadMore = mock(() => {});
+  show({ segments, hasMore: true, onLoadMore, highlightSegmentId: 't40' });
+  viewport.scrollTo.mockClear();
+  act(() => scroll(viewport.scrollHeight - viewport.clientHeight));
+  show({ segments, highlightSegmentId: 't80' });
+  intersect();
+  frame();
+  expect(onLoadMore).not.toHaveBeenCalled();
+  expect(viewport.scrollTo).toHaveBeenCalledTimes(1);
+  expect(viewport.scrollTop).toBe(80 * 64 - (640 - 64) / 2);
+});
+
+test('the active footer and a near-bottom scroll both request pages; a scroll burst uses one frame', () => {
+  const segments = lines(200);
+  const onLoadMore = mock(() => {});
+  show({ segments, hasMore: true, onLoadMore });
+  intersect();
+  expect(onLoadMore).toHaveBeenCalledTimes(1);
+  act(() => {
+    scroll(viewport.scrollHeight - viewport.clientHeight - 120);
+    scroll(viewport.scrollHeight - viewport.clientHeight - 30);
+  });
+  frame();
+  expect(onLoadMore).toHaveBeenCalledTimes(2);
+});

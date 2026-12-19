@@ -17,7 +17,7 @@
  *   3. `hooks/usePaginatedTranscripts.ts`               (paginated)
  */
 
-import { memo, startTransition, useEffect, useMemo, useReducer, useRef } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { motion } from 'framer-motion';
 import { GitMerge, Mic, Play } from 'lucide-react';
@@ -249,8 +249,28 @@ const TurnRow = memo(function TurnRow({
   );
 });
 
-export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps> = ({
+export const VirtualizedTranscriptView = memo(function VirtualizedTranscriptView({
   segments,
+  playbackTime,
+  ...props
+}: VirtualizedTranscriptViewProps) {
+  const reviewing = props.reviewIndex !== undefined;
+  const turns = useMemo(() => reviewing
+    ? segments.map(segment => ({ ...segment, memberIds: [segment.id] }))
+    : mergeTurns(segments), [segments, reviewing]);
+  // The audio clock ticks every frame. The list only needs to know when
+  // playback crosses into a different turn.
+  return <TurnList {...props} turns={turns} activeIndex={activeTurnIndex(turns, playbackTime)} />;
+});
+
+type TurnListProps = Omit<VirtualizedTranscriptViewProps, 'segments' | 'playbackTime'> & {
+  turns: Turn[];
+  activeIndex: number;
+};
+
+const TurnList = memo(function TurnList({
+  turns,
+  activeIndex,
   isRecording = false,
   isPaused = false,
   isProcessing = false,
@@ -265,7 +285,6 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   onSpeakerClick,
   onRenameSpeaker,
   onMergeSpeaker,
-  playbackTime,
   followPlayback = false,
   onSeek,
   highlightSegmentId,
@@ -274,33 +293,27 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   bottomInset = 0,
   textMode = 'tidy',
   colorIndices: givenColorIndices,
-}) => {
+}: TurnListProps) {
   const userName = useUserName();
   const reviewing = reviewIndex !== undefined;
-  const turns = useMemo(() => reviewing
-    ? segments.map(segment => ({ ...segment, memberIds: [segment.id] }))
-    : mergeTurns(segments), [segments, reviewing]);
   // One colour per speaker in first-spoken order, so a renamed speaker keeps theirs.
-  const ownColorIndices = useMemo(
-    () => speakerColorIndexMap(turns.map((turn) => turn.speaker ?? '').filter(Boolean)),
-    [turns],
+  const colorIndices = useMemo(
+    () => givenColorIndices ?? speakerColorIndexMap(turns.map((turn) => turn.speaker ?? '').filter(Boolean)),
+    [givenColorIndices, turns],
   );
-  const colorIndices = givenColorIndices ?? ownColorIndices;
   const scrollRef = useRef<HTMLDivElement>(null);
   const loadMoreTriggerRef = useRef<HTMLDivElement>(null);
-  const [, rerender] = useReducer((x: number) => x + 1, 0);
 
+  // TanStack's React adapter already renders on range changes. It rebuilds
+  // every measurement when getItemKey changes. Keep that callback stable on
+  // scroll and playback, but update the ID mapping when a relabel merges rows.
+  const getItemKey = useCallback((index: number) => turns[index]?.id ?? index, [turns]);
   const virtualizer = useVirtualizer({
     count: turns.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 64,
-    // Heights are cached per turn, not per position. When a relabel (a
-    // rename, or diarization after the call) merges two turns, the turns
-    // after it move up a slot; keyed by position they kept the old slot's
-    // height and overlapped the bubble above.
-    getItemKey: (index) => turns[index]?.id ?? index,
+    getItemKey,
     overscan: 10,
-    onChange: () => startTransition(() => rerender()),
   });
 
   useAutoScroll({
@@ -315,14 +328,13 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
 
   const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(turns, isRecording, enableStreaming);
   const useVirtualization = turns.length >= VIRTUALIZATION_THRESHOLD;
-  const activeIndex = useMemo(() => activeTurnIndex(turns, playbackTime), [turns, playbackTime]);
   const flashIndex = useMemo(
     () => (highlightSegmentId ? turns.findIndex((turn) => turn.memberIds.includes(highlightSegmentId)) : -1),
     [turns, highlightSegmentId],
   );
 
-  const scrollToTurn = (index: number) => {
-    if (index < 0) return;
+  const scrollToTurn = useCallback((index: number) => {
+    if (!turns[index]) return;
     if (useVirtualization) {
       virtualizer.scrollToIndex(index, { align: 'center' });
     } else {
@@ -330,65 +342,79 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         block: reviewing ? 'nearest' : 'center', behavior: 'smooth',
       });
     }
-  };
+  }, [turns, useVirtualization, virtualizer, reviewing]);
 
   const selectedId = reviewIndex === undefined ? undefined : turns[reviewIndex]?.id;
   useEffect(() => {
     if (reviewIndex === undefined || !selectedId) return;
     const frame = requestAnimationFrame(() => scrollToTurn(reviewIndex));
     return () => cancelAnimationFrame(frame);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reviewIndex, selectedId]);
+  }, [reviewIndex, selectedId, scrollToTurn]);
 
   // Follow playback.
   const lastFollowed = useRef(-1);
   useEffect(() => {
-    if (!followPlayback || activeIndex < 0 || activeIndex === lastFollowed.current) return;
+    if (!followPlayback || activeIndex < 0) {
+      lastFollowed.current = -1;
+      return;
+    }
+    if (activeIndex === lastFollowed.current) return;
     lastFollowed.current = activeIndex;
     scrollToTurn(activeIndex);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [followPlayback, activeIndex]);
+  }, [followPlayback, activeIndex, scrollToTurn]);
 
   // Deep link: bring the matching turn into view once it is loaded.
   const flashedFor = useRef<string | null>(null);
   useEffect(() => {
-    if (!highlightSegmentId || flashIndex < 0 || flashedFor.current === highlightSegmentId) return;
-    flashedFor.current = highlightSegmentId;
-    requestAnimationFrame(() => scrollToTurn(flashIndex));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [highlightSegmentId, flashIndex]);
+    if (!highlightSegmentId || flashIndex < 0) {
+      flashedFor.current = null;
+      return;
+    }
+    if (flashedFor.current === highlightSegmentId) return;
+    const frame = requestAnimationFrame(() => {
+      flashedFor.current = highlightSegmentId;
+      scrollToTurn(flashIndex);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [highlightSegmentId, flashIndex, scrollToTurn]);
 
   // Infinite scroll.
   useEffect(() => {
     if (!onLoadMore || !hasMore || isLoadingMore || isRecording || turns.length === 0) return;
     const trigger = loadMoreTriggerRef.current;
     if (!trigger) return;
+    let active = true;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting && hasMore && !isLoadingMore) onLoadMore();
+        if (active && entries[0]?.isIntersecting) onLoadMore();
       },
       { root: null, rootMargin: '100px', threshold: 0 },
     );
     observer.observe(trigger);
-    return () => observer.disconnect();
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
   }, [hasMore, isLoadingMore, onLoadMore, isRecording, turns.length]);
 
   useEffect(() => {
     if (!onLoadMore || !hasMore || isLoadingMore || isRecording) return;
     const element = scrollRef.current;
     if (!element) return;
-    let ticking = false;
+    let frame: number | null = null;
     const onScroll = () => {
-      if (ticking || isLoadingMore || !hasMore) return;
-      ticking = true;
-      requestAnimationFrame(() => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
         const { scrollTop, scrollHeight, clientHeight } = element;
-        if (scrollHeight - scrollTop - clientHeight < 200 && hasMore && !isLoadingMore) onLoadMore();
-        ticking = false;
+        if (scrollHeight - scrollTop - clientHeight < 200) onLoadMore();
       });
     };
     element.addEventListener('scroll', onScroll, { passive: true });
-    return () => element.removeEventListener('scroll', onScroll);
+    return () => {
+      element.removeEventListener('scroll', onScroll);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
   }, [onLoadMore, hasMore, isLoadingMore, isRecording]);
 
   const row = (turn: Turn, index: number) => (
@@ -492,4 +518,4 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
       </div>
     </div>
   );
-};
+});

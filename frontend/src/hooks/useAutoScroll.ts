@@ -86,6 +86,7 @@ export function useAutoScroll({
 
     // Handle scroll events to detect manual scrolling
     useEffect(() => {
+        if (disableAutoScroll) return;
         const container = scrollRef.current;
         if (!container) return;
 
@@ -126,7 +127,7 @@ export function useAutoScroll({
                 clearTimeout(scrollTimeout);
             }
         };
-    }, [isNearBottom, scrollRef]);
+    }, [disableAutoScroll, isNearBottom, scrollRef]);
 
     // Auto-scroll to bottom when new segments arrive during recording
     useEffect(() => {

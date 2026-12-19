@@ -68,3 +68,33 @@ For the native integration gate, the related existing filters are
 `speaker_pages_filter_before_paging`,
 `speaker_counts_cover_unloaded_pages_and_refresh_after_relabeling` and
 `combined_speaker_edits_preserve_other_voices_and_transcript_data`.
+
+## Virtualized turns
+
+`components/VirtualizedTranscriptView.tsx` derives turns and the active
+playback index. Its memoized `TurnList` receives that index, so clock ticks
+within a turn skip the virtualizer. `recording/LiveSession.tsx` and the meeting
+page keep speaker and seek callbacks stable. The React adapter owns range
+updates. Its `getItemKey` callback stays stable across scrolling and points
+to the new ID mapping whenever turns change. Relabeling can join adjacent
+turns; measurements stay with their IDs. A search can still target a merged
+member. Speaker review keeps unmerged rows, selection and individual seeks.
+Effects cancel replaced search and scroll frames and ignore detached observers.
+
+`bun test tests/meeting/virtualized-transcript.test.tsx` exercises the actual
+React adapter 3.13.24 and virtual-core 3.14.0. With `MEETILY_MEASURE_UI=1`,
+the fixture counts virtualizer-hook renders and key calls. It uses the React
+18.3.1 test renderer, 3,000 alternating synthetic turns, a 640 px mock
+viewport and 64 px rows. Counts exclude mount and scroll-idle timers. Five
+fresh Windows runs with Bun 1.3.10 before and after the renderer change gave:
+
+- 120 separate one-row scroll events: 240 → 120 list renders, 720,120 → 120
+  key calls; median time for the burst 171.8 → 84.8 ms.
+- 120 playback updates within a turn: 120 → 0 list renders, 360,000 → 0
+  key calls; median 37.4 → 3.1 ms. The outer component still checks playback
+  time; the next turn boundary renders and scrolls when follow is enabled.
+
+Variable-height relabels and same-count replacements are separate cases.
+Changed rows, measurements or widths can still require recalculation.
+Host load affects elapsed time. These synthetic counts do not measure
+frame rates, DOM layout, GPU work or the installed WebView.

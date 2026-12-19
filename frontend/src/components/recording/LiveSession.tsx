@@ -180,6 +180,9 @@ export function LiveSession({
     setHighlight(null);
     requestAnimationFrame(() => setHighlight(lineId));
   };
+  const identify = useCallback((speaker: string, segmentId?: string) => {
+    setIdentity({ speaker, transcriptId: segmentId || null });
+  }, []);
 
   return (
     <div ref={rootRef} className="relative flex h-full min-w-0 flex-1">
@@ -257,8 +260,8 @@ export function LiveSession({
             isStopping={isStopping}
             enableStreaming={isRecording && !isPaused}
             showConfidence
-            onRenameSpeaker={(speaker, segmentId) => setIdentity({ speaker, transcriptId: segmentId || null })}
-            onMergeSpeaker={(speaker) => setIdentity({ speaker, transcriptId: null })}
+            onRenameSpeaker={identify}
+            onMergeSpeaker={identify}
             highlightSegmentId={highlight}
             bottomInset={RECORD_CARD_CLEARANCE}
           />
@@ -298,7 +301,7 @@ export function LiveSession({
             speakers={detectedSpeakers}
             lines={lines}
             sessionKey={String(live?.startedAt ?? 'current')}
-            onIdentify={(speaker) => setIdentity({ speaker, transcriptId: null })}
+            onIdentify={identify}
             onMarkMe={(speaker) => renameSpeaker(speaker, 'You')}
             onJumpTo={jumpTo}
           />
