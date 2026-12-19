@@ -64,18 +64,18 @@ const labs = {
   couldNotChangeAutomation: 'Could not change meeting automation',
 
   // Claude Code CLI summary provider
-  claudeCliDescriptionPrefix: 'Summaries run through the ',
+  claudeCliDescriptionPrefix: 'For summaries, the ',
   claudeCliDescriptionSuffix:
-    ' command on this computer, so they use your Claude subscription instead of a pay-as-you-go API key. No key is stored here — the CLI handles sign-in.',
+    ' command on this computer can send meeting content to Claude. The CLI handles sign-in and normally uses your Claude subscription. Meetily does not store an API key for this provider.',
   claudeLookingForCli: 'Looking for the Claude Code CLI…',
   claudeFound: 'Found {version}',
+  claudeFoundNoVersion: 'Found Claude Code CLI',
   claudeSignedIn: 'Signed in',
   claudeSignedInAs: ' as {email}',
   claudePlan: ' · {plan} plan',
   claudeOrg: ' · {org}',
   claudeNotSignedInRun: 'Not signed in. Run ',
   claudeNotSignedInTail: ' in a terminal, then re-check.',
-  claudeCliNotFound: 'Claude Code CLI not found.',
   claudeInstall: 'Install Claude Code',
   claudeApiKeySet:
     " is set in this app's environment. The CLI prefers that key over your subscription, so summaries would be billed per token. Unset it to use the subscription.",
@@ -87,7 +87,7 @@ const labs = {
   claudeRecheck: 'Re-check',
   claudeTesting: 'Testing…',
   claudeTestCall: 'Test summary call',
-  claudeTestCallTitle: 'Send a one-word prompt through the CLI',
+  claudeTestCallTitle: 'Ask the CLI for a one-word response. This uses your subscription or incurs API charges.',
 
   // About
   aboutVersionLine: 'Version {version} · Privacy-first, on-device meeting assistant',

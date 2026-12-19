@@ -65,18 +65,18 @@ const labs: Messages['labs'] = {
   couldNotChangeAutomation: '无法更改会议自动化',
 
   // Claude Code CLI 摘要服务商
-  claudeCliDescriptionPrefix: '摘要通过本机的 ',
+  claudeCliDescriptionPrefix: '生成摘要时，本机的 ',
   claudeCliDescriptionSuffix:
-    ' 命令运行，因此会使用你的 Claude 订阅，而不是按量计费的 API 密钥。此处不存储密钥 —— CLI 会负责登录。',
+    ' 命令可能会将会议内容发送给 Claude。CLI 负责登录，通常使用你的 Claude 订阅。Meetily 不会为此服务商保存 API 密钥。',
   claudeLookingForCli: '正在查找 Claude Code CLI…',
   claudeFound: '已找到 {version}',
+  claudeFoundNoVersion: '已找到 Claude Code CLI',
   claudeSignedIn: '已登录',
   claudeSignedInAs: '（{email}）',
   claudePlan: ' · {plan} 套餐',
   claudeOrg: ' · {org}',
   claudeNotSignedInRun: '未登录。请在终端运行 ',
   claudeNotSignedInTail: '，然后重新检查。',
-  claudeCliNotFound: '未找到 Claude Code CLI。',
   claudeInstall: '安装 Claude Code',
   claudeApiKeySet:
     ' 已在本应用的环境中设置。CLI 会优先使用该密钥而非你的订阅，因此摘要将按 token 计费。要使用订阅，请取消设置该环境变量。',
@@ -88,7 +88,7 @@ const labs: Messages['labs'] = {
   claudeRecheck: '重新检查',
   claudeTesting: '测试中…',
   claudeTestCall: '测试摘要调用',
-  claudeTestCallTitle: '通过 CLI 发送一个单词的提示',
+  claudeTestCallTitle: '请 CLI 回复一个单词。此测试会消耗订阅额度或产生 API 费用。',
 
   // 关于
   aboutVersionLine: '版本 {version} · 隐私优先的本地会议助手',

@@ -86,9 +86,12 @@ const modelManagers = {
   enterApiKey: 'Enter your API key',
   unlockToEdit: 'Unlock to edit',
   lockToPreventEditing: 'Lock to prevent editing',
+  showApiKey: 'Show API key',
+  hideApiKey: 'Hide API key',
 
   // Claude output budget.
   maximumSummaryLength: 'Maximum summary length (optional)',
+  invalidSummaryMaxTokens: 'Maximum summary length must be a whole number between 1 and {maximum}, or left empty.',
   summaryMaxTokensHint:
     'Leave empty for the app default of {default} output tokens. You can choose up to {maximum} for this model. A higher limit allows longer summaries and may increase API usage. Incomplete responses are reported as errors.',
 

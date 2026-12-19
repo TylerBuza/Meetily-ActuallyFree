@@ -88,9 +88,12 @@ const modelManagers: Messages['modelManagers'] = {
   enterApiKey: '输入你的 API 密钥',
   unlockToEdit: '解锁以编辑',
   lockToPreventEditing: '锁定以防误改',
+  showApiKey: '显示 API 密钥',
+  hideApiKey: '隐藏 API 密钥',
 
   // Claude 输出上限。
   maximumSummaryLength: '摘要最大长度（可选）',
+  invalidSummaryMaxTokens: '摘要最大长度必须是 1 到 {maximum} 之间的整数，也可以留空。',
   summaryMaxTokensHint:
     '留空则使用应用默认的 {default} 个输出 token。此模型最多可选择 {maximum} 个。上限越高，摘要可以越长，也可能增加 API 用量。不完整的响应会报错。',
 
