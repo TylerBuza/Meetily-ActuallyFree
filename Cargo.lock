@@ -3638,6 +3638,7 @@ dependencies = [
  "lazy_static",
  "libloading 0.8.9",
  "log",
+ "meetily-mcp",
  "memory-stats",
  "ndarray",
  "nnnoiseless",
@@ -3689,6 +3690,23 @@ dependencies = [
  "winreg 0.55.0",
  "xz2",
  "zip 2.4.2",
+]
+
+[[package]]
+name = "meetily-mcp"
+version = "0.1.0"
+dependencies = [
+ "dirs 5.0.1",
+ "futures-util",
+ "hmac",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

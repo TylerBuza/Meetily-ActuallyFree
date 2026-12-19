@@ -58,6 +58,7 @@ pub mod anthropic;
 pub mod groq;
 pub mod openrouter;
 pub mod live_assistant;
+mod mcp_access;
 pub mod meeting_detection;
 pub mod minibar;
 pub mod parakeet_engine;
@@ -466,12 +467,9 @@ pub fn run() {
 
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            log_info!(
-                "Second app instance requested with args: {:?}, cwd: {:?}",
-                args,
-                cwd
-            );
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // Never include arbitrary launch arguments or paths in diagnostics.
+            log_info!("Second app instance requested");
 
             tray::focus_main_window(app);
         }));
@@ -732,6 +730,10 @@ pub fn run() {
             get_audio_devices,
             get_check_updates_on_launch,
             set_check_updates_on_launch,
+            mcp_access::mcp_access_status,
+            mcp_access::mcp_access_meetings,
+            mcp_access::mcp_access_approve,
+            mcp_access::mcp_access_revoke,
             app_update::download_app_update,
             app_update::cancel_app_update_download,
             app_update::install_downloaded_app_update,
