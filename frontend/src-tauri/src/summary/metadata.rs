@@ -12,6 +12,13 @@ const METADATA_FILE: &str = "metadata.json";
 const METADATA_TEMP_FILE_PREFIX: &str = ".metadata.json.";
 static METADATA_WRITE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+/// Serialize read-modify-rename sequences on the same recording metadata.
+/// A concurrent transcript replacement also updates duration and clears the
+/// detected language, and must preserve an explicit language preference.
+pub(crate) fn metadata_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    METADATA_WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub(crate) fn read_summary_language_from_metadata(folder: &Path) -> Result<Option<String>> {
     read_language_field_from_metadata(folder, SUMMARY_LANGUAGE_FIELD)
 }
@@ -61,7 +68,7 @@ fn write_language_field_to_metadata(
     field: &str,
     summary_language: Option<&str>,
 ) -> Result<()> {
-    let _guard = METADATA_WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = metadata_write_guard();
     let metadata_path = metadata_path(folder);
     let temp_path = metadata_temp_path(folder);
 

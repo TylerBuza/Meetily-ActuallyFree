@@ -30,6 +30,7 @@ impl NemotronDiarizationModel {
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
         loop {
+            crate::audio::retranscription::speakers::checkpoint()?;
             let count = file.read(&mut buffer)?;
             if count == 0 { break; }
             hasher.update(&buffer[..count]);
@@ -40,6 +41,7 @@ impl NemotronDiarizationModel {
         };
         // Do not truncate output channels to pretend an exact speaker count.
         // Arrival-ordered channels are model identities, not a clustering limit.
+        let _inference = crate::audio::retranscription::speakers::inference()?;
         let model = sortformer::Sortformer::with_config(path, None, config)?;
         Ok(Self { model })
     }
@@ -62,9 +64,12 @@ impl NemotronDiarizationModel {
 
     pub fn diarize(&mut self, samples: &[f32], sample_rate: u32) -> Result<DiarizationResult> {
         ensure!(sample_rate > 0, "Invalid sample rate");
-        ensure!(samples.iter().all(|v| v.is_finite()), "Invalid audio samples");
+        for block in samples.chunks(256 * 1024) {
+            crate::audio::retranscription::speakers::checkpoint()?;
+            ensure!(block.iter().all(|v| v.is_finite()), "Invalid audio samples");
+        }
         let audio = if sample_rate == 16000 { samples.to_vec() } else {
-            crate::audio::audio_processing::resample_audio(samples, sample_rate, 16000)
+            crate::audio::retranscription::speakers::resample(samples, sample_rate)?
         };
         let duration = audio.len() as f32 / 16000.0;
         if audio.is_empty() {
@@ -78,7 +83,8 @@ impl NemotronDiarizationModel {
             overlapped: false,
         }).collect();
         let snapshot = segments.clone();
-        for segment in &mut segments {
+        for (index, segment) in segments.iter_mut().enumerate() {
+            if index % 32 == 0 { crate::audio::retranscription::speakers::checkpoint()?; }
             segment.overlapped = snapshot.iter().any(|other| other.speaker != segment.speaker
                 && other.start < segment.end && other.end > segment.start);
         }

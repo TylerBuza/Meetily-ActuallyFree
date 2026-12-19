@@ -495,22 +495,22 @@ impl Sortformer {
         config: &DiarizationConfig,
         preds: &Array2<f32>,
         n_audio_samples: u64,
-    ) -> Vec<SpeakerSegment> {
+    ) -> Result<Vec<SpeakerSegment>> {
         let filtered_owned;
         let filtered_preds = if config.median_window > 1 {
-            filtered_owned = Self::median_filter(config, preds);
+            filtered_owned = Self::median_filter(config, preds)?;
             &filtered_owned
         } else {
             preds
         };
 
-        let mut segments = Self::binarize(config, filtered_preds);
+        let mut segments = Self::binarize(config, filtered_preds)?;
         for seg in &mut segments {
             seg.end = seg.end.min(n_audio_samples);
         }
         segments.retain(|s| s.end > s.start);
 
-        segments
+        Ok(segments)
     }
 
     /// Main diarization entry point
@@ -521,11 +521,7 @@ impl Sortformer {
         channels: u16,
     ) -> Result<Vec<SpeakerSegment>> {
         let (full_preds, n_audio_samples) = self.predict_raw(audio, sample_rate, channels)?;
-        Ok(Self::post_process(
-            &self.config,
-            &full_preds,
-            n_audio_samples,
-        ))
+        Self::post_process(&self.config, &full_preds, n_audio_samples)
     }
 
     /// Streaming diarization: process one audio chunk without resetting state.
@@ -551,11 +547,7 @@ impl Sortformer {
         let features = self.extract_mel_features(audio_16k_mono)?;
         let full_preds = self.process_features(&features)?;
 
-        Ok(Self::post_process(
-            &self.config,
-            &full_preds,
-            audio_16k_mono.len() as u64,
-        ))
+        Self::post_process(&self.config, &full_preds, audio_16k_mono.len() as u64)
     }
 
     /// Streaming diarization returning raw predictions without post-processing.
@@ -626,7 +618,7 @@ impl Sortformer {
 
             // Binarize with absolute sample offset
             let sample_offset = self.elapsed_samples as u64;
-            let mut segments = Self::post_process(&self.config, &chunk_preds, chunk_samples);
+            let mut segments = Self::post_process(&self.config, &chunk_preds, chunk_samples)?;
             for seg in &mut segments {
                 seg.start += sample_offset;
                 seg.end += sample_offset;
@@ -663,7 +655,7 @@ impl Sortformer {
 
         let sample_offset = self.elapsed_samples as u64;
         let mut segments =
-            Self::post_process(&self.config, &chunk_preds, remaining.len() as u64);
+            Self::post_process(&self.config, &chunk_preds, remaining.len() as u64)?;
         for seg in &mut segments {
             seg.start += sample_offset;
             seg.end += sample_offset;
@@ -703,6 +695,7 @@ impl Sortformer {
         let mut all_chunk_preds = Vec::new();
 
         for chunk_idx in 0..num_chunks {
+            let _inference = crate::audio::retranscription::speakers::inference()?;
             let start = chunk_idx * chunk_stride;
             let end = (start + feed_size).min(total_frames);
             let current_len = end - start;
@@ -1143,13 +1136,16 @@ impl Sortformer {
     }
 
     /// Apply median filter to predictions
-    fn median_filter(config: &DiarizationConfig, preds: &Array2<f32>) -> Array2<f32> {
+    fn median_filter(config: &DiarizationConfig, preds: &Array2<f32>) -> Result<Array2<f32>> {
         let window = config.median_window;
         let half = window / 2;
         let mut filtered = preds.clone();
 
         for spk in 0..NUM_SPEAKERS {
             for t in 0..preds.shape()[0] {
+                if t % 4096 == 0 {
+                    crate::audio::retranscription::speakers::checkpoint()?;
+                }
                 let start = t.saturating_sub(half);
                 let end = (t + half + 1).min(preds.shape()[0]);
 
@@ -1160,12 +1156,12 @@ impl Sortformer {
             }
         }
 
-        filtered
+        Ok(filtered)
     }
 
     /// Binarize 10ms predictions to segments, following NeMo's `binarization`: a segment starts
     /// when p > onset, ends when p < offset, then padding, min_duration_on and min_duration_off.
-    fn binarize(config: &DiarizationConfig, preds: &Array2<f32>) -> Vec<SpeakerSegment> {
+    fn binarize(config: &DiarizationConfig, preds: &Array2<f32>) -> Result<Vec<SpeakerSegment>> {
         let mut segments = Vec::new();
         let num_frames = preds.shape()[0];
         let frame_sec = FRAME_DURATION / UPSAMPLE_FACTOR as f32;
@@ -1184,6 +1180,9 @@ impl Sortformer {
             let mut in_seg = false;
             let mut seg_start = 0;
             for t in 0..num_frames {
+                if t % 4096 == 0 {
+                    crate::audio::retranscription::speakers::checkpoint()?;
+                }
                 let p = preds[[t, spk]];
                 let active = if p > config.onset {
                     true
@@ -1236,7 +1235,7 @@ impl Sortformer {
 
         // Sort by start time
         segments.sort_by_key(|s| (s.start, s.speaker_id));
-        segments
+        Ok(segments)
     }
 
     fn hann_window(window_length: usize) -> Vec<f32> {
@@ -1274,6 +1273,9 @@ impl Sortformer {
         let mut scratch = r2c.make_scratch_vec();
 
         for frame_idx in 0..num_frames {
+            if frame_idx % 1024 == 0 {
+                crate::audio::retranscription::speakers::checkpoint()?;
+            }
             let start = frame_idx * HOP_LENGTH;
 
             // Extract n_fft samples and multiply by zero-padded window
@@ -1303,20 +1305,35 @@ impl Sortformer {
         // The log_zero_guard handles zero values
 
         // 2. Apply preemphasis (NeMo uses preemph=0.97)
-        let preemphasized = support::apply_preemphasis(audio, PREEMPH);
+        let preemphasized = support::apply_preemphasis(audio, PREEMPH)?;
 
         // 3. STFT
         let spectrogram = Self::stft(&preemphasized)?;
 
-        // 4. Apply mel filterbank (with Slaney normalization)
-        let mel_spec = self.mel_basis.dot(&spectrogram);
+        Self::mel_from_spectrogram(&self.mel_basis, &spectrogram)
+    }
 
-        // 5. Log with guard value (NeMo uses log_zero_guard_value = 2^-24)
-        // NeMo uses normalize='NA' which means NO normalization
-        let log_mel_spec = mel_spec.mapv(|x| (x + LOG_ZERO_GUARD).ln());
-
-        // Transpose to (batch, time, features) - NeMo outputs (B, D, T), model expects (B, T, D)
-        Ok(Self::time_major_features(&log_mel_spec))
+    fn mel_from_spectrogram(basis: &Array2<f32>, spectrogram: &Array2<f32>) -> Result<Array3<f32>> {
+        // Each column is independent after STFT. Preserve the live single
+        // matrix operation, and bound queued work and scratch space to 10.24 s
+        // per multiplication without padding or resetting the recording clock.
+        const FRAMES: usize = 1024;
+        let project = |block: ndarray::ArrayView2<'_, f32>| {
+            let mut mel = basis.dot(&block);
+            mel.mapv_inplace(|x| (x + LOG_ZERO_GUARD).ln());
+            Self::time_major_features(&mel)
+        };
+        if spectrogram.ncols() <= FRAMES {
+            return Ok(project(spectrogram.view()));
+        }
+        let mut features = Array3::zeros((1, spectrogram.ncols(), basis.nrows()));
+        for (i, block) in spectrogram.axis_chunks_iter(Axis(1), FRAMES).enumerate() {
+            crate::audio::retranscription::speakers::checkpoint()?;
+            let start = i * FRAMES;
+            let end = start + block.ncols();
+            features.slice_mut(s![.., start..end, ..]).assign(&project(block));
+        }
+        Ok(features)
     }
 
     fn time_major_features(log_mel_spec: &Array2<f32>) -> Array3<f32> {
@@ -1336,11 +1353,35 @@ mod tests {
         let mut probabilities = Array2::zeros((100, NUM_SPEAKERS));
         for t in 10..50 { probabilities[[t, 0]] = 0.9; }
         for t in 30..40 { probabilities[[t, 1]] = 0.9; }
-        let segments = Sortformer::post_process(&DiarizationConfig::default(), &probabilities, 16000);
+        let segments = Sortformer::post_process(&DiarizationConfig::default(), &probabilities, 16000).unwrap();
         assert_eq!(segments.len(), 2);
         assert_eq!((segments[0].speaker_id,segments[0].start,segments[0].end),(0,1600,8000));
         assert_eq!((segments[1].speaker_id,segments[1].start,segments[1].end),(1,4800,6400));
-        assert!(Sortformer::post_process(&DiarizationConfig::default(), &Array2::zeros((100, NUM_SPEAKERS)),16000).is_empty());
+        assert!(Sortformer::post_process(&DiarizationConfig::default(), &Array2::zeros((100, NUM_SPEAKERS)),16000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_preemphasis_retains_the_previous_sample_across_checkpoints() {
+        let audio: Vec<f32> = (0..524_297).map(|i| (i % 141) as f32 / 141.0).collect();
+        let result = support::apply_preemphasis(&audio, PREEMPH).unwrap();
+        assert_eq!(result.len(), audio.len());
+        assert_eq!(result[0], audio[0]);
+        assert!(result[1..].iter().zip(audio.windows(2)).all(|(sample, pair)| {
+            *sample == pair[1] - PREEMPH * pair[0]
+        }));
+    }
+
+    #[test]
+    fn queued_mel_blocks_keep_every_frame_and_the_contiguous_layout() {
+        let basis = support::create_mel_filterbank(N_FFT, N_MELS, SAMPLE_RATE);
+        let spec = Array2::from_shape_fn((N_FFT / 2 + 1, 2051), |(band, time)| {
+            ((band * 13 + time) % 41) as f32 / 41.0
+        });
+        let expected = Sortformer::time_major_features(&basis.dot(&spec).mapv(|x| (x + LOG_ZERO_GUARD).ln()));
+        let actual = Sortformer::mel_from_spectrogram(&basis, &spec).unwrap();
+        assert_eq!(expected.dim(), actual.dim());
+        assert!(actual.is_standard_layout());
+        assert!(actual.iter().zip(expected.iter()).all(|(a, b)| (a - b).abs() < 1e-5));
     }
 
     #[test]
@@ -1418,7 +1459,7 @@ mod tests {
         for t in 10..30 {
             preds[[t, 0]] = 0.9;
         }
-        let segs = Sortformer::post_process(&DiarizationConfig::default(), &preds, 1_000_000);
+        let segs = Sortformer::post_process(&DiarizationConfig::default(), &preds, 1_000_000).unwrap();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].speaker_id, 0);
         assert_eq!(segs[0].start, 10 * 160);

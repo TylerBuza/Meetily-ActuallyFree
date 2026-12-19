@@ -64,7 +64,10 @@ export function useRecordingStart(
 
   // Cold auto-start can precede ConfigProvider hydration. Read the persisted
   // provider like the native start path, in parallel with the runtime check.
-  const prefetchSttModel = useCallback(async (isCurrent: () => boolean) => {
+  // Preflight checks availability only. Loading a singleton here could swap
+  // models under an in-flight batch. Native Start claims priority, waits for
+  // its checkpoint and loads the configured live model under the same lock.
+  const checkSttModel = useCallback(async (isCurrent: () => boolean) => {
     let transcriptModelConfig;
     try {
       [transcriptModelConfig] = await Promise.all([
@@ -82,25 +85,7 @@ export function useRecordingStart(
     try {
       if (preferParakeet) {
         await invoke('parakeet_init');
-        const hasModels = await invoke<boolean>('parakeet_has_available_models');
-        if (!hasModels) return false;
-        const alreadyLoaded = await invoke<boolean>('parakeet_is_model_loaded');
-        if (!alreadyLoaded) {
-          const models = await invoke<any[]>('parakeet_get_available_models');
-          const configured = transcriptModelConfig?.model;
-          const ready =
-            (configured && models.find((m: any) => m?.name === configured)) ||
-            models.find(
-              (m: any) =>
-                m?.status === 'Available' ||
-                (typeof m?.status === 'object' && m.status && 'Available' in m.status),
-            ) ||
-            models[0];
-          if (ready?.name && isCurrent()) {
-            await invoke('parakeet_load_model', { modelName: ready.name });
-          }
-        }
-        return true;
+        return await invoke<boolean>('parakeet_has_available_models');
       }
 
       // Whisper path (only if user explicitly chose localWhisper)
@@ -114,16 +99,9 @@ export function useRecordingStart(
       }
       if (!isCurrent()) return false;
       await invoke('whisper_init');
-      const hasModels = await invoke<boolean>('whisper_has_available_models');
-      if (!hasModels) return false;
-      const alreadyLoaded = await invoke<boolean>('whisper_is_model_loaded');
-      if (!alreadyLoaded && isCurrent()) {
-        const modelName = transcriptModelConfig?.model || 'large-v3';
-        await invoke('whisper_load_model', { modelName });
-      }
-      return true;
+      return await invoke<boolean>('whisper_has_available_models');
     } catch (error) {
-      console.error('Failed to prefetch STT model:', error);
+      console.error('Failed to check STT model:', error);
       return false;
     }
   }, [ensureLanguageReady]);
@@ -184,7 +162,7 @@ export function useRecordingStart(
       setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
       await invoke('stop_audio_level_monitoring').catch(() => undefined);
       if (!preparing()) return false;
-      const ready = await prefetchSttModel(preparing);
+      const ready = await checkSttModel(preparing);
       if (!preparing()) return false;
       if (typeof ready === 'object') {
         setStatus(RecordingStatus.ERROR, ready.message);
@@ -260,7 +238,7 @@ export function useRecordingStart(
   }, [
     claimStart,
     cancelPreflight,
-    prefetchSttModel,
+    checkSttModel,
     reportModelNotReady,
     meetings,
     setMeetingTitle,

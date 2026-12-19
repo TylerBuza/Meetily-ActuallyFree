@@ -549,6 +549,7 @@ pub fn run() {
 
             // Free Whisper/Parakeet VRAM a couple minutes after last STT use.
             audio::common::start_stt_idle_unloader();
+            audio::retranscription::start_notifications(_app.handle().clone());
 
             // Hydrate mic gain (and other recording prefs) into runtime atomics.
             let app_for_prefs = _app.handle().clone();
@@ -979,7 +980,8 @@ pub fn run() {
             utils::open_system_settings,
             // Retranscription commands
             audio::retranscription::start_retranscription_command,
-            audio::retranscription::cancel_retranscription_command,
+            audio::retranscription::control_retranscription,
+            audio::retranscription::retranscription_queue,
             audio::retranscription::is_retranscription_in_progress_command,
             // Import audio commands
             audio::import::select_and_validate_audio_command,
@@ -998,7 +1000,20 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
+                    audio::retranscription::QUEUE.close();
                     tauri::async_runtime::block_on(async {
+                        // Let cancelled workers reap converters and remove their
+                        // temporary files. A native inference may still be in
+                        // progress when quitting; it can no longer publish.
+                        if tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            audio::retranscription::QUEUE.drained(),
+                        ).await.is_err() {
+                            log::warn!("Finishing shutdown with a cancelled transcription still in native code");
+                        }
+                        // Uncommitted work is cancelled. Let any in-flight
+                        // commit finish its mirrors before closing SQLite.
+                        let _publication = audio::retranscription::PUBLICATION.lock().await;
                         // Clean up database connection and checkpoint WAL
                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
                             log::info!("Starting database cleanup...");

@@ -623,11 +623,30 @@ pub fn get_speech_chunks_with_thresholds_and_progress<F>(
     redemption_time_ms: u32,
     positive_speech_threshold: f32,
     negative_speech_threshold: f32,
-    mut progress_callback: F,
+    progress_callback: F,
 ) -> Result<Vec<SpeechSegment>>
 where
     F: FnMut(u32, usize) -> bool,
 {
+    get_speech_chunks_checked(
+        samples_mono_16k,
+        redemption_time_ms,
+        positive_speech_threshold,
+        negative_speech_threshold,
+        progress_callback,
+        || Ok(()),
+    )
+}
+
+pub(super) fn get_speech_chunks_checked(
+    samples_mono_16k: &[f32],
+    redemption_time_ms: u32,
+    positive_speech_threshold: f32,
+    negative_speech_threshold: f32,
+    mut progress_callback: impl FnMut(u32, usize) -> bool,
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<Vec<SpeechSegment>> {
+    checkpoint()?;
     let mut processor = ContinuousVadProcessor::new_with_thresholds(
         16000,
         redemption_time_ms,
@@ -637,13 +656,11 @@ where
 
     let total_samples = samples_mono_16k.len();
 
-    // For large files (>1 minute at 16kHz = 960,000 samples), process in chunks with progress logging
-    const LARGE_FILE_THRESHOLD: usize = 960_000;
     const CHUNK_SIZE: usize = 160_000; // 10 seconds at 16kHz
 
     let mut all_segments = Vec::new();
 
-    if total_samples > LARGE_FILE_THRESHOLD {
+    if total_samples > CHUNK_SIZE {
         info!("VAD: Processing large file ({} samples = {:.1}s), will log progress...",
               total_samples, total_samples as f64 / 16000.0);
 
@@ -653,6 +670,9 @@ where
         let total_chunks = (total_samples + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
         for chunk in samples_mono_16k.chunks(CHUNK_SIZE) {
+            // Percentage updates can be minutes apart in long recordings.
+            // Keep the VAD state intact while a background worker yields.
+            checkpoint()?;
             chunk_count += 1;
 
             let start_time = std::time::Instant::now();

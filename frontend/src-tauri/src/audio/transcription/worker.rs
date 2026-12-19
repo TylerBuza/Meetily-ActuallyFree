@@ -25,7 +25,7 @@ use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
 use crate::database::repositories::vocabulary::VocabularyRepository;
-use crate::diagnostics::{track, LiveEngine, LiveError, LivePhase, LiveWorker, Stage};
+use crate::diagnostics::{LiveEngine, LiveError, LivePhase, LiveWorker};
 use crate::state::AppState;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -72,10 +72,21 @@ fn should_emit_transcript(transcript: &str, _confidence: Option<f32>) -> bool {
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
-/// Optimized parallel transcription task ensuring ZERO chunk loss
+/// Own worker futures inside the dispatcher. Stop aborts and joins this task on
+/// a drain timeout; dropping a child JoinHandle would instead leave that worker
+/// free to use the next recording's model and emit into its transcript listener.
+async fn drive_workers(
+    dispatch: impl std::future::Future<Output = ()>,
+    workers: Vec<impl std::future::Future<Output = ()>>,
+) {
+    tokio::join!(dispatch, futures_util::future::join_all(workers));
+}
+
+/// Dispatch and transcribe on one owned task, separate from capture.
 pub fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    transcription_engine: TranscriptionEngine,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         info!("🚀 Starting optimized parallel transcription task - guaranteeing zero chunk loss");
@@ -91,23 +102,6 @@ pub fn start_transcription_task<R: Runtime>(
             None => None,
         };
 
-        // Initialize transcription engine (Whisper or Parakeet based on config)
-        let transcription_engine = match track(
-            Stage::LiveTranscriptionInit,
-            super::engine::get_or_init_transcription_engine(&app),
-        ).await {
-            Ok(engine) => engine,
-            Err(e) => {
-                error!("Failed to initialize transcription engine: {}", e);
-                let _ = app.emit("transcription-error", serde_json::json!({
-                    "error": e,
-                    "userMessage": "Recording failed: Unable to initialize speech recognition. Please check your model settings.",
-                    "actionable": true
-                }));
-                return;
-            }
-        };
-
         // Create parallel workers for faster processing while preserving ALL chunks
         const NUM_WORKERS: usize = 1; // Serial processing ensures transcripts emit in chronological order
         let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
@@ -120,14 +114,9 @@ pub fn start_transcription_task<R: Runtime>(
 
         info!("📊 Starting {} transcription worker{} (serial mode for ordered emission)", NUM_WORKERS, if NUM_WORKERS == 1 { "" } else { "s" });
 
-        // Spawn worker tasks
-        let mut worker_handles = Vec::new();
+        let mut workers = Vec::new();
         for worker_id in 0..NUM_WORKERS {
-            let engine_clone = match &transcription_engine {
-                TranscriptionEngine::Whisper(e) => TranscriptionEngine::Whisper(e.clone()),
-                TranscriptionEngine::Parakeet(e) => TranscriptionEngine::Parakeet(e.clone()),
-                TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
-            };
+            let engine_clone = transcription_engine.clone();
             let app_clone = app.clone();
             let vocabulary_clone = vocabulary.clone();
             let work_receiver_clone = work_receiver.clone();
@@ -135,7 +124,7 @@ pub fn start_transcription_task<R: Runtime>(
             let input_finished_clone = input_finished.clone();
             let chunks_queued_clone = chunks_queued.clone();
 
-            let worker_handle = tokio::spawn(async move {
+            workers.push(async move {
                 let live = LiveWorker::start(match &engine_clone {
                     TranscriptionEngine::Whisper(_) => LiveEngine::Whisper,
                     TranscriptionEngine::Parakeet(_) => LiveEngine::Parakeet,
@@ -171,6 +160,9 @@ pub fn start_transcription_task<R: Runtime>(
 
                     match chunk {
                         Some(chunk) => {
+                            // A backlogged channel can always be immediately ready.
+                            // Let an abort take effect before another native call.
+                            tokio::task::yield_now().await;
                             // PERFORMANCE OPTIMIZATION: Reduce logging in hot path
                             // Only log every 10th chunk per worker to reduce I/O overhead
                             let should_log_this_chunk = chunk.chunk_id % 10 == 0;
@@ -257,14 +249,15 @@ pub fn start_transcription_task<R: Runtime>(
                             Ok((transcript, confidence_opt, is_partial)) => {
                                 if nemotron_remote {
                                     live.enter(LivePhase::SpeakerLookup);
-                                    // Inference runs concurrently with ASR. Wait only for bounded
-                                    // lookahead here, never on the capture or Tokio worker thread.
-                                    chunk_source = tokio::task::spawn_blocking(move || {
+                                    // A bounded lookup must finish before the live session is
+                                    // replaced. Hand off Tokio's scheduler while staying scoped
+                                    // to this worker, even on a dispatcher abort.
+                                    chunk_source = tokio::task::block_in_place(move || {
                                         let label = crate::diarization::live_nemotron::label(chunk_timestamp, chunk_duration)?;
                                         let name = profile_samples.as_deref()
                                             .and_then(|samples| crate::diarization::voice_profiles::name_live_nemotron_turn(&label, samples));
                                         Some(name.unwrap_or(label))
-                                    }).await.ok().flatten().unwrap_or_else(|| "Guest".into());
+                                    }).unwrap_or_else(|| "Guest".into());
                                     live.enter(LivePhase::HandlingResult);
                                 }
                                     let confidence_str = match confidence_opt {
@@ -423,47 +416,28 @@ pub fn start_transcription_task<R: Runtime>(
                 live.enter(LivePhase::Finished);
                 info!("👷 Worker {} completed", worker_id);
             });
-
-            worker_handles.push(worker_handle);
         }
 
-        // Main dispatcher: receive chunks and distribute to workers
-        let mut receiver = transcription_receiver;
-        while let Some(chunk) = receiver.recv().await {
-            let queued = chunks_queued.fetch_add(1, Ordering::SeqCst) + 1;
-            info!(
-                "📥 Dispatching chunk {} to workers (total queued: {})",
-                chunk.chunk_id, queued
-            );
-
-            if let Err(_) = work_sender.send(chunk) {
-                error!("❌ Failed to send chunk to workers - this should not happen!");
-                break;
+        let dispatch = async {
+            let mut receiver = transcription_receiver;
+            while let Some(chunk) = receiver.recv().await {
+                let queued = chunks_queued.fetch_add(1, Ordering::SeqCst) + 1;
+                info!("📥 Dispatching chunk {} to workers (total queued: {})", chunk.chunk_id, queued);
+                if work_sender.send(chunk).is_err() {
+                    error!("Failed to send chunk to workers");
+                    break;
+                }
             }
-        }
 
-        // Signal that input is finished
-        input_finished.store(true, Ordering::SeqCst);
-        drop(work_sender); // Close the channel to signal workers
-
-        let total_chunks_queued = chunks_queued.load(Ordering::SeqCst);
-        info!("📭 Input finished with {} total chunks queued. Waiting for all {} workers to complete...",
-              total_chunks_queued, NUM_WORKERS);
-
-        // Emit final chunk count to frontend
-        let _ = app.emit("transcription-queue-complete", serde_json::json!({
-            "total_chunks": total_chunks_queued,
-            "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
-        }));
-
-        // Wait for all workers to complete
-        for (worker_id, handle) in worker_handles.into_iter().enumerate() {
-            if let Err(e) = handle.await {
-                error!("❌ Worker {} panicked: {:?}", worker_id, e);
-            } else {
-                info!("✅ Worker {} completed successfully", worker_id);
-            }
-        }
+            input_finished.store(true, Ordering::SeqCst);
+            drop(work_sender);
+            let total_chunks_queued = chunks_queued.load(Ordering::SeqCst);
+            let _ = app.emit("transcription-queue-complete", serde_json::json!({
+                "total_chunks": total_chunks_queued,
+                "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
+            }));
+        };
+        drive_workers(dispatch, workers).await;
 
         // Final verification with retry logic to catch any stragglers
         let mut verification_attempts = 0;
@@ -693,6 +667,24 @@ fn format_recording_time(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::should_emit_transcript;
+
+    #[tokio::test]
+    async fn aborting_a_timed_out_drain_cannot_detach_workers() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (unblock, wait) = tokio::sync::oneshot::channel();
+        let (publish, published) = tokio::sync::oneshot::channel();
+        let worker = async move {
+            started.send(()).unwrap();
+            let _ = wait.await;
+            let _ = publish.send(());
+        };
+        let dispatcher = tokio::spawn(super::drive_workers(std::future::ready(()), vec![worker]));
+        ready.await.unwrap();
+        dispatcher.abort();
+        assert!(dispatcher.await.unwrap_err().is_cancelled());
+        assert!(unblock.send(()).is_err());
+        assert!(published.await.is_err());
+    }
 
     #[test]
     fn short_transcript_is_not_rejected_by_placeholder_confidence() {

@@ -35,6 +35,7 @@ pub async fn set_parakeet_gpu_enabled(value: bool) -> Result<(), String> {
     if value && !cfg!(windows) { return Err("Parakeet DirectML acceleration is Windows-only".into()); }
     let previous = enabled();
     if previous == value { return Ok(()); }
+    let _lease = crate::audio::common::try_manual_stt_access()?;
     let engine = {
         let guard = super::commands::PARAKEET_ENGINE.lock().map_err(|_| "Parakeet engine lock poisoned")?;
         guard.as_ref().cloned()

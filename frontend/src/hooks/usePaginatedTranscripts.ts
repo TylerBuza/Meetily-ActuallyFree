@@ -89,6 +89,7 @@ export function usePaginatedTranscripts({ meetingId }: UsePaginatedTranscriptsPr
     const snapshot = useRef(state);
     const activeMeeting = useRef<string | null>(null);
     const loadedMeeting = useRef<string | null>(null);
+    const latestRefresh = useRef<Promise<void> | null>(null);
 
     // Search, the scroll listener and the intersection observer can all request
     // the same page before React renders. Claim its snapshot synchronously.
@@ -99,7 +100,10 @@ export function usePaginatedTranscripts({ meetingId }: UsePaginatedTranscriptsPr
     }, []);
     const owns = useCallback((request: Snapshot) =>
         snapshot.current === request && activeMeeting.current === meetingId, [meetingId]);
-    const reset = useCallback(() => publish(initialState()), [publish]);
+    const reset = useCallback(() => {
+        latestRefresh.current = null;
+        publish(initialState());
+    }, [publish]);
 
     const loadMore = useCallback(async () => {
         if (!meetingId || !owns(state) || state.metadata?.id !== meetingId ||
@@ -145,13 +149,24 @@ export function usePaginatedTranscripts({ meetingId }: UsePaginatedTranscriptsPr
             if (refresh) throw err;
         }
     }, [meetingId, owns, publish]);
-    const refetch = useCallback(() => loadFirst(true), [loadFirst]);
+    const refetch = useCallback(() => {
+        if (!meetingId || activeMeeting.current !== meetingId) return Promise.resolve();
+        const done: Promise<void> = loadFirst(true).then(() => {
+            // Auto-summary must wait for the newest successful replacement,
+            // even when another refresh superseded this commit's page read.
+            const next = latestRefresh.current;
+            if (activeMeeting.current === meetingId && next && next !== done) return next;
+        });
+        latestRefresh.current = done;
+        return done;
+    }, [meetingId, loadFirst]);
 
     useEffect(() => {
         activeMeeting.current = meetingId;
         // An effect replay on the same route can join the initial request.
         if (loadedMeeting.current !== meetingId) {
             loadedMeeting.current = meetingId;
+            latestRefresh.current = null;
             if (meetingId) void loadFirst(false);
             else reset();
         }

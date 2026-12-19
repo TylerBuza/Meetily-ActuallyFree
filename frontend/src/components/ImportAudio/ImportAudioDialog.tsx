@@ -33,6 +33,7 @@ import {
 } from '../ui/select';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
+import { usePostCallJobs } from '@/contexts/PostCallJobsContext';
 import { useImportAudio, ImportResult } from '@/hooks/useImportAudio';
 import { useRouter } from 'next/navigation';
 import { useSidebar } from '../Sidebar/SidebarProvider';
@@ -73,6 +74,7 @@ export function ImportAudioDialog({
 }: ImportAudioDialogProps) {
   const router = useRouter();
   const { refetchMeetings } = useSidebar();
+  const recording = usePostCallJobs()?.snapshot?.recording;
   const { selectedLanguage, transcriptModelConfig } = useConfig();
 
   const [title, setTitle] = useState('');
@@ -84,6 +86,7 @@ export function ImportAudioDialog({
   // Do NOT initialize from the `open` prop: if the component mounts with open=true
   // (e.g. drag-drop path), we still need the initialization effect to run.
   const prevOpenRef = useRef(false);
+  const background = useRef(false);
 
   // Use centralized model fetching hook
   const {
@@ -98,12 +101,14 @@ export function ImportAudioDialog({
   const handleImportComplete = useCallback((result: ImportResult) => {
     toast.success(`Import complete! ${result.segments_count} segments created.`);
 
-    // Refresh meetings list then navigate to the imported meeting
+    // A background import can resume as Stop opens the just-recorded
+    // meeting. Never navigate away from that handoff on its behalf.
     refetchMeetings();
     onComplete?.();
+    if (!open) return;
     onOpenChange(false);
-    router.push(`/meeting-details?id=${result.meeting_id}`);
-  }, [router, refetchMeetings, onComplete, onOpenChange]);
+    if (!recording && !background.current) router.push(`/meeting-details?id=${result.meeting_id}`);
+  }, [router, refetchMeetings, onComplete, onOpenChange, open, recording]);
 
   const handleImportError = useCallback((error: string) => {
     toast.error('Import failed', { description: error });
@@ -131,9 +136,10 @@ export function ImportAudioDialog({
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = open;
+    if (isProcessing && (!open || recording)) background.current = true;
 
     // Only initialize when transitioning from closed (false) to open (true)
-    if (open && !wasOpen) {
+    if (open && !wasOpen && !isProcessing) {
       reset();
       resetSelection();
       setTitle('');
@@ -153,7 +159,7 @@ export function ImportAudioDialog({
       // Fetch available models using centralized hook
       fetchModels();
     }
-  }, [open, preselectedFile, selectedLanguage, transcriptModelConfig, reset, resetSelection, validateFile, fetchModels]);
+  }, [open, isProcessing, recording, preselectedFile, selectedLanguage, transcriptModelConfig, reset, resetSelection, validateFile, fetchModels]);
 
   // Update title when fileInfo changes
   useEffect(() => {
@@ -188,6 +194,7 @@ export function ImportAudioDialog({
   const handleStartImport = async () => {
     if (!fileInfo) return;
 
+    background.current = false;
     await startImport(
       fileInfo.path,
       title || fileInfo.filename,
@@ -199,39 +206,15 @@ export function ImportAudioDialog({
 
   const handleCancel = async () => {
     if (isProcessing) {
-      await cancelImport();
+      if (!(await cancelImport())) return;
       toast.info('Import cancelled');
     }
     onOpenChange(false);
   };
 
-  // Prevent closing during processing
-  const handleOpenChange = (newOpen: boolean) => {
-    if (!newOpen && isProcessing) {
-      return;
-    }
-    onOpenChange(newOpen);
-  };
-
-  const handleEscapeKeyDown = (event: KeyboardEvent) => {
-    if (isProcessing) {
-      event.preventDefault();
-    }
-  };
-
-  const handleInteractOutside = (event: Event) => {
-    if (isProcessing) {
-      event.preventDefault();
-    }
-  };
-
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent
-        className="sm:max-w-[500px]"
-        onEscapeKeyDown={handleEscapeKeyDown}
-        onInteractOutside={handleInteractOutside}
-      >
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {isProcessing ? (
@@ -258,7 +241,7 @@ export function ImportAudioDialog({
           </DialogTitle>
           <DialogDescription>
             {isProcessing
-              ? progress?.message || 'Processing audio...'
+              ? 'You can close this window and start a recording. Reopen Import to check progress.'
               : error
               ? 'An error occurred during import'
               : 'Import an audio file to create a new meeting with transcripts'}
@@ -420,7 +403,11 @@ export function ImportAudioDialog({
                   <span>{Math.round(progress.progress_percentage)}%</span>
                 </div>
               </div>
-              <p className="text-sm text-muted-foreground text-center">{progress.message}</p>
+              <p className="text-sm text-muted-foreground text-center">
+                {recording && progress.stage !== 'saving' && progress.stage !== 'complete'
+                  ? 'Recording takes priority. Import resumes after Stop.'
+                  : progress.message}
+              </p>
             </div>
           )}
 
@@ -449,10 +436,14 @@ export function ImportAudioDialog({
             </>
           )}
           {isProcessing && (
-            <Button variant="outline" onClick={handleCancel}>
-              <X className="h-4 w-4 mr-2" />
-              Cancel
-            </Button>
+            <>
+              <Button variant="outline" onClick={handleCancel}
+                disabled={progress?.stage === 'saving' || progress?.stage === 'complete'}>
+                <X className="h-4 w-4 mr-2" />
+                Cancel import
+              </Button>
+              <Button onClick={() => onOpenChange(false)}>Run in background</Button>
+            </>
           )}
           {error && (
             <>

@@ -4,7 +4,7 @@ use crate::parakeet_engine::{DownloadProgress, ModelInfo, ModelStatus, ParakeetE
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use tauri::{command, AppHandle, Emitter, Manager, Runtime};
+use tauri::{command, AppHandle, Emitter, Runtime};
 
 // Global parakeet engine
 pub static PARAKEET_ENGINE: Mutex<Option<Arc<ParakeetEngine>>> = Mutex::new(None);
@@ -77,6 +77,7 @@ pub async fn parakeet_load_model<R: Runtime>(
     app_handle: AppHandle<R>,
     model_name: String,
 ) -> Result<(), String> {
+    let _lease = crate::audio::common::try_manual_stt_access()?;
     track(
         Stage::ParakeetLoad,
         parakeet_load_model_inner(app_handle, model_name),
@@ -198,6 +199,7 @@ pub async fn parakeet_has_available_models() -> Result<bool, String> {
 
 #[command]
 pub async fn parakeet_validate_model_ready() -> Result<String, String> {
+    let _lease = crate::audio::common::try_manual_stt_access()?;
     let engine = {
         let guard = PARAKEET_ENGINE.lock().unwrap();
         guard.as_ref().cloned()
@@ -248,61 +250,19 @@ pub async fn parakeet_validate_model_ready() -> Result<String, String> {
 }
 
 /// Internal version of parakeet_validate_model_ready that respects user's transcript config
-/// This matches whisper_validate_model_ready_with_config for consistency
-pub async fn parakeet_validate_model_ready_with_config<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-) -> Result<String, String> {
+/// Live Start passes one settings snapshot and retains this exact engine.
+pub(crate) async fn parakeet_validate_model_ready_with_config(
+    configured: String,
+) -> Result<Arc<ParakeetEngine>, String> {
     let engine = {
         let guard = PARAKEET_ENGINE.lock().unwrap();
         guard.as_ref().cloned()
     };
 
     if let Some(engine) = engine {
-        // Check if a model is currently loaded
-        if engine.is_model_loaded().await {
-            if let Some(current_model) = engine.get_current_model().await {
-                log::info!("Parakeet model already loaded: {}", current_model);
-                return Ok(current_model);
-            }
-        }
-
-        // No model loaded - try to load user's configured model from transcript config
-        let model_to_load = match crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.state(),
-            None,
-        )
-        .await
-        {
-            Ok(Some(config)) => {
-                log::info!(
-                    "Got transcript config from API - provider: {}, model: {}",
-                    config.provider,
-                    config.model
-                );
-                if config.provider == "parakeet" && !config.model.is_empty() {
-                    log::info!("Using user's configured Parakeet model: {}", config.model);
-                    Some(config.model)
-                } else {
-                    log::info!(
-                        "API config uses non-Parakeet provider ({}) or empty model, will auto-select",
-                        config.provider
-                    );
-                    None
-                }
-            }
-            Ok(None) => {
-                log::info!("No transcript config found in API, will auto-select Parakeet model");
-                None
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to get transcript config from API: {}, will auto-select Parakeet model",
-                    e
-                );
-                None
-            }
-        };
+        // A resident model can be the post-call choice. Resolve the live
+        // preference first; load_model handles a matching resident safely.
+        let model_to_load = (!configured.is_empty()).then_some(configured);
 
         // Check available models
         let models = engine
@@ -362,7 +322,7 @@ pub async fn parakeet_validate_model_ready_with_config<R: tauri::Runtime>(
             .await
             .map_err(|e| format!("Failed to load Parakeet model {}: {}", model_name, e))?;
 
-        Ok(model_name)
+        Ok(engine)
     } else {
         Err("Parakeet engine not initialized".to_string())
     }
@@ -373,6 +333,7 @@ pub async fn parakeet_transcribe_audio(
     audio_data: Vec<f32>,
     vocabulary: Option<String>,
 ) -> Result<String, String> {
+    let _lease = crate::audio::common::try_manual_stt_access()?;
     let engine = {
         let guard = PARAKEET_ENGINE.lock().unwrap();
         guard.as_ref().cloned()
@@ -600,6 +561,7 @@ pub async fn parakeet_retry_download<R: Runtime>(
 
 #[command]
 pub async fn parakeet_delete_corrupted_model(model_name: String) -> Result<String, String> {
+    let _lease = crate::audio::common::try_model_removal()?;
     let engine = {
         let guard = PARAKEET_ENGINE.lock().unwrap();
         guard.as_ref().cloned()

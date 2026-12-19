@@ -52,6 +52,11 @@ mock.module('@/lib/meeting-actions', () => ({ renameMeeting: empty }));
 mock.module('@/lib/workspace-api', () => ({ announceChange: empty, getMeetingGroup: async () => null, setMeetingGroup: empty }));
 mock.module('@/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({}) }));
 mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({}) }));
+mock.module('@/contexts/PostCallJobsContext', () => ({
+  useMeetingJobs: () => ({ idle: true, admitting: false, resolved: true, commitRevision: 0 }),
+  postCallMarker: () => 'fixture',
+  savePostCallMarker: empty,
+}));
 mock.module('@/contexts/WorkspaceContext', () => ({ useWorkspace: () => ({ people: [] }) }));
 mock.module('@/hooks/useMeetingAudio', () => ({
   PLAYBACK_RATES: [], SLOW_PLAYBACK_RATES: [], useMeetingAudio: () => ({ status: 'ready', seek }),

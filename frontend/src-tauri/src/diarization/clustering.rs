@@ -15,18 +15,25 @@ pub fn agglomerative(
     embeddings: &[Vec<f32>],
     num_speakers: Option<usize>,
     threshold: f32,
-) -> Vec<usize> {
+) -> anyhow::Result<Vec<usize>> {
     let n = embeddings.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if n == 1 {
-        return vec![0];
+        return Ok(vec![0]);
     }
 
     // Pairwise cosine distance matrix.
-    let mut dist = vec![vec![0f32; n]; n];
+    let mut dist = Vec::with_capacity(n);
     for i in 0..n {
+        if i % 128 == 0 {
+            crate::audio::retranscription::speakers::checkpoint()?;
+        }
+        dist.push(vec![0f32; n]);
+    }
+    for i in 0..n {
+        crate::audio::retranscription::speakers::checkpoint()?;
         for j in (i + 1)..n {
             let d = 1.0 - dot(&embeddings[i], &embeddings[j]);
             dist[i][j] = d;
@@ -57,6 +64,11 @@ pub fn agglomerative(
         let mut bi = 0usize;
         let mut bj = 0usize;
         for i in 0..n {
+            // Each merge scans the active pairs again. Preserve the matrix
+            // and the current minimum while a recording has priority.
+            if i % 128 == 0 {
+                crate::audio::retranscription::speakers::checkpoint()?;
+            }
             if !active[i] {
                 continue;
             }
@@ -111,17 +123,22 @@ pub fn agglomerative(
     // passes (spherical k-means). AHC gives a good partition; reassignment
     // cleans boundary points that average-linkage left in the wrong cluster.
     if target.is_some() && next >= 2 {
-        refine_centroids(embeddings, &mut labels, next, 8);
+        refine_centroids(embeddings, &mut labels, next, 8)?;
     }
 
-    labels
+    Ok(labels)
 }
 
 /// Iterative nearest-centroid reassignment on unit embeddings.
-fn refine_centroids(embeddings: &[Vec<f32>], labels: &mut [usize], k: usize, iters: usize) {
+fn refine_centroids(
+    embeddings: &[Vec<f32>],
+    labels: &mut [usize],
+    k: usize,
+    iters: usize,
+) -> anyhow::Result<()> {
     let n = embeddings.len();
     if n == 0 || k == 0 {
-        return;
+        return Ok(());
     }
     let dim = embeddings[0].len();
     for _ in 0..iters {
@@ -129,6 +146,9 @@ fn refine_centroids(embeddings: &[Vec<f32>], labels: &mut [usize], k: usize, ite
         let mut cents = vec![vec![0f32; dim]; k];
         let mut counts = vec![0f32; k];
         for i in 0..n {
+            if i % 128 == 0 {
+                crate::audio::retranscription::speakers::checkpoint()?;
+            }
             let c = labels[i].min(k - 1);
             counts[c] += 1.0;
             for d in 0..dim {
@@ -151,6 +171,9 @@ fn refine_centroids(embeddings: &[Vec<f32>], labels: &mut [usize], k: usize, ite
         let mut changed = false;
         let mut proposed = labels.to_vec();
         for i in 0..n {
+            if i % 128 == 0 {
+                crate::audio::retranscription::speakers::checkpoint()?;
+            }
             let mut best = labels[i].min(k - 1);
             let mut best_sim = f32::NEG_INFINITY;
             for c in 0..k {
@@ -194,6 +217,7 @@ fn refine_centroids(embeddings: &[Vec<f32>], labels: &mut [usize], k: usize, ite
         }
         *lab = map[old].unwrap();
     }
+    Ok(())
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -217,7 +241,7 @@ mod tests {
             vec![0.0, 1.0],
             vec![0.01, 0.99],
         ];
-        let labels = agglomerative(&embeddings, Some(2), 0.60);
+        let labels = agglomerative(&embeddings, Some(2), 0.60).unwrap();
         assert_eq!(labels.iter().copied().max().unwrap() + 1, 2);
         assert_eq!(labels[0], labels[1]);
         assert_eq!(labels[2], labels[3]);
@@ -227,7 +251,7 @@ mod tests {
     #[test]
     fn threshold_keeps_obvious_speakers_apart() {
         let embeddings = vec![vec![1.0, 0.0], vec![0.99, 0.01], vec![0.0, 1.0]];
-        let labels = agglomerative(&embeddings, None, 0.20);
+        let labels = agglomerative(&embeddings, None, 0.20).unwrap();
         assert_eq!(labels[0], labels[1]);
         assert_ne!(labels[0], labels[2]);
     }

@@ -168,6 +168,8 @@ test('cold auto-start waits for saved Whisper and language IPC; manual retry rec
   expect(sync.mock.calls).toEqual([['zh'], ['zh']]);
   expect(commands).toContain('whisper_init');
   expect(commands).not.toContain('parakeet_init');
+  expect(commands).not.toContain('whisper_is_model_loaded');
+  expect(commands).not.toContain('whisper_load_model');
   expect(capture).toHaveBeenCalledTimes(1);
 });
 
@@ -179,6 +181,8 @@ test('tray start with saved Parakeet does not wait for Whisper IPC', async () =>
   await act(async () => launchRecording(noop, { tray: true }));
   expect(commands).toContain('parakeet_init');
   expect(commands).not.toContain('whisper_init');
+  expect(commands).not.toContain('parakeet_is_model_loaded');
+  expect(commands).not.toContain('parakeet_load_model');
   expect(capture).toHaveBeenCalledTimes(1);
   await act(async () => finish());
 });

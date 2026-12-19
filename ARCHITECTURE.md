@@ -524,10 +524,10 @@ silently rename that person in every other meeting. Removing a name deletes the
 mapping and restores the lowest available `Speaker N` label. Blank Save and the
 explicit **Remove name** action share this operation.
 
-Retranscription replaces transcript rows, so it also deletes that meeting's
-person mappings and prunes orphan people in the same transaction. Meeting
-deletion performs the same explicit cleanup even if SQLite foreign-key
-enforcement differs across legacy databases.
+Retranscription replaces transcript rows in one transaction and carries forward
+overlapping manually named ranges. Existing meeting-level people mappings are
+retained. Meeting deletion explicitly removes its mappings and prunes orphan
+people even if SQLite foreign-key enforcement differs across legacy databases.
 
 Person Q&A is loaded in Rust by `ask_person`; React never supplies its own
 corpus. Context contains only the person's mapped messages plus user-visible
@@ -538,15 +538,16 @@ profile UI discloses; local providers keep it on-device.
 
 ### Automatic post-call pipeline
 
-`source=recording` transfers control to `PostCallProcessingDialog.tsx`:
+`source=recording` displays the choice in `PostCallProcessingDialog.tsx`.
+Admitted work belongs to the [native retranscription queue](docs/RETRANSCRIPTION_QUEUE.md):
 
 ```text
 save live meeting and retained tracks
   -> ask for total speakers (exact count recommended; Auto-detect optional)
-  -> retranscribe mic.mp4 and system.mp4 independently, unless skipped with X
-  -> refetch replaced transcript rows
-  -> diarize using the selected exact count or threshold-based Auto-detect
-  -> refetch persisted labels
+  -> either keep saved live rows or queue ASR and the selected speaker engine
+  -> process retained source tracks independently when both are available
+  -> commit the replacement and refresh the matching view
+  -> identify speakers and commit labels, then refresh the matching view again
   -> if Auto Summary is enabled, summarize fresh SQLite transcript rows
   -> otherwise leave the summary empty for manual generation
 ```
@@ -562,26 +563,19 @@ These hints are trusted only when that diarization run actually used both
 retained source tracks; legacy mixed recordings must still rely on clustering
 and voiceprint evidence.
 
-Do not start automatic diarization without the user's explicit Auto-detect
-choice, or generate a summary before this sequence. The count-prompt X skips
-only retranscription: it keeps the live rows, still runs the selected exact or
-automatic diarization, refetches labels, and then releases the post-call
-completion gate. The Auto Summary preference decides whether that completion
-starts a summary.
-Register retranscription listeners before invoking Rust,
-filter events by meeting ID, and clean them once. Model fallback stays within the
-configured local provider. Timeout cancellation waits for the native reservation
-to clear before retry. Pre-diarization and post-diarization refresh failures are
-distinct retry stages. Workflow refetch failures reject without replacing the
-already-mounted page with its initial fatal-load screen.
+“Keep live transcript”, X, and Escape resolve the choice without either pass.
+After ASR commits, a failed or cancelled speaker pass can be retried by itself.
+Register for native snapshots before the first read and ignore older revisions.
+Controls target the job ID; requests to pause or cancel take effect at worker
+checkpoints. Model fallback stays within the configured local provider. A
+failed view refresh can be retried without rerunning a committed pass.
 
-When Auto Summary is enabled, summary generation is gated by both the initial
-summary lookup and post-call completion. It fetches all current rows directly
-from SQLite, not the paginated React page. With Auto Summary disabled, post-call
-processing still completes and the empty summary remains available for manual
-generation. Both success-toast and delayed navigation paths must preserve
-`source=recording`. Completed meeting IDs are recorded in `sessionStorage` to
-prevent React remount duplication.
+Auto Summary requires the initial summary lookup, an idle matching meeting,
+no live recording, a resolved choice, and a successful view refresh through the
+newest commit. It fetches current rows directly from SQLite. With Auto Summary
+disabled, post-call processing still completes and the empty summary remains
+available for manual generation. Preserve `source=recording` through recording
+handoff and post-call queue links.
 
 Post-call summary start uses two levels of ownership: a module-level in-flight
 promise deduplicates React remounts/StrictMode while setup is running, and
@@ -590,11 +584,9 @@ promise deduplicates React remounts/StrictMode while setup is running, and
 fetch, or invoke failures clear the provisional claim so retry remains possible.
 Do not mark summary start before backend acceptance.
 
-If audio saving was disabled or retained audio is unavailable, enhancement and
-diarization are impossible. The error state offers **Use live transcript**, which
-refetches the saved live rows and unblocks the sequence instead of trapping the
-user in a retry loop. Those rows are summarized only when Auto Summary is
-enabled or the user generates a summary manually.
+If retained audio is unavailable, the job fails with the previous transcript
+intact. **Keep live transcript** lets the user finish the handoff using the
+saved rows.
 
 Claude summary output uses the optional `summaryMaxTokens` setting and a shared
 Rust/UI catalog in `src/lib/claude-output-limits.json`. The application default

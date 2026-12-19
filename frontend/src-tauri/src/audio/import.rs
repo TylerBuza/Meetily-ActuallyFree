@@ -1,20 +1,18 @@
 // Audio file import module - allows importing external audio files as new meetings
 
 use crate::api::TranscriptSegment;
-use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
-use crate::audio::vad::get_speech_chunks_with_progress;
+use super::batch::{Batch, Control};
+use crate::audio::decoder::{decode_audio_file, decode_checked};
+use crate::audio::vad::get_speech_chunks_checked;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::database::repositories::vocabulary::VocabularyRepository;
-use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
-use crate::whisper_engine::WhisperEngine;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
@@ -24,32 +22,33 @@ use super::common::{create_transcript_segments, split_segment_at_silence, write_
 use super::constants::AUDIO_EXTENSIONS;
 use super::recording_preferences::recordings_folder_for_import;
 
-/// Global flag to track if import is in progress
-static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+// One atomic transition per decision: the spawned worker cannot reset an
+// immediate cancellation, and cancellation cannot report success during save.
+const IDLE: u8 = 0;
+const ACTIVE: u8 = 1;
+const CANCELLED: u8 = 2;
+const SAVING: u8 = 3;
+static IMPORT: AtomicU8 = AtomicU8::new(IDLE);
 
-/// Global flag to signal cancellation
-static IMPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
-
-/// RAII guard for IMPORT_IN_PROGRESS flag
-/// Ensures flag is cleared even if import panics or returns early
 struct ImportGuard;
 
 impl ImportGuard {
-    /// Create guard and set flag atomically
     fn acquire() -> Result<Self, String> {
-        if IMPORT_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err("Import already in progress".to_string());
-        }
+        IMPORT.compare_exchange(IDLE, ACTIVE, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "Import already in progress")?;
         Ok(ImportGuard)
+    }
+
+    fn claim_save() -> Result<()> {
+        IMPORT.compare_exchange(ACTIVE, SAVING, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| anyhow!("Import cancelled"))?;
+        Ok(())
     }
 }
 
 impl Drop for ImportGuard {
     fn drop(&mut self) {
-        IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
+        IMPORT.store(IDLE, Ordering::SeqCst);
     }
 }
 
@@ -110,12 +109,27 @@ pub struct ImportStarted {
 
 /// Check if import is currently in progress
 pub fn is_import_in_progress() -> bool {
-    IMPORT_IN_PROGRESS.load(Ordering::SeqCst)
+    IMPORT.load(Ordering::SeqCst) != IDLE
 }
 
-/// Cancel ongoing import
-pub fn cancel_import() {
-    IMPORT_CANCELLED.store(true, Ordering::SeqCst);
+/// A checkpoint can now return early from the decoder, VAD or model worker.
+/// Only explicit import cancellation removes this operation's staging copy;
+/// yielding to a recording keeps both the copy and the original import alive.
+struct PendingCopy<'a>(&'a Path);
+
+impl Drop for PendingCopy<'_> {
+    fn drop(&mut self) {
+        if cancelled() {
+            let _ = std::fs::remove_file(self.0);
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+pub(super) fn cancelled() -> bool {
+    IMPORT.load(Ordering::SeqCst) == CANCELLED
 }
 
 /// Validate an audio file and return its info using metadata-only approach
@@ -252,8 +266,8 @@ fn extract_duration_from_metadata(path: &Path) -> Result<f64> {
     Ok(duration_seconds)
 }
 
-/// Start import of an audio file
-pub async fn start_import<R: Runtime>(
+async fn start_import<R: Runtime>(
+    _guard: ImportGuard,
     app: AppHandle<R>,
     source_path: String,
     title: String,
@@ -261,14 +275,6 @@ pub async fn start_import<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<ImportResult> {
-    // Acquire guard - ensures flag is cleared even on panic/early return
-    let _guard = ImportGuard::acquire().map_err(|e| anyhow!(e))?;
-
-    // Reset cancellation flag
-    IMPORT_CANCELLED.store(false, Ordering::SeqCst);
-
-    let use_parakeet = provider.as_deref() == Some("parakeet");
-    let batch_lease = super::common::acquire_stt_batch_lease().await;
     let result = run_import(
         app.clone(),
         source_path,
@@ -278,13 +284,6 @@ pub async fn start_import<R: Runtime>(
         provider,
     )
     .await;
-    drop(batch_lease);
-
-    // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
-
-    // Guard will automatically clear flag on drop
-    // No need for manual: IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
 
     match &result {
         Ok(res) => {
@@ -298,6 +297,8 @@ pub async fn start_import<R: Runtime>(
                 }),
             );
         }
+        // The successful cancel command is its own acknowledgement.
+        Err(_) if cancelled() => {}
         Err(e) => {
             let _ = app.emit(
                 "import-error",
@@ -320,7 +321,7 @@ fn copy_import_source(
     let meeting_folder = create_meeting_folder(&base_folder, title, false).map_err(|error| {
         anyhow!(
             "Could not create an import folder in '{}': {error}. \
-             Check write access or choose another folder in Settings > General > Meeting Recordings.",
+             Check write access or choose another folder in Settings > Recording.",
             base_folder.display()
         )
     })?;
@@ -329,6 +330,9 @@ fn copy_import_source(
     let dest_filename = format!("audio.{extension}");
     let dest_path = meeting_folder.join(&dest_filename);
     std::fs::copy(source, &dest_path).map_err(|error| {
+        // A cancelled or failed copy never reaches the later PendingCopy guard.
+        let _ = std::fs::remove_file(&dest_path);
+        let _ = std::fs::remove_dir(&meeting_folder);
         anyhow!(
             "Could not copy the selected file to '{}': {error}. \
              Check file access and available disk space.",
@@ -368,12 +372,12 @@ async fn run_import<R: Runtime>(
         .ok_or_else(|| anyhow!("Database not initialized"))?;
     let vocabulary = VocabularyRepository::get_effective(state.db_manager.pool(), None).await?;
 
-    emit_progress(&app, "copying", 5, "Creating meeting folder...");
-
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        return Err(anyhow!("Import cancelled"));
+    // Keep the original import and its destination while live capture owns ASR.
+    if super::retranscription::QUEUE.recording() {
+        emit_progress(&app, "waiting", 0, "Waiting for recording to finish…");
     }
+    Control::Import.ready().await?;
+    emit_progress(&app, "copying", 5, "Creating meeting folder...");
 
     // Resolve once per import. Opening a configured network folder can block just like the copy.
     let app_for_copy = app.clone();
@@ -387,14 +391,10 @@ async fn run_import<R: Runtime>(
     .await
     .map_err(|e| anyhow!("Copy task join error: {}", e))??;
     let dest_path = meeting_folder.join(&dest_filename);
+    let _copy = PendingCopy(&dest_path);
     info!("Copied audio to: {}", dest_path.display());
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        // Cleanup: remove the meeting folder
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
+    Control::Import.ready().await?;
 
     emit_progress(&app, "decoding", 15, "Decoding audio file...");
 
@@ -408,7 +408,7 @@ async fn run_import<R: Runtime>(
 
     let path_for_decode = dest_path.clone();
     let decoded = tokio::task::spawn_blocking(move || {
-        decode_audio_file_with_progress(&path_for_decode, Some(decode_progress))
+        decode_checked(&path_for_decode, Some(decode_progress), Some(&|| Control::Import.blocking_checkpoint()), false)
     })
     .await
     .map_err(|e| anyhow!("Decode task join error: {}", e))??;
@@ -421,11 +421,7 @@ async fn run_import<R: Runtime>(
 
     emit_progress(&app, "resampling", 20, "Converting audio format...");
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
+    Control::Import.ready().await?;
 
     // Convert to 16kHz mono format with progress updates
     let app_for_resample = app.clone();
@@ -436,10 +432,10 @@ async fn run_import<R: Runtime>(
     });
 
     let audio_samples = tokio::task::spawn_blocking(move || {
-        decoded.to_whisper_format_with_progress(Some(resample_progress))
+        decoded.convert(Some(resample_progress), Some(&|| Control::Import.blocking_checkpoint()))
     })
     .await
-    .map_err(|e| anyhow!("Resample task join error: {}", e))?;
+    .map_err(|e| anyhow!("Resample task join error: {}", e))??;
     info!(
         "Converted to 16kHz mono format: {} samples",
         audio_samples.len()
@@ -447,19 +443,17 @@ async fn run_import<R: Runtime>(
 
     emit_progress(&app, "vad", 25, "Detecting speech segments...");
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
+    Control::Import.ready().await?;
 
     // Use VAD to find speech segments
     let app_for_vad = app.clone();
 
     let speech_segments = tokio::task::spawn_blocking(move || {
-        get_speech_chunks_with_progress(
+        get_speech_chunks_checked(
             &audio_samples,
             VAD_REDEMPTION_TIME_MS,
+            0.50,
+            0.35,
             |vad_progress, segments_found| {
                 let overall_progress = 25 + (vad_progress as f32 * 0.05) as u32;
                 emit_progress(
@@ -471,8 +465,9 @@ async fn run_import<R: Runtime>(
                         vad_progress, segments_found
                     ),
                 );
-                !IMPORT_CANCELLED.load(Ordering::SeqCst)
+                !cancelled()
             },
+            || Control::Import.blocking_checkpoint(),
         )
     })
     .await
@@ -525,25 +520,17 @@ async fn run_import<R: Runtime>(
         // Still create the meeting, just with no transcripts
     }
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
+    Control::Import.ready().await?;
 
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
-    // Initialize the appropriate engine
-    let whisper_engine = if !use_parakeet && total_segments > 0 {
-        Some(get_or_init_whisper(&app, model.as_deref()).await?)
-    } else {
-        None
+    // Resolve once: after a live interruption reload the same import model.
+    let model = match model {
+        Some(model) => model,
+        None if total_segments == 0 => String::new(),
+        None => get_configured_model(&app, if use_parakeet { "parakeet" } else { "whisper" }).await?,
     };
-    let parakeet_engine = if use_parakeet && total_segments > 0 {
-        Some(get_or_init_parakeet(&app, model.as_deref()).await?)
-    } else {
-        None
-    };
+    let mut batch = Batch::new(Control::Import, use_parakeet, model);
 
     // Split very long segments at silence boundaries for better transcription quality.
     // Hard cuts at arbitrary sample positions lose words at boundaries. Instead, scan
@@ -551,7 +538,8 @@ async fn run_import<R: Runtime>(
     const MAX_SEGMENT_SAMPLES: usize = 25 * 16000; // 25 seconds at 16kHz
 
     let mut processable_segments: Vec<crate::audio::vad::SpeechSegment> = Vec::new();
-    for segment in &speech_segments {
+    for segment in speech_segments {
+        Control::Import.ready().await?;
         if segment.samples.len() > MAX_SEGMENT_SAMPLES {
             debug!(
                 "Splitting large segment ({:.0}ms, {} samples) at silence boundaries",
@@ -559,11 +547,13 @@ async fn run_import<R: Runtime>(
                 segment.samples.len()
             );
 
-            let sub_segments = split_segment_at_silence(segment, MAX_SEGMENT_SAMPLES);
+            let sub_segments = tokio::task::spawn_blocking(move || {
+                split_segment_at_silence(&segment, MAX_SEGMENT_SAMPLES, || Control::Import.blocking_checkpoint())
+            }).await??;
             debug!("Split into {} sub-segments", sub_segments.len());
             processable_segments.extend(sub_segments);
         } else {
-            processable_segments.push(segment.clone());
+            processable_segments.push(segment);
         }
     }
 
@@ -574,13 +564,16 @@ async fn run_import<R: Runtime>(
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut total_confidence = 0.0f32;
 
-    for (i, segment) in processable_segments.iter().enumerate() {
-        if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-            let _ = std::fs::remove_dir_all(&meeting_folder);
-            return Err(anyhow!("Import cancelled"));
+    for (i, segment) in processable_segments.into_iter().enumerate() {
+        let progress = 30 + ((i as f32 / processable_count.max(1) as f32) * 50.0) as u32;
+        if Control::Import.interrupted() {
+            batch.release().await;
+            if super::retranscription::QUEUE.recording() {
+                emit_progress(&app, "waiting", progress, "Waiting for recording to finish…");
+            }
+            Control::Import.ready().await?;
         }
 
-        let progress = 30 + ((i as f32 / processable_count.max(1) as f32) * 50.0) as u32;
         let segment_duration_sec = (segment.end_timestamp_ms - segment.start_timestamp_ms) / 1000.0;
         emit_progress(
             &app,
@@ -605,25 +598,8 @@ async fn run_import<R: Runtime>(
         }
 
         // Transcribe
-        let (text, conf) = if use_parakeet {
-            let engine = parakeet_engine.as_ref().unwrap();
-            let text = engine
-                .transcribe_audio(segment.samples.clone(), vocabulary.as_deref())
-                .await
-                .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
-        } else {
-            let engine = whisper_engine.as_ref().unwrap();
-            let (text, conf, _) = engine
-                .transcribe_audio_with_confidence(
-                    segment.samples.clone(),
-                    language.clone(),
-                    vocabulary.as_deref(),
-                )
-                .await
-                .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-            (text, conf)
-        };
+        let (text, conf) = batch.transcribe(segment.samples, language.clone(), vocabulary.as_deref())
+            .await.map_err(|e| anyhow!("Transcription failed on segment {}: {}", i + 1, e))?;
 
         let trimmed = text.trim();
         if !trimmed.is_empty() {
@@ -639,6 +615,7 @@ async fn run_import<R: Runtime>(
         }
     }
 
+    batch.release().await;
     let transcribed_count = all_transcripts.len();
     let avg_confidence = if transcribed_count > 0 {
         total_confidence / transcribed_count as f32
@@ -651,11 +628,12 @@ async fn run_import<R: Runtime>(
         transcribed_count, processable_count, avg_confidence
     );
 
-    // Check for cancellation
-    if IMPORT_CANCELLED.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(&meeting_folder);
-        return Err(anyhow!("Import cancelled"));
-    }
+    // The last inference may have raced live Start. Leave its results in
+    // memory until Stop and let cancellation win up to the save boundary.
+    Control::Import.ready().await?;
+    let _publication = super::retranscription::PUBLICATION.lock().await;
+    anyhow::ensure!(!super::retranscription::QUEUE.closed(), "Meetily is quitting.");
+    ImportGuard::claim_save()?;
 
     emit_progress(&app, "saving", 85, "Creating meeting...");
 
@@ -793,100 +771,8 @@ fn is_import_title_manual(title: &str, source: &Path) -> bool {
         .unwrap_or(true)
 }
 
-/// Get or initialize the Whisper engine
-async fn get_or_init_whisper<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<WhisperEngine>> {
-    use crate::whisper_engine::commands::WHISPER_ENGINE;
-
-    let engine = {
-        let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_model(app, "whisper").await?,
-            };
-
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Whisper model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                if let Err(e) = e.discover_models().await {
-                    warn!("Model discovery error (continuing): {}", e);
-                }
-
-                e.load_model(&target_model)
-                    .await
-                    .map_err(|e| anyhow!("Failed to load model '{}': {}", target_model, e))?;
-            }
-
-            Ok(e)
-        }
-        None => Err(anyhow!("Whisper engine not initialized")),
-    }
-}
-
-/// Get or initialize the Parakeet engine
-async fn get_or_init_parakeet<R: Runtime>(
-    app: &AppHandle<R>,
-    requested_model: Option<&str>,
-) -> Result<Arc<ParakeetEngine>> {
-    use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-
-    let engine = {
-        let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().cloned()
-    };
-
-    match engine {
-        Some(e) => {
-            let target_model = match requested_model {
-                Some(model) => model.to_string(),
-                None => get_configured_model(app, "parakeet").await?,
-            };
-
-            let current_model = e.get_current_model().await;
-            let needs_load = match &current_model {
-                Some(loaded) => loaded != &target_model,
-                None => true,
-            };
-
-            if needs_load {
-                info!(
-                    "Loading Parakeet model '{}' (current: {:?})",
-                    target_model, current_model
-                );
-
-                if let Err(e) = e.discover_models().await {
-                    warn!("Model discovery error (continuing): {}", e);
-                }
-
-                e.load_model(&target_model)
-                    .await
-                    .map_err(|e| anyhow!("Failed to load model '{}': {}", target_model, e))?;
-            }
-
-            Ok(e)
-        }
-        None => Err(anyhow!("Parakeet engine not initialized")),
-    }
-}
-
 /// Get the configured model from database
-async fn get_configured_model<R: Runtime>(app: &AppHandle<R>, provider_type: &str) -> Result<String> {
+pub(super) async fn get_configured_model<R: Runtime>(app: &AppHandle<R>, provider_type: &str) -> Result<String> {
     let app_state = app
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
@@ -1016,14 +902,14 @@ pub async fn start_import_audio_command<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<ImportStarted, String> {
-    // Check if import is already in progress (guard will be acquired in start_import)
-    if IMPORT_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err("Import already in progress".to_string());
-    }
+    // Claim the import before acknowledging it. A queued or parked import
+    // still owns its chosen model file even when it holds no engine lease.
+    let _admission = super::retranscription::PUBLICATION.lock().await;
+    let guard = ImportGuard::acquire()?;
 
     // Spawn import in background
     tauri::async_runtime::spawn(async move {
-        let result = start_import(app, source_path, title, language, model, provider).await;
+        let result = start_import(guard, app, source_path, title, language, model, provider).await;
 
         if let Err(e) = result {
             error!("Import failed: {}", e);
@@ -1038,10 +924,11 @@ pub async fn start_import_audio_command<R: Runtime>(
 /// Cancel ongoing import
 #[tauri::command]
 pub async fn cancel_import_command() -> Result<(), String> {
-    if !is_import_in_progress() {
-        return Err("No import in progress".to_string());
+    match IMPORT.compare_exchange(ACTIVE, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) | Err(CANCELLED) => super::retranscription::QUEUE.wake_waiters(),
+        Err(SAVING) => return Err("The import is already saving. Wait for it to finish.".into()),
+        Err(_) => return Err("No import in progress".into()),
     }
-    cancel_import();
     Ok(())
 }
 
@@ -1149,18 +1036,62 @@ mod tests {
         assert_eq!(segments[0].timestamp, "2026-08-30T12:00:00.000Z");
     }
 
-    #[test]
-    fn test_cancellation_flag() {
-        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
-        IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
-
+    #[tokio::test]
+    async fn test_cancellation_flag() {
+        let _test = super::super::retranscription::LIVE_TEST.lock().await;
         assert!(!is_import_in_progress());
+        let guard = ImportGuard::acquire().unwrap();
+        assert!(ImportGuard::acquire().is_err());
+        cancel_import_command().await.unwrap();
+        assert!(cancelled());
+        assert!(Control::Import.ready().await.is_err());
+        assert!(ImportGuard::claim_save().is_err());
+        drop(guard);
+        let _next = ImportGuard::acquire().unwrap();
+        assert!(!cancelled());
+        ImportGuard::claim_save().unwrap();
+        assert!(cancel_import_command().await.is_err());
+        assert!(!cancelled());
+    }
 
-        cancel_import();
-        assert!(IMPORT_CANCELLED.load(Ordering::SeqCst));
-
-        // Reset
-        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
+    #[tokio::test]
+    async fn retranscription_queue_live_priority_does_not_cancel_a_waiting_import() {
+        use super::super::retranscription::{LIVE_TEST, QUEUE};
+        let _test = LIVE_TEST.lock().await;
+        let _guard = ImportGuard::acquire().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.wav");
+        let folder = dir.path().join("meeting");
+        std::fs::create_dir(&folder).unwrap();
+        let dest = folder.join("audio.wav");
+        std::fs::write(&source, b"fixture").unwrap();
+        std::fs::copy(&source, &dest).unwrap();
+        let copy = PendingCopy(&dest);
+        let live = QUEUE.reserve_recording();
+        let wait = Control::Import.ready();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("import should wait for Stop"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(live);
+        wait.await.unwrap();
+        assert!(dest.exists() && !cancelled());
+        assert!(super::super::common::try_model_removal().is_err());
+        let _live = QUEUE.reserve_recording();
+        let wait = Control::Import.ready();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("import should wait for Stop"),
+            _ = std::future::ready(()) => {}
+        }
+        cancel_import_command().await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), wait).await.unwrap().is_err());
+        drop(copy);
+        assert!(source.exists() && !dest.exists());
+        assert!(QUEUE.recording());
     }
 
     #[test]
@@ -1233,7 +1164,7 @@ mod tests {
             end_timestamp_ms: 1000.0,
             confidence: 0.9,
         };
-        let result = split_segment_at_silence(&segment, 25 * 16000);
+        let result = split_segment_at_silence(&segment, 25 * 16000, || Ok(())).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].samples.len(), 16000);
     }
@@ -1253,7 +1184,7 @@ mod tests {
             confidence: 0.9,
         };
 
-        let result = split_segment_at_silence(&segment, 25 * 16000);
+        let result = split_segment_at_silence(&segment, 25 * 16000, || Ok(())).unwrap();
         assert!(result.len() >= 2, "Should split into at least 2 segments, got {}", result.len());
 
         // All sub-segments should have samples
@@ -1277,7 +1208,7 @@ mod tests {
             confidence: 0.9,
         };
 
-        let result = split_segment_at_silence(&segment, 25 * 16000);
+        let result = split_segment_at_silence(&segment, 25 * 16000, || Ok(())).unwrap();
         assert!(result.len() >= 2);
 
         // Total samples should exceed input due to overlap

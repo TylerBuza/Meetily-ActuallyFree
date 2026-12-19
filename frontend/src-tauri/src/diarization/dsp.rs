@@ -24,7 +24,16 @@ const LOG_FLOOR: f32 = 1.1921e-07; // torch.finfo(float32).eps
 /// Read a WAV file and return (mono samples in [-1, 1], sample_rate).
 /// Supports PCM 16-bit and 32-bit float, mono or multi-channel (downmixed).
 pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize);
+    let mut block = vec![0; 256 * 1024];
+    loop {
+        crate::audio::retranscription::speakers::checkpoint()?;
+        let size = file.read(&mut block)?;
+        if size == 0 { break; }
+        bytes.extend_from_slice(&block[..size]);
+    }
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(anyhow!("Not a RIFF/WAVE file: {}", path.display()));
     }
@@ -73,20 +82,23 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
     match (audio_format, bits) {
         (1, 16) => {
             interleaved.reserve(raw.len() / 2);
-            for c in raw.chunks_exact(2) {
+            for (i, c) in raw.chunks_exact(2).enumerate() {
+                if i % 262144 == 0 { crate::audio::retranscription::speakers::checkpoint()?; }
                 interleaved.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
             }
         }
         (1, 32) => {
             interleaved.reserve(raw.len() / 4);
-            for c in raw.chunks_exact(4) {
+            for (i, c) in raw.chunks_exact(4).enumerate() {
+                if i % 262144 == 0 { crate::audio::retranscription::speakers::checkpoint()?; }
                 let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 interleaved.push(v as f32 / 2147483648.0);
             }
         }
         (3, 32) => {
             interleaved.reserve(raw.len() / 4);
-            for c in raw.chunks_exact(4) {
+            for (i, c) in raw.chunks_exact(4).enumerate() {
+                if i % 262144 == 0 { crate::audio::retranscription::speakers::checkpoint()?; }
                 interleaved.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             }
         }
@@ -99,10 +111,12 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
     let mono = if channels == 1 {
         interleaved
     } else {
-        interleaved
-            .chunks(channels)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-            .collect()
+        let mut mono = Vec::with_capacity(interleaved.len() / channels);
+        for block in interleaved.chunks(64 * 1024 * channels) {
+            crate::audio::retranscription::speakers::checkpoint()?;
+            mono.extend(block.chunks(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32));
+        }
+        mono
     };
 
     Ok((mono, sample_rate))

@@ -53,12 +53,7 @@ async fn remove_nemotron_files(directory: &Path) -> Result<(), String> {
 pub async fn uninstall_optional_model(app: tauri::AppHandle, model: String) -> Result<(), String> {
     let _model = operation(&model)?;
     let _diarization = crate::diarization::try_operation_guard()?;
-    let _engines = crate::audio::common::acquire_engine_lifecycle_lock().await;
-    if crate::audio::recording_commands::is_recording().await
-        || crate::audio::retranscription::is_retranscription_in_progress_command(None).await
-    {
-        return Err("Finish recording or post-call processing before uninstalling a model".into());
-    }
+    let _engines = crate::audio::common::try_model_removal()?;
     if model == "nemotron" {
         // This is an explicit uninstall, not fallback after an inference failure.
         if crate::diarization::get_active_engine() == "nemotron" {

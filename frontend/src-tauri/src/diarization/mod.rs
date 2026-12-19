@@ -294,7 +294,7 @@ pub fn diarize_file_with_engine(
 pub fn embeddings_for_debug(wav_path: &Path, model_dir: &Path) -> Result<Vec<Vec<f32>>> {
     let (samples, sr) = dsp::read_wav(wav_path)?;
     let samples = if sr != dsp::SAMPLE_RATE {
-        crate::audio::audio_processing::resample_audio(&samples, sr, dsp::SAMPLE_RATE)
+        crate::audio::retranscription::speakers::resample(&samples, sr)?
     } else {
         samples
     };
@@ -302,6 +302,7 @@ pub fn embeddings_for_debug(wav_path: &Path, model_dir: &Path) -> Result<Vec<Vec
     let turns = collect_turns(&mut models, &samples)?;
     let mut out = Vec::new();
     for turn in &turns {
+        crate::audio::retranscription::speakers::checkpoint()?;
         if turn.speech_secs >= MIN_CLUSTER_SECONDS {
             if let Ok(e) = models.embed(&turn.audio) {
                 out.push(e);
@@ -336,7 +337,7 @@ pub fn diarize_file_with_models(
     let (samples, sr) = dsp::read_wav(wav_path)?;
     let samples = if sr != dsp::SAMPLE_RATE {
         log::info!("ðŸŽšï¸ Diarization: resampling {} Hz â†’ {} Hz", sr, dsp::SAMPLE_RATE);
-        crate::audio::audio_processing::resample_audio(&samples, sr, dsp::SAMPLE_RATE)
+        crate::audio::retranscription::speakers::resample(&samples, sr)?
     } else {
         samples
     };
@@ -371,6 +372,7 @@ pub fn diarize_file_with_models(
     let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(turns.len());
     let mut kept: Vec<usize> = Vec::with_capacity(turns.len());
     for (i, turn) in turns.iter().enumerate() {
+        crate::audio::retranscription::speakers::checkpoint()?;
         match models.embed(&turn.audio) {
             Ok(e) => {
                 embeddings.push(e);
@@ -409,7 +411,7 @@ pub fn diarize_file_with_models(
         );
         let strong_embeddings: Vec<Vec<f32>> =
             strong.iter().map(|&i| embeddings[i].clone()).collect();
-        let strong_labels = clustering::agglomerative(&strong_embeddings, num_speakers, thresh);
+        let strong_labels = clustering::agglomerative(&strong_embeddings, num_speakers, thresh)?;
 
         let k = strong_labels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
         let dim = embeddings[0].len();
@@ -444,6 +446,9 @@ pub fn diarize_file_with_models(
         }
         let strong_set: std::collections::HashSet<usize> = strong.iter().copied().collect();
         for i in 0..embeddings.len() {
+            if i % 32 == 0 {
+                crate::audio::retranscription::speakers::checkpoint()?;
+            }
             if strong_set.contains(&i) {
                 continue;
             }
@@ -462,7 +467,7 @@ pub fn diarize_file_with_models(
         labels
     } else {
         // Too little reliable speech to be selective — cluster everything.
-        clustering::agglomerative(&embeddings, num_speakers, thresh)
+        clustering::agglomerative(&embeddings, num_speakers, thresh)?
     };
 
     let num_found = labels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
@@ -892,7 +897,7 @@ fn find_meeting_audio(folder_path: Option<String>, meeting_title: Option<&str>) 
     newest_audio_in(&crate::paths::install_data_root())
 }
 
-fn is_manual_speaker_label(label: &str) -> bool {
+pub(crate) fn is_manual_speaker_label(label: &str) -> bool {
     let trimmed = label.trim();
     if trimmed.is_empty() {
         return false;
@@ -931,56 +936,20 @@ fn extract_manual_speaker_names(label: &str) -> Vec<String> {
 
 /// Decode any supported audio container to a temporary 16 kHz mono WAV using
 /// the bundled ffmpeg. Returns the original path unchanged if it's already WAV.
-fn ensure_wav(path: &Path) -> Result<(PathBuf, bool)> {
+fn ensure_wav(path: &Path) -> Result<(PathBuf, Option<tempfile::TempPath>)> {
     if path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("wav"))
         .unwrap_or(false)
     {
-        return Ok((path.to_path_buf(), false));
+        return Ok((path.to_path_buf(), None));
     }
 
-    let ffmpeg = crate::audio::ffmpeg::find_ffmpeg_path()
-        .ok_or_else(|| anyhow!("ffmpeg not found — cannot decode {}", path.display()))?;
-
-    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let out = std::env::temp_dir().join(format!(
-        "meetily-diarize-{}-{}-{}.wav",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
-        TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-
-    log::info!("🎞️ Decoding {} → 16 kHz mono WAV for diarization", path.display());
-    let mut cmd = std::process::Command::new(&ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel", "error",
-        "-y",
-        "-i",
-    ])
-    .arg(path)
-    .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
-    .arg(&out);
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-
-    let status = cmd
-        .status()
-        .map_err(|e| anyhow!("Failed to run ffmpeg: {}", e))?;
-    if !status.success() || !out.exists() {
-        let _ = std::fs::remove_file(&out);
-        return Err(anyhow!("ffmpeg failed to decode {}", path.display()));
-    }
-    Ok((out, true))
+    let wav = crate::audio::decoder::ffmpeg_wav(
+        path, true, true, crate::audio::retranscription::speakers::checkpoint,
+    )?;
+    Ok((wav.to_path_buf(), Some(wav)))
 }
 
 /// Diarize a meeting's recording and assign "Speaker N" labels to its transcript segments.
@@ -993,8 +962,22 @@ pub async fn diarize_meeting(
     threshold: Option<f32>,
     engine: Option<String>,
 ) -> Result<MeetingDiarizationResult, String> {
-    let _operation_guard = operation_guard().await;
-    let pool = state.db_manager.pool();
+    rerun_meeting(state.db_manager.pool(), meeting_id, audio_path, num_speakers, threshold, engine, None).await
+}
+
+/// One assignment and persistence path for manual reruns and queued post-call
+/// work. A queued pass releases the speaker lock when parked, then verifies
+/// the transcript again before entering the same publication path.
+pub(crate) async fn rerun_meeting(
+    pool: &sqlx::SqlitePool,
+    meeting_id: String,
+    audio_path: Option<String>,
+    num_speakers: Option<usize>,
+    threshold: Option<f32>,
+    engine: Option<String>,
+    pass: Option<crate::audio::retranscription::speakers::Pass<'_>>,
+) -> Result<MeetingDiarizationResult, String> {
+    let _operation_guard = if pass.is_none() { Some(operation_guard().await) } else { None };
     let selected_engine = engine.unwrap_or_else(get_active_engine);
     if !matches!(selected_engine.as_str(), "pyannote" | "nemotron") { return Err("Unknown diarization engine".into()); }
     // Counts saved by older UI versions must not silently switch the engine.
@@ -1025,9 +1008,10 @@ pub async fn diarize_meeting(
     };
     log::info!("🧑‍🤝‍🧑 Diarizing meeting {} with {} using {}", meeting_id, selected_engine, source.display());
 
-    let voiceprint_source = meeting_id.clone();
+    let job = pass.as_ref().map(|pass| pass.job_id());
     let engine_for_blocking = selected_engine.clone();
-    let (result, used_source_tracks, profile_names) = tokio::task::spawn_blocking(move || -> Result<(DiarizationResult, bool, std::collections::HashMap<usize, String>)> {
+    let (result, used_source_tracks, profile_names, enrollment) = tokio::task::spawn_blocking(move || crate::audio::retranscription::speakers::run(job, || {
+        let mut enrollment = None;
         let parent = source.parent().map(Path::to_path_buf);
         let mic_source = parent.as_ref().map(|p| p.join("mic.mp4"));
         let system_source = parent.as_ref().map(|p| p.join("system.mp4"));
@@ -1039,16 +1023,8 @@ pub async fn diarize_meeting(
                     mic.display(),
                     system.display()
                 );
-                let (mic_wav, mic_temp) = ensure_wav(&mic)?;
-                let (system_wav, system_temp) = match ensure_wav(&system) {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        if mic_temp {
-                            let _ = std::fs::remove_file(&mic_wav);
-                        }
-                        return Err(error);
-                    }
-                };
+                let (mic_wav, _mic_temp) = ensure_wav(&mic)?;
+                let (system_wav, _system_temp) = ensure_wav(&system)?;
 
                 let dual_result = (|| -> Result<DiarizationResult> {
                     let remote_count = num_speakers.map(|k| k.saturating_sub(1).max(1));
@@ -1093,7 +1069,8 @@ pub async fn diarize_meeting(
                         });
 
                         let snapshot = segments.clone();
-                        for seg in &mut segments {
+                        for (i, seg) in segments.iter_mut().enumerate() {
+                            if i % 32 == 0 { crate::audio::retranscription::speakers::checkpoint()?; }
                             if snapshot.iter().any(|other| {
                                 other.speaker != seg.speaker
                                     && other.start < seg.end
@@ -1133,16 +1110,12 @@ pub async fn diarize_meeting(
                             &embeddings,
                             None,
                             DEFAULT_THRESHOLD,
-                        );
+                        )?;
                         let one_consistent_voice = embeddings.len() >= 3
                             && labels.iter().copied().max().unwrap_or(0) == 0;
                         if one_consistent_voice {
-                            if let Err(error) = voiceprint::update_from_embeddings(
-                                &embeddings,
-                                &voiceprint_source,
-                            ) {
-                                log::warn!("Could not update user voiceprint: {error}");
-                            }
+                            // A cancelled or deleted job must not enroll a voice.
+                            enrollment = Some(embeddings);
                         } else {
                             log::info!(
                                 "Skipping voiceprint enrollment: mic track was not one consistent voice"
@@ -1171,7 +1144,8 @@ pub async fn diarize_meeting(
 
                     // Cross-track overlap means local + remote speech at once.
                     let snapshot = segments.clone();
-                    for seg in &mut segments {
+                    for (i, seg) in segments.iter_mut().enumerate() {
+                        if i % 32 == 0 { crate::audio::retranscription::speakers::checkpoint()?; }
                         if snapshot.iter().any(|other| {
                             other.speaker != seg.speaker
                                 && other.start < seg.end
@@ -1202,27 +1176,21 @@ pub async fn diarize_meeting(
                     },
                     Err(_) => std::collections::HashMap::new(),
                 };
-                if mic_temp {
-                    let _ = std::fs::remove_file(&mic_wav);
-                }
-                if system_temp {
-                    let _ = std::fs::remove_file(&system_wav);
-                }
-                return dual_result.map(|result| (result, true, profile_names));
+                return dual_result.map(|result| (result, true, profile_names, enrollment));
             }
         }
 
-        let (wav, is_temp) = ensure_wav(&source)?;
+        let (wav, _temp) = ensure_wav(&source)?;
         let out = diarize_file_with_engine(&wav, &engine_for_blocking, num_speakers, threshold);
-        if is_temp {
-            let _ = std::fs::remove_file(&wav);
-        }
-        out.map(|result| (result, false, std::collections::HashMap::new()))
-    })
+        out.map(|result| (result, false, std::collections::HashMap::new(), None))
+    }))
     .await
     .map_err(|e| format!("Diarization task failed: {}", e))?
     .map_err(|e| e.to_string())?;
 
+    if let Some(pass) = &pass {
+        pass.checkpoint().await?;
+    }
     // Load transcript segments with their recording-relative timings, plus any
     // label they already carry from live diarization.
     let rows: Vec<(
@@ -1261,7 +1229,10 @@ pub async fn diarize_meeting(
     } else {
         let mut overlap_per_speaker: std::collections::HashMap<usize, f32> =
             std::collections::HashMap::new();
-        for seg in &result.segments {
+        for (index, seg) in result.segments.iter().enumerate() {
+            if index % 32 == 0 {
+                if let Some(pass) = &pass { pass.checkpoint().await?; }
+            }
             for (us, ue) in &user_ranges {
                 let ov = seg.end.min(*ue) - seg.start.max(*us);
                 if ov > 0.0 {
@@ -1321,7 +1292,13 @@ pub async fn diarize_meeting(
             }
             for (name, ranges) in &manual_speakers_ranges {
                 let mut total_overlap = 0.0f32;
-                for seg in result.segments.iter().filter(|seg| seg.speaker == spk) {
+                // A single name can cover thousands of lines. Yield within
+                // its overlap scan, retaining the partial sum across a pause.
+                for (index, seg) in result.segments.iter().enumerate() {
+                    if index % 32 == 0 {
+                        if let Some(pass) = &pass { pass.checkpoint().await?; }
+                    }
+                    if seg.speaker != spk { continue; }
                     for (rs, re) in ranges {
                         let ov = seg.end.min(*re) - seg.start.max(*rs);
                         if ov > 0.0 {
@@ -1374,7 +1351,12 @@ pub async fn diarize_meeting(
     let mut updates: Vec<(String, Option<String>)> = Vec::new();
     let mut preserved = 0u32;
 
-    for (id, start, end, existing, _, _) in rows {
+    for (index, (id, start, end, existing, _, _)) in rows.into_iter().enumerate() {
+        if index % 32 == 0 {
+            if let Some(pass) = &pass {
+                pass.checkpoint().await?;
+            }
+        }
         if let Some(ref live) = existing {
             let live_trim = live.trim();
             if !live_trim.is_empty() {
@@ -1474,7 +1456,22 @@ pub async fn diarize_meeting(
         }
     }
 
-    persist_speaker_labels(pool, &meeting_id, updates).await.map_err(|e| format!("Failed to save speaker labels: {e}"))?;
+    // Acquire the publication guards only after computing assignments. Keep
+    // deletion excluded through the associated contact and file updates.
+    let (_publication, tx) = match &pass {
+        Some(pass) => {
+            let (guards, tx) = pass.publish(pool).await?;
+            (Some(guards), tx)
+        }
+        None => (None, pool.begin().await.map_err(|e| e.to_string())?),
+    };
+    persist_speaker_labels(tx, &meeting_id, updates).await.map_err(|e| format!("Failed to save speaker labels: {e}"))?;
+
+    if let Some(embeddings) = enrollment {
+        if let Err(error) = voiceprint::update_from_embeddings(&embeddings, &meeting_id) {
+            log::warn!("Could not update user voiceprint: {error}");
+        }
+    }
 
     // Link contacts whose saved voice profile named a cluster in this meeting.
     // The labels are already saved, so a voice whose contact is gone is
@@ -1500,48 +1497,32 @@ pub async fn diarize_meeting(
 
     // Keep contacts linked to the names the rerun carried forward.
     if !cluster_to_manual_name.is_empty() {
-        let mut person_tx = pool
-            .begin()
-            .await
-            .map_err(|e| format!("Failed to begin person reconciliation: {e}"))?;
-        for manual_name in cluster_to_manual_name.values() {
-            if crate::database::repositories::person::is_person_name(manual_name) {
-                let _ = crate::database::repositories::person::PeopleRepository::reconcile_speaker_identity(
-                    &mut person_tx,
-                    &meeting_id,
-                    manual_name,
-                    manual_name,
-                )
-                .await;
+        // Label publication has committed. An ancillary failure cannot turn
+        // that success into a retry of the entire speaker pass.
+        if let Ok(mut person_tx) = pool.begin().await {
+            for manual_name in cluster_to_manual_name.values() {
+                if crate::database::repositories::person::is_person_name(manual_name) {
+                    let _ = crate::database::repositories::person::PeopleRepository::reconcile_speaker_identity(
+                        &mut person_tx,
+                        &meeting_id,
+                        manual_name,
+                        manual_name,
+                    )
+                    .await;
+                }
             }
+            let _ = person_tx.commit().await;
+        } else if let Some(pass) = &pass {
+            pass.warning("Speaker labels saved, but contacts could not be refreshed.".into());
         }
-        let _ = person_tx.commit().await;
     }
 
     // Mirror the new labels into the meeting folder's transcripts.json.
     if let Some(ref folder) = folder_path {
-        let p = PathBuf::from(folder);
-        if p.is_dir() {
-            if let Ok(db_transcripts) = sqlx::query_as::<_, (String, String, String, Option<f64>, Option<f64>, Option<f64>, Option<String>)>(
-                "SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC"
-            )
-            .bind(&meeting_id)
-            .fetch_all(pool)
-            .await
-            {
-                let segments_to_write: Vec<crate::api::TranscriptSegment> = db_transcripts
-                    .into_iter()
-                    .map(|(tid, text, ts, s, e, d, spk)| crate::api::TranscriptSegment {
-                        id: tid,
-                        text,
-                        timestamp: ts,
-                        audio_start_time: s,
-                        audio_end_time: e,
-                        duration: d,
-                        speaker: spk,
-                    })
-                    .collect();
-                let _ = crate::audio::common::write_transcripts_json(&p, &segments_to_write);
+        if let Err(error) = mirror_speaker_labels(pool, &meeting_id, PathBuf::from(folder)).await {
+            log::warn!("Could not mirror speaker labels: {error}");
+            if let Some(pass) = &pass {
+                pass.warning(format!("Speaker labels saved, but the transcript file could not be updated: {error}"));
             }
         }
     }
@@ -1566,12 +1547,39 @@ pub async fn diarize_meeting(
     })
 }
 
-async fn persist_speaker_labels(
+/// Read the committed rows, including preserved names. Keep the publication
+/// guard in the caller until the blocking file write has actually returned.
+async fn mirror_speaker_labels(
     pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    folder: PathBuf,
+) -> Result<()> {
+    let rows = sqlx::query_as::<_, (String, String, String, Option<f64>, Option<f64>, Option<f64>, Option<String>)>(
+        "SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker
+         FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC"
+    )
+    .bind(meeting_id)
+    .fetch_all(pool)
+    .await?;
+    anyhow::ensure!(!rows.is_empty(), "No saved transcript to mirror");
+    tokio::task::spawn_blocking(move || {
+        let segments: Vec<_> = rows
+            .into_iter()
+            .map(|(id, text, timestamp, audio_start_time, audio_end_time, duration, speaker)| {
+                crate::api::TranscriptSegment {
+                    id, text, timestamp, audio_start_time, audio_end_time, duration, speaker,
+                }
+            })
+            .collect();
+        crate::audio::common::write_transcripts_json(&folder, &segments)
+    }).await?
+}
+
+async fn persist_speaker_labels(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
     meeting_id: &str,
     updates: Vec<(String, Option<String>)>,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
     for (id, label) in updates {
         sqlx::query("UPDATE transcripts SET speaker = ? WHERE id = ? AND meeting_id = ?")
             .bind(label).bind(id).bind(meeting_id).execute(&mut *tx).await?;
@@ -1724,16 +1732,42 @@ mod tests {
         sqlx::query("CREATE TABLE transcripts(id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT CHECK(speaker != 'invalid'))").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO transcripts VALUES ('a','m','Hello. 世界! Second turn.',1.25,9.5,'Guest'),('a-split-1','m','Retain this old row too.',9.5,12.0,'Guest'),('other','other','Private other meeting',0,1,'Named')").execute(&pool).await.unwrap();
         for label in ["Speaker 1", "You + Speaker 2"] {
-            persist_speaker_labels(&pool,"m",vec![("a".into(),Some(label.into())),("other".into(),Some(label.into()))]).await.unwrap();
+            persist_speaker_labels(pool.begin().await.unwrap(),"m",vec![("a".into(),Some(label.into())),("other".into(),Some(label.into()))]).await.unwrap();
         }
         let rows: Vec<(String,String,f64,f64)> = sqlx::query_as("SELECT id,transcript,audio_start_time,audio_end_time FROM transcripts ORDER BY id").fetch_all(&pool).await.unwrap();
         assert_eq!(rows.len(),3);
         assert_eq!(rows[0],("a".into(),"Hello. 世界! Second turn.".into(),1.25,9.5));
         assert_eq!(rows[1].1,"Retain this old row too.");
-        let failed = persist_speaker_labels(&pool,"m",vec![("a".into(),Some("Speaker 3".into())),("a-split-1".into(),Some("invalid".into()))]).await;
+        let failed = persist_speaker_labels(pool.begin().await.unwrap(),"m",vec![("a".into(),Some("Speaker 3".into())),("a-split-1".into(),Some("invalid".into()))]).await;
         assert!(failed.is_err());
         let labels: Vec<String> = sqlx::query_scalar("SELECT speaker FROM transcripts ORDER BY id").fetch_all(&pool).await.unwrap();
         assert_eq!(labels,vec!["You + Speaker 2","Guest","Named"]);
+    }
+
+    #[tokio::test]
+    async fn label_mirror_failure_keeps_committed_labels_and_never_empties_an_existing_file() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT,
+                timestamp TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT);
+             INSERT INTO transcripts VALUES ('a','m','Hello','original',1.25,2.0,0.75,'Guest');"
+        ).execute(&pool).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().to_path_buf();
+        let file = folder.join("transcripts.json");
+        std::fs::write(&file, b"original").unwrap();
+        persist_speaker_labels(pool.begin().await.unwrap(), "m", vec![("a".into(), Some("Sam".into()))])
+            .await.unwrap();
+        assert!(mirror_speaker_labels(&pool, "m", folder.join("missing")).await.is_err());
+        assert!(mirror_speaker_labels(&pool, "gone", folder.clone()).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        mirror_speaker_labels(&pool, "m", folder).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(data["segments"][0]["speaker"], "Sam");
+        assert_eq!(data["segments"][0]["timestamp"], "original");
+        assert_eq!(data["segments"][0]["audio_start_time"], 1.25);
+        assert_eq!(data["segments"][0]["text"], "Hello");
     }
 
     #[test]

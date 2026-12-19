@@ -7,11 +7,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
 static ENGINE_LIFECYCLE_LOCK: Lazy<Arc<AsyncMutex<()>>> =
     Lazy::new(|| Arc::new(AsyncMutex::new(())));
+
+// A queued meeting can start while the previous meeting is being summarized.
+// Take this before the engine lock. Live Start takes only the engine lock and
+// never waits on an active summary, even when a batch is waiting for its turn.
+static BATCH_OR_LLM: RwLock<()> = RwLock::const_new(());
 
 /// Last time STT was actively used (unix secs). Idle unload watches this.
 static STT_LAST_ACTIVITY_SECS: AtomicU64 = AtomicU64::new(0);
@@ -37,18 +42,49 @@ pub(crate) async fn acquire_engine_lifecycle_lock() -> OwnedMutexGuard<()> {
     ENGINE_LIFECYCLE_LOCK.clone().lock_owned().await
 }
 
-/// Keeps a batch transcription's model loaded until every segment finishes.
+/// Direct settings/IPC commands must not change a model between two segments
+/// or while live transcription owns it. Start validates under its own lock.
+pub(crate) fn try_manual_stt_access() -> Result<OwnedMutexGuard<()>, String> {
+    let guard = ENGINE_LIFECYCLE_LOCK.clone().try_lock_owned()
+        .map_err(|_| "Speech recognition is busy. Try again after processing.".to_owned())?;
+    if super::retranscription::QUEUE.recording() || super::recording_commands::recording_busy() {
+        return Err("Speech recognition is in use by a recording.".into());
+    }
+    Ok(guard)
+}
+
+/// A parked meeting has unloaded its model but will still need the file on
+/// resume. Exclude admissions while checking owners and removing files.
+pub(crate) fn try_model_removal() -> Result<(OwnedMutexGuard<()>, tokio::sync::MutexGuard<'static, ()>), String> {
+    let engine = try_manual_stt_access()?;
+    let admission = super::retranscription::PUBLICATION.try_lock()
+        .map_err(|_| "A meeting is being queued or saved. Try again shortly.")?;
+    if super::import::is_import_in_progress() || super::retranscription::QUEUE.active(None) {
+        return Err("Finish importing and processing meetings before uninstalling a model.".into());
+    }
+    Ok((engine, admission))
+}
+
+/// Keeps a batch transcription's model loaded between safe points.
 /// Idle cleanup, manual memory cleanup, and LLM startup all use the same lock.
 pub(crate) struct SttBatchLease {
     _engine_lifecycle_guard: OwnedMutexGuard<()>,
+    _batch: RwLockWriteGuard<'static, ()>,
 }
 
 pub(crate) async fn acquire_stt_batch_lease() -> SttBatchLease {
+    let batch = BATCH_OR_LLM.write().await;
     let engine_lifecycle_guard = acquire_engine_lifecycle_lock().await;
-    prepare_for_stt().await;
     mark_stt_activity();
     SttBatchLease {
         _engine_lifecycle_guard: engine_lifecycle_guard,
+        _batch: batch,
+    }
+}
+
+impl SttBatchLease {
+    pub(super) async fn prepare(&self) {
+        unload_idle_llm().await;
     }
 }
 
@@ -81,13 +117,13 @@ pub async fn unload_stt_if_idle() {
     if idle_for < STT_IDLE_UNLOAD_SECS {
         return;
     }
-    if crate::audio::recording_commands::is_recording().await {
+    if super::retranscription::QUEUE.recording() || super::recording_commands::recording_busy() {
         return;
     }
 
     let _guard = acquire_engine_lifecycle_lock().await;
     // Re-check under lock
-    if crate::audio::recording_commands::is_recording().await {
+    if super::retranscription::QUEUE.recording() || super::recording_commands::recording_busy() {
         return;
     }
     let last = STT_LAST_ACTIVITY_SECS.load(Ordering::Relaxed);
@@ -101,7 +137,9 @@ pub async fn unload_stt_if_idle() {
     STT_LAST_UNLOAD_SECS.store(now_secs(), Ordering::Relaxed);
 }
 
-async fn unload_both_stt_engines() {
+/// Caller owns the lifecycle lock. A saved provider can change between Start
+/// and Stop, and a failed Start may have loaded either singleton.
+pub(super) async fn unload_both_stt_engines() {
     {
         use crate::parakeet_engine::commands::PARAKEET_ENGINE;
         let engine = {
@@ -130,21 +168,31 @@ async fn unload_both_stt_engines() {
     }
 }
 
-/// Before loading STT: free the builtin LLM so VRAM isn't shared with a big model.
+/// Live and manual model loads already hold the engine lock. Never wait here
+/// for a summary or batch that may itself be waiting for that same lock.
 pub async fn prepare_for_stt() {
+    if let Ok(_guard) = BATCH_OR_LLM.try_write() {
+        unload_idle_llm().await;
+    }
+}
+
+async fn unload_idle_llm() {
     info!("🔄 Preparing for STT — shutting down builtin LLM if running");
     let _ = crate::summary::summary_engine::force_shutdown_sidecar().await;
     mark_llm_unloaded();
 }
 
-/// Before starting the LLM sidecar: unload Whisper/Parakeet (unless recording).
-pub async fn prepare_for_llm() {
-    if crate::audio::recording_commands::is_recording().await {
+/// Retain the guard until the built-in request resolves or is cancelled. A
+/// queued model load must not terminate the sidecar between startup and reply.
+pub async fn prepare_for_llm() -> RwLockReadGuard<'static, ()> {
+    let guard = BATCH_OR_LLM.read().await;
+    if super::retranscription::QUEUE.recording() || super::recording_commands::recording_busy() {
         info!("🔄 Preparing for LLM — STT kept (recording in progress)");
-        return;
+        return guard;
     }
     info!("🔄 Preparing for LLM — unloading STT models");
     let _ = force_unload_stt().await;
+    guard
 }
 
 /// Force-unload both STT engines (manual / settings). Safe no-op if recording.
@@ -153,6 +201,9 @@ pub async fn force_unload_stt() -> Result<(), String> {
         return Err("Cannot unload while recording".into());
     }
     let _guard = acquire_engine_lifecycle_lock().await;
+    if super::retranscription::QUEUE.recording() || super::recording_commands::recording_busy() {
+        return Err("Cannot unload while recording".into());
+    }
     unload_both_stt_engines().await;
     STT_LAST_ACTIVITY_SECS.store(0, Ordering::Relaxed);
     STT_LAST_UNLOAD_SECS.store(now_secs(), Ordering::Relaxed);
@@ -200,39 +251,6 @@ pub fn start_stt_idle_unloader() {
             unload_stt_if_idle().await;
         }
     });
-}
-
-/// Unload the transcription engine after a batch job (import or retranscription).
-/// Skips unloading if a live recording is currently in progress, since recording
-/// uses the same global engine instances.
-pub(crate) async fn unload_engine_after_batch(use_parakeet: bool) {
-    let _engine_lifecycle_guard = acquire_engine_lifecycle_lock().await;
-
-    if crate::audio::recording_commands::is_recording().await {
-        log::info!("Skipping model unload after batch: recording in progress");
-        return;
-    }
-
-    if use_parakeet {
-        use crate::parakeet_engine::commands::PARAKEET_ENGINE;
-        let engine = {
-            let guard = PARAKEET_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().cloned()
-        };
-        if let Some(e) = engine {
-            e.unload_model().await;
-        }
-    } else {
-        use crate::whisper_engine::commands::WHISPER_ENGINE;
-        let engine = {
-            let guard = WHISPER_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().cloned()
-        };
-        if let Some(e) = engine {
-            e.unload_model().await;
-        }
-    }
-    STT_LAST_ACTIVITY_SECS.store(0, Ordering::Relaxed);
 }
 
 /// Create transcript segments from transcription results.
@@ -309,7 +327,8 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
 pub(crate) fn split_segment_at_silence(
     segment: &crate::audio::vad::SpeechSegment,
     max_samples: usize,
-) -> Vec<crate::audio::vad::SpeechSegment> {
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<Vec<crate::audio::vad::SpeechSegment>> {
     const SAMPLE_RATE: usize = 16000;
     // 100ms window for energy measurement (1600 samples at 16kHz)
     const ENERGY_WINDOW: usize = SAMPLE_RATE / 10;
@@ -322,7 +341,7 @@ pub(crate) fn split_segment_at_silence(
 
     let total = segment.samples.len();
     if total <= max_samples {
-        return vec![segment.clone()];
+        return Ok(vec![segment.clone()]);
     }
 
     let ms_per_sample = (segment.end_timestamp_ms - segment.start_timestamp_ms)
@@ -331,6 +350,8 @@ pub(crate) fn split_segment_at_silence(
     let mut pos = 0usize;
 
     while pos < total {
+        // A continuous speech turn can span the entire recording.
+        checkpoint()?;
         let remaining = total - pos;
         if remaining <= max_samples {
             // Last chunk - take everything remaining
@@ -407,7 +428,7 @@ pub(crate) fn split_segment_at_silence(
         pos = chunk_end;
     }
 
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -416,6 +437,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_engine_lifecycle_lock_serializes_acquirers() {
+        let _test = super::super::retranscription::LIVE_TEST.lock().await;
         let guard = acquire_engine_lifecycle_lock().await;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
@@ -434,7 +456,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stt_batch_waits_for_a_summary_without_blocking_live_start() {
+        let _test = super::super::retranscription::LIVE_TEST.lock().await;
+        let summary = BATCH_OR_LLM.read().await;
+        let batch = acquire_stt_batch_lease();
+        tokio::pin!(batch);
+        tokio::select! {
+            biased;
+            _ = &mut batch => panic!("batch acquired during generation"),
+            _ = std::future::ready(()) => {}
+        }
+        let live = tokio::time::timeout(std::time::Duration::from_secs(2), acquire_engine_lifecycle_lock())
+            .await.expect("a waiting batch must not own the live engine lock");
+        assert!(BATCH_OR_LLM.try_write().is_err());
+        drop(live);
+        drop(summary);
+        let _batch = tokio::time::timeout(std::time::Duration::from_secs(2), batch)
+            .await.expect("batch did not resume after generation");
+        assert!(BATCH_OR_LLM.try_read().is_err());
+    }
+
+    #[tokio::test]
     async fn stt_batch_lease_blocks_model_cleanup_until_batch_finishes() {
+        let _test = super::super::retranscription::LIVE_TEST.lock().await;
         let lease = acquire_stt_batch_lease().await;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
