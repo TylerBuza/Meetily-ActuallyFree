@@ -9,6 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 
 export interface RecordingState {
+  recording_id?: string | null;
   is_recording: boolean;
   is_paused: boolean;
   is_microphone_muted: boolean;
@@ -21,11 +22,17 @@ export interface RecordingState {
 }
 
 export interface RecordingStoppedPayload {
+  recording_id?: string | null;
   message: string;
-  folder_path?: string;
-  meeting_name?: string;
-  audio_save_error?: string;
+  folder_path?: string | null;
+  meeting_name?: string | null;
+  audio_save_error?: string | null;
 }
+
+export type RecordingCompletion = Omit<RecordingStoppedPayload, 'message'> & {
+  call_api: boolean;
+  transcript_count?: number | null;
+};
 
 export interface AudioMuteChangedPayload {
   muted: boolean;
@@ -36,7 +43,10 @@ export interface InitialMutes {
   system: boolean;
 }
 
-type RecordingStartedPayload = Pick<RecordingState, 'is_microphone_muted' | 'is_system_audio_muted'>;
+type RecordingStartedPayload = Pick<RecordingState, 'recording_id' | 'is_microphone_muted' | 'is_system_audio_muted'> & {
+  meeting_name?: string | null;
+  folder_path?: string | null;
+};
 
 /**
  * Recording Service
@@ -65,6 +75,10 @@ export class RecordingService {
    */
   async getRecordingMeetingName(): Promise<string | null> {
     return invoke<string | null>('get_recording_meeting_name');
+  }
+
+  async getMeetingFolderPath(): Promise<string | null> {
+    return invoke<string | null>('get_meeting_folder_path');
   }
 
   /**

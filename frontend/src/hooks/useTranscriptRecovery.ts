@@ -13,7 +13,7 @@ import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
 import { announceChange } from '@/lib/workspace-api';
-import { editedSpeaker } from '@/lib/live-speaker-edits';
+import { clearSpeakerEdits, liveSpeakerFields } from '@/lib/live-speaker-edits';
 
 interface AudioRecoveryStatus {
   status: 'success' | 'partial' | 'failed' | 'none';
@@ -169,10 +169,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
    */
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
     try {
-      const transcripts = await indexedDBService.getTranscripts(meetingId);
-      // Sort by sequence ID
-      transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
-      return transcripts;
+      return await indexedDBService.getTranscripts(meetingId);
     } catch (error) {
       console.error('Failed to load meeting transcripts:', error);
       return [];
@@ -219,15 +216,16 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         id: t.id?.toString() || `${Date.now()}-${index}`,
         text: t.text,
         timestamp: t.timestamp,
-        sequence_id: t.sequenceId ?? index,
-        chunk_start_time: (t as any).chunk_start_time,
-        is_partial: (t as any).is_partial || false,
+        sequence_id: t.sequence_id ?? t.sequenceId ?? index,
+        chunk_start_time: t.chunk_start_time,
+        is_partial: t.is_partial || false,
         confidence: t.confidence,
-        audio_start_time: (t as any).audio_start_time,
-        audio_end_time: (t as any).audio_end_time,
-        duration: (t as any).duration,
-        // IndexedDB stores the live event shape (`source`); map it to speaker.
-        speaker: editedSpeaker(meetingId, t.sequenceId ?? index, (t as any).speaker ?? (t as any).source ?? undefined),
+        audio_start_time: t.audio_start_time,
+        audio_end_time: t.audio_end_time,
+        duration: t.duration,
+        // An array position is not a native sequence ID. Never use it to
+        // replay a turn edit onto an older row missing its sequence.
+        ...liveSpeakerFields(meetingId, t.sequence_id ?? t.sequenceId, t.speaker ?? t.source, t.capture_source, t.matched_person_id),
       }));
 
       const saveResponse = await storageService.saveMeeting(
@@ -241,6 +239,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       if (!savedMeetingId) throw new Error('The database did not confirm the recovered meeting.');
       if (!(await currentMeeting(scan, meetingId))) return { success: false };
       await indexedDBService.markMeetingSaved(meetingId);
+      clearSpeakerEdits(meetingId);
       if (!(await stillIdle(scan))) return { success: false };
       // Named speakers in the recovered lines became contacts.
       announceChange('people');
@@ -291,6 +290,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       const scan = offered.current;
       if (!scan || !(await currentMeeting(scan, meetingId))) return;
       await indexedDBService.deleteMeeting(meetingId);
+      clearSpeakerEdits(meetingId);
       retireMeeting(scan, meetingId);
     } catch (error) {
       console.error('Failed to delete meeting:', error);

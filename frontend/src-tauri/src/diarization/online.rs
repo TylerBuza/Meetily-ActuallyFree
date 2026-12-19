@@ -16,6 +16,8 @@ use anyhow::{anyhow, Result};
 use std::sync::Mutex;
 
 use super::models::DiarizationModels;
+use super::voice_profiles::MatchedProfile;
+use crate::audio::capture_source::CaptureSource;
 
 /// Shortest segment worth embedding. Anything briefer is dominated by onset
 /// artefacts and produces an unreliable speaker vector.
@@ -28,68 +30,74 @@ const MIN_SEGMENT_SAMPLES: usize = 16_000; // 1.0 s at 16 kHz
 /// pins the local mic as "You", so we can afford a lower threshold on the
 /// system/remote path without mislabeling the user.
 const ONLINE_THRESHOLD_SYSTEM: f32 = 0.38;
-/// Mic path still feeds the embedder (so offline refine can learn the user
-/// voice) but labels are forced to "You" — keep a slightly looser merge so
-/// mic bleed doesn't spawn extra speakers.
+/// Keep a slightly looser merge on the mic path. The offline voiceprint is
+/// enrolled separately, from the recorded microphone file.
 const ONLINE_THRESHOLD_MIC: f32 = 0.50;
 
 /// Upper bound on live speakers, so pathological audio can't spawn dozens.
 const MAX_LIVE_SPEAKERS: usize = 12;
 
-/// How much more often a speaker must arrive on the microphone than not before
-/// we call them the local user. Mic bleed means remote participants sometimes
-/// register on the mic, so a simple majority is too weak a signal.
-const USER_MIC_RATIO: f32 = 0.5;
-/// Minimum segments before the user verdict is trusted.
-///
-/// Kept at 1 deliberately: a speaker may only take one or two turns in a short
-/// meeting, and requiring more meant they were never identified as the user at
-/// all. The mic-activity signal is strong enough that a single confident segment
-/// is better evidence than none.
-const USER_MIN_SEGMENTS: f32 = 1.0;
-
 struct OnlineDiarizer {
     models: DiarizationModels,
-    /// Running mean embedding per speaker (kept length-normalized).
-    centroids: Vec<Vec<f32>>,
-    /// How many segments contributed to each centroid.
-    counts: Vec<f32>,
-    /// Of those, how many arrived while the microphone was dominant.
-    mic_counts: Vec<f32>,
-    /// Last speaker assigned on any path (legacy fallback).
-    last_speaker: usize,
-    /// Last speaker heard on the system/remote path only — short remote
-    /// fragments should not inherit the local user's cluster.
-    last_system_speaker: Option<usize>,
-    /// Last speaker heard on the mic path.
-    last_mic_speaker: Option<usize>,
+    centroids: Vec<Centroid>,
     profiles: Vec<super::voice_profiles::VoiceProfile>,
-    /// Set from a verified vector match, never from a meeting-local channel number.
-    names: Vec<Option<String>>,
 }
 
-impl OnlineDiarizer {
-    /// Index of the speaker that best matches the local user, if any.
-    ///
-    /// The user is whoever most consistently arrives on the microphone. Ties and
-    /// weak evidence deliberately return `None` — labelling the wrong person
-    /// "You" is worse than leaving everyone as "Speaker N".
-    fn user_speaker(&self) -> Option<usize> {
-        let mut best: Option<(usize, f32)> = None;
-        for i in 0..self.centroids.len() {
-            let total = self.counts[i];
-            if total < USER_MIN_SEGMENTS {
-                continue;
-            }
-            let ratio = self.mic_counts[i] / total;
-            if ratio >= USER_MIC_RATIO {
-                if best.map(|(_, b)| ratio > b).unwrap_or(true) {
-                    best = Some((i, ratio));
-                }
-            }
-        }
-        best.map(|(i, _)| i)
+struct Centroid {
+    source: CaptureSource,
+    mean: Vec<f32>,
+    count: f32,
+}
+
+/// Keep the existing session-wide speaker bound. Even at capacity an echo or
+/// a first short reply must never borrow a centroid from the other track.
+fn assign_embedding(
+    centroids: &mut Vec<Centroid>,
+    source: CaptureSource,
+    embedding: Vec<f32>,
+) -> Option<usize> {
+    let energy: f32 = embedding.iter().map(|v| v * v).sum();
+    if !energy.is_finite() || energy <= 1e-8 {
+        return None;
     }
+    let threshold = match source {
+        CaptureSource::Mic => ONLINE_THRESHOLD_MIC,
+        CaptureSource::System => ONLINE_THRESHOLD_SYSTEM,
+    };
+    let mut best = None;
+    let mut best_sim = f32::NEG_INFINITY;
+    for (index, centroid) in centroids.iter().enumerate() {
+        if centroid.source != source || centroid.mean.len() != embedding.len() {
+            continue;
+        }
+        let sim: f32 = embedding.iter().zip(&centroid.mean).map(|(a, b)| a * b).sum();
+        if sim > best_sim {
+            best_sim = sim;
+            best = Some(index);
+        } else if sim == best_sim {
+            best = None;
+        }
+    }
+    if 1.0 - best_sim > threshold {
+        if centroids.len() >= MAX_LIVE_SPEAKERS {
+            return None;
+        }
+        centroids.push(Centroid { source, mean: embedding, count: 1.0 });
+        return Some(centroids.len() - 1);
+    }
+    let index = best?;
+    let centroid = &mut centroids[index];
+    centroid.count += 1.0;
+    for (c, e) in centroid.mean.iter_mut().zip(&embedding) {
+        *c += (e - *c) / centroid.count;
+    }
+    let norm = centroid.mean.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-8 {
+        for v in &mut centroid.mean {
+            *v /= norm;
+        }
+    }
+    Some(index)
 }
 
 static ONLINE: Mutex<Option<OnlineDiarizer>> = Mutex::new(None);
@@ -121,9 +129,7 @@ pub fn start<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<()> {
     let mut guard = ONLINE
         .lock()
         .map_err(|_| anyhow!("online diarizer lock poisoned"))?;
-    // Seed speaker 0 with the enrolled local-user voiceprint when one exists.
-    // The mic path remains authoritative, but enrollment makes the identity
-    // stable from the first utterance instead of relearning it every meeting.
+    // A local voiceprint can only seed a microphone centroid.
     let enrolled = super::voiceprint::load()
         .map(|v| v.embedding)
         .filter(|e| !e.is_empty());
@@ -137,14 +143,10 @@ pub fn start<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<()> {
     };
     *guard = Some(OnlineDiarizer {
         models,
-        centroids: enrolled.into_iter().collect(),
-        counts: if has_enrolled { vec![4.0] } else { Vec::new() },
-        mic_counts: if has_enrolled { vec![4.0] } else { Vec::new() },
-        last_speaker: 0,
-        last_system_speaker: None,
-        last_mic_speaker: has_enrolled.then_some(0),
+        centroids: enrolled.into_iter().map(|mean| Centroid {
+            source: CaptureSource::Mic, mean, count: 4.0,
+        }).collect(),
         profiles,
-        names: if has_enrolled { vec![None] } else { Vec::new() },
     });
     log::info!(
         "🧑‍🤝‍🧑 Live speaker identification started (voiceprint={})",
@@ -171,159 +173,107 @@ pub fn stop() {
 pub struct LiveSpeaker {
     /// Speaker index (0-based) within this recording session.
     pub index: usize,
-    /// Whether this speaker appears to be the local user (see `user_speaker`).
+    /// The recording's microphone path, independent of the cluster index.
     pub is_user: bool,
-    pub profile_name: Option<String>,
+    pub profile: Option<MatchedProfile>,
+}
+
+/// Keep the original track authoritative even if a model returns a result
+/// from a different path. A display string alone carries no profile identity.
+pub(crate) fn display_fields(
+    source: CaptureSource,
+    speaker: Option<LiveSpeaker>,
+) -> (String, Option<String>) {
+    if let (CaptureSource::System, Some(s)) = (source, speaker) {
+        if !s.is_user {
+            return match s.profile {
+                Some(profile) => (profile.name, Some(profile.person_id)),
+                None => (format!("Speaker {}", s.index + 1), None),
+            };
+        }
+    }
+    (source.default_label().to_owned(), None)
 }
 
 /// Assign a 16 kHz mono speech segment to a live speaker.
 ///
-/// `mic_dominant` says whether the microphone was the louder source for the
-/// audio this segment came from; aggregated across segments it identifies which
-/// speaker is the local user.
-///
-/// Returns `None` when live diarization isn't running or the segment can't be
-/// embedded, so callers can fall back to their existing labelling.
-pub fn assign_speaker(samples: &[f32], mic_dominant: bool) -> Option<LiveSpeaker> {
+/// A short fragment or failed embedding supplies no reliable match. The
+/// caller retains its source label, including for the first remote reply.
+pub fn assign_speaker(samples: &[f32], source: CaptureSource) -> Option<LiveSpeaker> {
+    if samples.len() < MIN_SEGMENT_SAMPLES {
+        return None;
+    }
     let mut guard = ONLINE.lock().ok()?;
     let d = guard.as_mut()?;
-
-    // Too short to characterise a voice — stick with the last speaker on the
-    // *same* source path so a brief remote clip doesn't inherit "You".
-    if samples.len() < MIN_SEGMENT_SAMPLES {
-        let index = if mic_dominant {
-            d.last_mic_speaker.unwrap_or(d.last_speaker)
-        } else {
-            d.last_system_speaker.unwrap_or(d.last_speaker)
-        };
-        let is_user = mic_dominant || d.user_speaker() == Some(index);
-        return Some(LiveSpeaker {
-            index,
-            is_user: mic_dominant || is_user,
-            profile_name: if mic_dominant { None } else { d.names.get(index).cloned().flatten() },
-        });
-    }
-
     let embedding = match d.models.embed(samples) {
         Ok(e) => e,
         Err(e) => {
             log::debug!("Live diarization: embedding failed ({})", e);
-            let index = if mic_dominant {
-                d.last_mic_speaker.unwrap_or(d.last_speaker)
-            } else {
-                d.last_system_speaker.unwrap_or(d.last_speaker)
-            };
-            return Some(LiveSpeaker {
-                index,
-                is_user: mic_dominant,
-                profile_name: if mic_dominant { None } else { d.names.get(index).cloned().flatten() },
-            });
+            return None;
         }
     };
-
-    // Closest known speaker by cosine similarity (embeddings are unit-length).
-    // Prefer matching remote segments to non-user centroids first so the local
-    // voice cluster doesn't absorb everyone else.
-    let user_idx = d.user_speaker();
-    let mut best = 0usize;
-    let mut best_sim = f32::NEG_INFINITY;
-    for (i, c) in d.centroids.iter().enumerate() {
-        // On the system path, de-prioritize the known "You" cluster so remote
-        // voices don't get folded into the user.
-        if !mic_dominant && user_idx == Some(i) {
-            continue;
-        }
-        let sim: f32 = embedding.iter().zip(c).map(|(a, b)| a * b).sum();
-        if sim > best_sim {
-            best_sim = sim;
-            best = i;
-        }
-    }
-    // Mic may match the enrolled user. If system audio skipped the only user
-    // centroid, deliberately create a remote cluster instead of contaminating
-    // the user voiceprint centroid.
-    if best_sim == f32::NEG_INFINITY && mic_dominant {
-        for (i, c) in d.centroids.iter().enumerate() {
-            let sim: f32 = embedding.iter().zip(c).map(|(a, b)| a * b).sum();
-            if sim > best_sim {
-                best_sim = sim;
-                best = i;
-            }
-        }
-    }
-
-    let threshold = if mic_dominant {
-        ONLINE_THRESHOLD_MIC
+    // A centroid can remain close to an enrolled profile after a weak or
+    // mistaken assignment. Require a clear comparison on this turn itself.
+    let profile = if source == CaptureSource::System && (32_000..=240_000).contains(&samples.len()) {
+        super::voice_profiles::best_match(&embedding, &d.profiles).map(MatchedProfile::from)
     } else {
-        ONLINE_THRESHOLD_SYSTEM
+        None
     };
+    let index = assign_embedding(&mut d.centroids, source, embedding)?;
+    Some(LiveSpeaker { index, is_user: source == CaptureSource::Mic, profile })
+}
 
-    let speaker = if d.centroids.is_empty() {
-        d.centroids.push(embedding);
-        d.counts.push(1.0);
-        d.mic_counts.push(0.0);
-        d.names.push(None);
-        0
-    } else if (1.0 - best_sim) <= threshold || d.centroids.len() >= MAX_LIVE_SPEAKERS {
-        // Fold into the matched speaker as an incremental mean, then restore
-        // unit length so later cosine comparisons stay valid.
-        d.counts[best] += 1.0;
-        let n = d.counts[best];
-        for (c, e) in d.centroids[best].iter_mut().zip(&embedding) {
-            *c += (e - *c) / n;
-        }
-        let norm = d.centroids[best].iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm > 1e-8 {
-            for v in d.centroids[best].iter_mut() {
-                *v /= norm;
-            }
-        }
-        best
-    } else {
-        d.centroids.push(embedding);
-        d.counts.push(1.0);
-        d.mic_counts.push(0.0);
-        d.names.push(None);
-        log::info!(
-            "🧑‍🤝‍🧑 Live diarization: new speaker {} detected (path={})",
-            d.centroids.len(),
-            if mic_dominant { "mic" } else { "system" }
-        );
-        d.centroids.len() - 1
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CaptureSource::{Mic, System};
 
-    // Record which source this speaker arrived on, so the user can be identified.
-    if mic_dominant {
-        d.mic_counts[speaker] += 1.0;
-        d.last_mic_speaker = Some(speaker);
-    } else {
-        d.last_system_speaker = Some(speaker);
+    #[test]
+    fn live_assignment_keeps_matched_contact_evidence_on_system_audio_only() {
+        let matched = |is_user| Some(LiveSpeaker {
+            index: 0, is_user,
+            profile: Some(MatchedProfile { name: "Dana".into(), person_id: "p1".into() }),
+        });
+        assert_eq!(display_fields(Mic, matched(false)), ("You".into(), None));
+        assert_eq!(display_fields(System, matched(true)), ("Guest".into(), None));
+        assert_eq!(display_fields(System, matched(false)), ("Dana".into(), Some("p1".into())));
+        assert_eq!(display_fields(System, assign_speaker(&[], System)), ("Guest".into(), None));
+        assert_eq!(display_fields(System, Some(LiveSpeaker { index: 0, is_user: false, profile: None })),
+            ("Speaker 1".into(), None));
+        let mut centroids = vec![];
+        for invalid in [vec![], vec![f32::NAN], vec![0., 0.]] {
+            assert_eq!(assign_embedding(&mut centroids, System, invalid), None);
+        }
+        assert!(centroids.is_empty());
     }
 
-    d.last_speaker = speaker;
-    if !mic_dominant {
-        d.names[speaker] = super::voice_profiles::best_match(&d.centroids[speaker], &d.profiles)
-            .map(|profile| profile.name.clone());
+    #[test]
+    fn live_centroids_never_mix_tracks_even_for_the_same_embedding() {
+        for (first, second) in [(Mic, System), (System, Mic)] {
+            let mut centroids = Vec::new();
+            let voice = vec![1.0, 0.0];
+            assert_eq!(assign_embedding(&mut centroids, first, voice.clone()), Some(0));
+            assert_eq!(assign_embedding(&mut centroids, second, voice.clone()), Some(1));
+            assert_eq!(assign_embedding(&mut centroids, second, vec![0.8, 0.6]), Some(1));
+            assert_eq!(centroids[0].mean, voice);
+            assert_eq!(centroids[0].count, 1.0);
+            assert_eq!(centroids[1].count, 2.0);
+        }
     }
-    let user = d.user_speaker();
-    // Mic path is always the local user for dual-path STT; system path never is.
-    let is_user = mic_dominant || user == Some(speaker);
 
-    // Log the evidence: if the wrong person (or nobody) ends up labelled "You",
-    // these ratios are what's needed to tell whether the mic-activity signal or
-    // the clustering is at fault.
-    log::debug!(
-        "Live diarization: speaker {} (mic_active={}, mic {}/{} segments), user={:?}",
-        speaker + 1,
-        mic_dominant,
-        d.mic_counts[speaker],
-        d.counts[speaker],
-        user.map(|u| u + 1)
-    );
-
-    Some(LiveSpeaker {
-        index: speaker,
-        is_user,
-        profile_name: if mic_dominant { None } else { d.names[speaker].clone() },
-    })
+    #[test]
+    fn live_centroids_reject_ties_and_never_force_an_other_track_match_at_capacity() {
+        let mut centroids = Vec::new();
+        for i in 0..MAX_LIVE_SPEAKERS {
+            let mut axis = vec![0.0; MAX_LIVE_SPEAKERS];
+            axis[i] = 1.0;
+            assert_eq!(assign_embedding(&mut centroids, Mic, axis), Some(i));
+        }
+        let mut equidistant = vec![0.0; MAX_LIVE_SPEAKERS];
+        equidistant[..2].fill(std::f32::consts::FRAC_1_SQRT_2);
+        assert_eq!(assign_embedding(&mut centroids, Mic, equidistant.clone()), None);
+        assert_eq!(assign_embedding(&mut centroids, System, equidistant), None);
+        assert_eq!(centroids.len(), MAX_LIVE_SPEAKERS);
+        assert!(centroids.iter().all(|c| c.count == 1.0));
+    }
 }

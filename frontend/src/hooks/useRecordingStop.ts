@@ -6,6 +6,7 @@ import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { storageService } from '@/services/storageService';
+import type { RecordingCompletion } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
 import type { Transcript } from '@/types';
 import {
@@ -19,7 +20,7 @@ import { endAutomatedRecording } from '@/lib/meeting-automation';
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
 interface UseRecordingStopReturn {
-  handleRecordingStop: (callApi: boolean) => Promise<void>;
+  handleRecordingStop: (callApi: boolean, completion?: RecordingCompletion) => Promise<void>;
   isStopping: boolean;
   isProcessingTranscript: boolean;
   isSavingTranscript: boolean;
@@ -156,6 +157,8 @@ export function useRecordingStop(): UseRecordingStopReturn {
     transcriptsRef,
     flushBuffer,
     clearTranscripts,
+    reconcileStoppedRecording,
+    discardRecording,
     meetingTitle,
     markMeetingAsSaved,
   } = useTranscripts();
@@ -174,7 +177,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
   const stopInProgressRef = useRef(false);
 
   // Main recording stop handler
-  const handleRecordingStop = useCallback(async (isCallApi: boolean) => {
+  const handleRecordingStop = useCallback(async (isCallApi: boolean, completion?: RecordingCompletion) => {
     // Guard: prevent duplicate/concurrent stop calls
     if (stopInProgressRef.current) {
       return;
@@ -202,7 +205,8 @@ export function useRecordingStop(): UseRecordingStopReturn {
     if (elapsedSecs > 0 && elapsedSecs < MIN_MEETING_SECS) {
       console.log(`Recording too short (${elapsedSecs.toFixed(1)}s) — discarding`);
       setIsMeetingActive(false);
-      clearTranscripts();
+      clearTranscripts(completion?.recording_id);
+      discardRecording(completion?.recording_id);
       endLiveSession();
       try {
         // Stop-complete supplies the folder atomically. Never read a later
@@ -238,13 +242,14 @@ export function useRecordingStop(): UseRecordingStopReturn {
         current_transcript_count: transcriptsRef.current.length
       });
 
-      // Native Stop owns worker shutdown. recording-stop-complete asks us to
-      // persist the available transcript, not to certify every chunk succeeded.
-      // The status command is a constant snapshot; only WebView delivery and
-      // buffering can still be handled here.
+      // Native Stop counts emitted turns after the worker drain. Older
+      // completions lack that count, so retain their event-delivery grace.
       if (isCallApi) {
         setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcript updates...');
-        await new Promise(resolve => setTimeout(resolve, 4000));
+        if (!completion?.recording_id || completion.transcript_count == null) {
+          await new Promise(resolve => setTimeout(resolve, 4000));
+        }
+        if (completion?.recording_id) await reconcileStoppedRecording(completion);
       }
 
       // Final buffer flush: process ALL remaining transcripts regardless of timing
@@ -264,12 +269,10 @@ export function useRecordingStop(): UseRecordingStopReturn {
       });
 
       if (isCallApi) {
-        // Let updates from the final flush reach the transcript ref before save.
-        await new Promise(resolve => setTimeout(resolve, 500));
-
         setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
 
-        // Get fresh transcript state (ALL transcripts including late ones)
+        // The flush updates the ref synchronously. Yielding here would let a
+        // final fragment enter the buffer between the flush and the snapshot.
         const freshTranscripts = [...transcriptsRef.current];
 
         // Get folder_path and meeting_name from the atomic completion payload.
@@ -360,7 +363,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
           console.log('   folder_path:', folderPath);
 
           // Mark meeting as saved in IndexedDB (for recovery system)
-          await markMeetingAsSaved();
+          await markMeetingAsSaved(completion?.recording_id);
 
           const labeled = freshTranscripts.filter((t) => !!t.speaker?.trim()).length;
           const labelRatio =
@@ -371,8 +374,6 @@ export function useRecordingStop(): UseRecordingStopReturn {
           // Clean up session storage
           sessionStorage.removeItem('last_recording_folder_path');
           sessionStorage.removeItem('last_recording_meeting_name');
-          // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
-          sessionStorage.removeItem('indexeddb_current_meeting_id');
 
           // Refetch meetings and set current meeting
           await refetchMeetings();
@@ -404,7 +405,7 @@ export function useRecordingStop(): UseRecordingStopReturn {
           // analytics callback owns the guard or can clear a later take.
           await new Promise(resolve => setTimeout(resolve, 350));
           router.push(`/meeting-details?id=${meetingId}&source=recording`);
-          clearTranscripts();
+          clearTranscripts(completion?.recording_id);
           void trackInteraction(() => Analytics.trackPageView('meeting_details'));
 
         } catch (saveError) {
@@ -433,6 +434,8 @@ export function useRecordingStop(): UseRecordingStopReturn {
     transcriptsRef,
     flushBuffer,
     clearTranscripts,
+    reconcileStoppedRecording,
+    discardRecording,
     meetingTitle,
     markMeetingAsSaved,
     refetchMeetings,

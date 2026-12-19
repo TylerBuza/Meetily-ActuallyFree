@@ -33,6 +33,7 @@ import { PLAYBACK_RATES, SLOW_PLAYBACK_RATES, useMeetingAudio } from '@/hooks/us
 import { useWaveform } from '@/hooks/useWaveform';
 import { useLabs } from '@/hooks/useLabs';
 import { cleanTranscriptText } from '@/lib/labs';
+import { convertTranscriptsToSegments } from '@/lib/transcript-turns';
 import { announceChange, getMeetingGroup, setMeetingGroup } from '@/lib/workspace-api';
 import { renameMeeting } from '@/lib/meeting-actions';
 import { displayTitle } from '@/lib/meeting-titles';
@@ -297,16 +298,7 @@ export default function PageContent({
 
   // ---- Transcript data -------------------------------------------------------
   const transcriptSegments = useMemo<TranscriptSegmentData[]>(
-    () =>
-      segments ??
-      (meetingData.transcripts as Transcript[]).map((t) => ({
-        id: t.id,
-        timestamp: t.audio_start_time ?? 0,
-        endTime: t.audio_end_time,
-        text: t.text,
-        confidence: t.confidence,
-        speaker: t.speaker,
-      })),
+    () => segments ?? convertTranscriptsToSegments(meetingData.transcripts),
     [segments, meetingData.transcripts],
   );
 

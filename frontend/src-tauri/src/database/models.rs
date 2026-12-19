@@ -41,8 +41,10 @@ pub struct Transcript {
     pub audio_start_time: Option<f64>,
     pub audio_end_time: Option<f64>,
     pub duration: Option<f64>,
-    /// Speaker label: capture source ("You"/"Guest") or diarization ("Speaker N")
     pub speaker: Option<String>,
+    pub capture_source: Option<crate::audio::capture_source::CaptureSource>,
+    #[serde(default)]
+    pub speaker_edited: bool,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

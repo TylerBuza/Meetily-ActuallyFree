@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::action_item::{ActionItemFilter, ActionItemView, ActionItemsRepository};
@@ -518,26 +518,96 @@ impl PeopleRepository {
         })
     }
 
-    /// After a meeting is saved, custom speaker names become contacts.
-    /// Generated labels such as "Speaker 1" stay unlinked until the user names them.
+    /// Explicit names use the normal contact-edit semantics. A live profile
+    /// must still match its own contact ID: a stale label or a reused name
+    /// must not create a new person or silently point to somebody else.
     pub(crate) async fn link_named_speakers(
         tx: &mut Transaction<'_, Sqlite>,
         meeting_id: &str,
+        segments: &[crate::api::TranscriptSegment],
     ) -> Result<(), sqlx::Error> {
-        let labels: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT speaker FROM transcripts \
-             WHERE meeting_id = ? AND speaker IS NOT NULL",
-        )
-        .bind(meeting_id)
-        .fetch_all(&mut **tx)
-        .await?;
-        for label in labels {
-            // One identity link per named component, including overlap-only voices.
-            for component in speaker_components(&label) {
-                if is_person_name(component) {
-                    Self::reconcile_speaker_identity(tx, meeting_id, component, component).await?;
+        use crate::audio::capture_source::CaptureSource;
+        let mut manual = HashSet::new();
+        let mut profiles = HashSet::new();
+        for segment in segments {
+            let Some(label) = segment.speaker.as_deref() else { continue };
+            if segment.speaker_edited {
+                for component in speaker_components(label) {
+                    if is_person_name(component) {
+                        manual.insert(component);
+                    }
                 }
+            } else if let (Some(CaptureSource::System), Some(id)) =
+                (segment.capture_source, segment.matched_person_id.as_deref())
+            {
+                profiles.insert((id, label));
             }
+        }
+        for name in manual {
+            ensure_label_identity(tx, meeting_id, name).await?;
+        }
+        for (id, name) in profiles {
+            if Self::profile_is_current(tx, meeting_id, id, name).await? {
+                Self::link_matched_profile(tx, meeting_id, id, name).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn profile_is_current(
+        tx: &mut Transaction<'_, Sqlite>,
+        meeting_id: &str,
+        person_id: &str,
+        name: &str,
+    ) -> Result<bool, sqlx::Error> {
+        if !is_person_name(name) {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM people WHERE id = ?1 AND display_name = ?2)
+               AND NOT EXISTS(SELECT 1 FROM person_speakers
+                              WHERE meeting_id = ?3 AND speaker_label = ?2 AND person_id <> ?1)",
+        )
+        .bind(person_id)
+        .bind(name)
+        .bind(meeting_id)
+        .fetch_one(&mut **tx)
+        .await
+    }
+
+    /// Call after checking profile_is_current in the same transaction.
+    pub(crate) async fn link_matched_profile(
+        tx: &mut Transaction<'_, Sqlite>,
+        meeting_id: &str,
+        person_id: &str,
+        name: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO person_speakers (person_id, meeting_id, speaker_label)
+             VALUES (?, ?, ?) ON CONFLICT(meeting_id, speaker_label) DO NOTHING",
+        )
+        .bind(person_id)
+        .bind(meeting_id)
+        .bind(name)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// A batch pass can remove the last appearance of a name, including
+    /// one that appeared only in a combined label. Retire just those links;
+    /// contacts, action items and unrelated mappings belong to their owners.
+    pub(crate) async fn unlink_removed_speakers(
+        tx: &mut Transaction<'_, Sqlite>,
+        meeting_id: &str,
+        removed: Vec<String>,
+    ) -> Result<(), sqlx::Error> {
+        for label in removed {
+            sqlx::query("DELETE FROM person_speakers WHERE meeting_id = ? AND speaker_label = ?")
+                .bind(meeting_id)
+                .bind(label)
+                .execute(&mut **tx)
+                .await?;
         }
         Ok(())
     }
@@ -760,12 +830,7 @@ impl PeopleRepository {
                 .execute(&mut *tx)
                 .await?;
             if new_label != label {
-                sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
-                    .bind(&new_label)
-                    .bind(&meeting_id)
-                    .bind(&label)
-                    .execute(&mut *tx)
-                    .await?;
+                relabel_turns(&mut tx, &meeting_id, &label, &new_label).await?;
             }
             sqlx::query(
                 "INSERT INTO person_speakers (person_id, meeting_id, speaker_label) VALUES (?, ?, ?) \
@@ -835,12 +900,7 @@ impl PeopleRepository {
                 .execute(&mut *tx)
                 .await?;
             let generated = next_available_speaker_label(&mut tx, &meeting_id).await?;
-            sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
-                .bind(&generated)
-                .bind(&meeting_id)
-                .bind(&label)
-                .execute(&mut *tx)
-                .await?;
+            relabel_turns(&mut tx, &meeting_id, &label, &generated).await?;
         }
         sqlx::query("UPDATE action_items SET person_id = NULL WHERE person_id = ?")
             .bind(person_id)
@@ -900,19 +960,7 @@ impl PeopleRepository {
         if speaker_components(from).len() != 1 || speaker_components(&resolved_to).len() != 1 {
             return Err(sqlx::Error::Protocol("Choose one speaker inside the combined label".into()));
         }
-        // Match components, never substrings (Speaker 3 != Speaker 30).
-        // Only attribution changes; row IDs, source provenance, text and timing stay intact.
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, speaker FROM transcripts WHERE meeting_id = ? AND speaker IS NOT NULL",
-        ).bind(meeting_id).fetch_all(&mut *tx).await?;
-        let mut count = 0;
-        for (id, label) in rows {
-            if speaker_components(&label).contains(&from.trim()) {
-                let updated = replace_speaker_component(&label, from, &resolved_to);
-                count += sqlx::query("UPDATE transcripts SET speaker = ? WHERE id = ? AND meeting_id = ?")
-                    .bind(updated).bind(id).bind(meeting_id).execute(&mut *tx).await?.rows_affected();
-            }
-        }
+        let count = relabel_turns(&mut tx, meeting_id, from, &resolved_to).await?;
 
         if removed_name {
             sqlx::query("DELETE FROM person_speakers WHERE meeting_id = ? AND speaker_label = ?")
@@ -978,7 +1026,7 @@ impl PeopleRepository {
 
         let updated = replace_speaker_component(&from, selected, &resolved_to);
         let result = sqlx::query(
-            "UPDATE transcripts SET speaker = ? WHERE id = ? AND meeting_id = ?",
+            "UPDATE transcripts SET speaker = ?, speaker_edited = 1 WHERE id = ? AND meeting_id = ?",
         )
         .bind(&updated)
         .bind(transcript_id)
@@ -1353,12 +1401,7 @@ async fn relabel_person(
                 .await?;
             }
         }
-        sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
-            .bind(name)
-            .bind(&meeting_id)
-            .bind(&label)
-            .execute(&mut **tx)
-            .await?;
+        relabel_turns(tx, &meeting_id, &label, name).await?;
     }
     sqlx::query("UPDATE action_items SET owner_label = ? WHERE person_id = ?")
         .bind(name)
@@ -1368,8 +1411,63 @@ async fn relabel_person(
     Ok(())
 }
 
+/// Meeting edits and contact edits both operate on an exact component, even
+/// when the only appearance is in an overlap. Never rewrite the source or
+/// the transcript itself. A same-name link repair is not a new user edit.
+async fn relabel_turns(
+    tx: &mut Transaction<'_, Sqlite>,
+    meeting_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<u64, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, speaker FROM transcripts WHERE meeting_id = ? AND instr(speaker, ?) > 0",
+    )
+    .bind(meeting_id)
+    .bind(from.trim())
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut count = 0;
+    for (id, label) in rows {
+        if !speaker_components(&label).contains(&from.trim()) {
+            continue;
+        }
+        count += 1;
+        if from.trim() != to.trim() {
+            let updated = replace_speaker_component(&label, from, to);
+            sqlx::query("UPDATE transcripts SET speaker = ?, speaker_edited = 1 WHERE id = ? AND meeting_id = ?")
+                .bind(updated)
+                .bind(id)
+                .bind(meeting_id)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(count)
+}
+
 fn speaker_components(label: &str) -> Vec<&str> {
     label.split(" + ").map(str::trim).filter(|part| !part.is_empty()).collect()
+}
+
+pub(crate) fn removed_speaker_names<'a>(
+    before: &[super::transcript::SpeakerTurn],
+    after: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut removed: HashSet<&str> = before.iter()
+        .filter_map(|row| row.speaker.as_deref())
+        .flat_map(speaker_components)
+        .filter(|name| is_person_name(name))
+        .collect();
+    for label in after {
+        if removed.is_empty() {
+            break;
+        }
+        for name in speaker_components(label) {
+            removed.remove(name);
+        }
+    }
+    removed.into_iter().map(str::to_owned).collect()
 }
 
 fn replace_speaker_component(label: &str, from: &str, to: &str) -> String {
@@ -1385,13 +1483,25 @@ pub(crate) fn normalize_person_name(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
+/// The WebView renders both forms as the local user. This checks a display
+/// component only; it never supplies capture provenance.
+pub(crate) fn is_local_label(component: &str) -> bool {
+    let label = component.trim();
+    label.eq_ignore_ascii_case("you")
+        || label
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once('('))
+            .is_some_and(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("you"))
+}
+
 pub(crate) fn is_person_name(name: &str) -> bool {
     let trimmed = name.trim();
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
+        || is_local_label(trimmed)
         || matches!(
             lower.as_str(),
-            "you" | "guest" | "mic" | "microphone" | "system" | "system audio" | "speaker"
+            "guest" | "unknown" | "mic" | "microphone" | "system" | "system audio" | "speaker"
         )
         || lower.starts_with("speaker ")
         || trimmed.contains(" + ")
@@ -1718,8 +1828,8 @@ mod tests {
         sqlx::raw_sql(
             "CREATE TABLE people (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, normalized_name TEXT NOT NULL UNIQUE, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, is_manual INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label));
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, transcript TEXT, audio_start_time REAL, source_type TEXT);
-             INSERT INTO transcripts VALUES
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, transcript TEXT, audio_start_time REAL, capture_source TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO transcripts (id, meeting_id, speaker, transcript, audio_start_time, capture_source) VALUES
              ('a', 'm1', 'Speaker 3', 'words a', 1.5, 'system'),
              ('b', 'm1', 'You + Speaker 3 + Speaker 6', 'words b', 2.5, 'mic'),
              ('c', 'm1', 'Speaker 30 + Speaker 6', 'words c', 3.5, 'system'),
@@ -1728,7 +1838,7 @@ mod tests {
              ('e', 'm1', 'Bob + Jay (You)', 'words e', 5.5, 'mic');"
         ).execute(&pool).await.unwrap();
         let before: Vec<(String, String, f64, String)> = sqlx::query_as(
-            "SELECT id, transcript, audio_start_time, source_type FROM transcripts ORDER BY rowid"
+            "SELECT id, transcript, audio_start_time, capture_source FROM transcripts ORDER BY rowid"
         ).fetch_all(&pool).await.unwrap();
         let renamed = PeopleRepository::rename_meeting_speaker(&pool, "m1", "Speaker 3", "Host").await.unwrap();
         assert_eq!(renamed.count, 2);
@@ -1756,7 +1866,7 @@ mod tests {
         assert_eq!(label("e").await, "Bob + Host");
         assert_eq!(label("b").await, "You + Alice");
         let after: Vec<(String, String, f64, String)> = sqlx::query_as(
-            "SELECT id, transcript, audio_start_time, source_type FROM transcripts ORDER BY rowid"
+            "SELECT id, transcript, audio_start_time, capture_source FROM transcripts ORDER BY rowid"
         ).fetch_all(&pool).await.unwrap();
         assert_eq!(before, after);
     }
@@ -1769,7 +1879,9 @@ mod tests {
         for label in [
             "",
             " You ",
+            "Alex ( You )",
             "guest",
+            "Unknown",
             "Speaker 1",
             "speaker 004",
             "Speaker One",
@@ -1871,7 +1983,7 @@ mod tests {
                  updated_at TEXT NOT NULL, is_manual INTEGER NOT NULL DEFAULT 0); \
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, \
                  speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label)); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT); \
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0); \
              INSERT INTO people (id, display_name, normalized_name, notes, created_at, updated_at) VALUES \
                  ('person-alice', 'Alice', 'alice', NULL, 'now', 'now'), \
                  ('person-bob', 'Bob', 'bob', NULL, 'now', 'now'), \
@@ -1879,7 +1991,7 @@ mod tests {
              INSERT INTO person_speakers VALUES \
                  ('person-alice', 'm1', 'Alice'), ('person-alice', 'm2', 'Alice'), \
                  ('person-bob', 'm3', 'Bob'), ('person-david', 'm4', 'David'); \
-             INSERT INTO transcripts VALUES ('t1', 'm1', 'Alice'), ('t2', 'm4', 'David');",
+             INSERT INTO transcripts (id, meeting_id, speaker) VALUES ('t1', 'm1', 'Alice'), ('t2', 'm4', 'David');",
         )
         .execute(&pool)
         .await
@@ -1942,8 +2054,8 @@ mod tests {
         sqlx::raw_sql(
             "CREATE TABLE people (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, normalized_name TEXT NOT NULL UNIQUE, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); \
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label)); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT); \
-             INSERT INTO transcripts VALUES ('turn', 'meeting', 'Alice');"
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0); \
+             INSERT INTO transcripts (id, meeting_id, speaker) VALUES ('turn', 'meeting', 'Alice');"
         ).execute(&pool).await.unwrap();
         PeopleRepository::rename_meeting_speaker(&pool, "meeting", "Alice", "Alice").await.unwrap();
         let linked: String = sqlx::query_scalar(
@@ -1961,11 +2073,11 @@ mod tests {
                  updated_at TEXT NOT NULL, is_manual INTEGER NOT NULL DEFAULT 0); \
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, \
                  speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label)); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT); \
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0); \
              INSERT INTO people (id, display_name, normalized_name, notes, created_at, updated_at) VALUES ('person-carol', 'Carol', 'carol', NULL, 'now', 'now'); \
              INSERT INTO person_speakers VALUES \
                  ('person-carol', 'm1', 'Carol'), ('person-carol', 'm1', 'C.'); \
-             INSERT INTO transcripts VALUES ('t1', 'm1', 'Carol'), ('t2', 'm1', 'C.');",
+             INSERT INTO transcripts (id, meeting_id, speaker) VALUES ('t1', 'm1', 'Carol'), ('t2', 'm1', 'C.');",
         )
         .execute(&pool)
         .await
@@ -2007,9 +2119,9 @@ mod tests {
                  updated_at TEXT NOT NULL, is_manual INTEGER NOT NULL DEFAULT 0); \
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, \
                  speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label)); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT); \
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0); \
              INSERT INTO people (id, display_name, normalized_name, notes, created_at, updated_at) VALUES ('person-elodie', 'Élodie', 'Élodie', NULL, 'now', 'now'); \
-             INSERT INTO transcripts VALUES ('t1', 'm1', 'Speaker 1');",
+             INSERT INTO transcripts (id, meeting_id, speaker) VALUES ('t1', 'm1', 'Speaker 1');",
         )
         .execute(&pool)
         .await
@@ -2064,7 +2176,7 @@ mod tests {
             "CREATE TABLE people (id TEXT PRIMARY KEY, is_manual INTEGER NOT NULL DEFAULT 0); \
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, \
                  speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label)); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT); \
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0); \
              INSERT INTO people (id) VALUES ('person-alice'); \
              INSERT INTO person_speakers (person_id, meeting_id, speaker_label) VALUES \
                  ('person-alice', 'm1', 'Alice'), ('person-alice', 'm2', 'Alice'); \
@@ -2123,14 +2235,14 @@ mod tests {
                  updated_at TEXT NOT NULL DEFAULT 'now'); \
              CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, \
                  speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label)); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT); \
+             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, speaker TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0); \
              CREATE TABLE action_items (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL, \
                  owner_label TEXT, person_id TEXT, updated_at TEXT NOT NULL DEFAULT 'now'); \
              INSERT INTO meetings (id) VALUES ('m1'), ('m2'); \
              INSERT INTO people (id, display_name, normalized_name, notes) VALUES \
                  ('p-tom', 'Tom', 'tom', 'Met at kickoff'), ('p-thomas', 'Thomas Becker', 'thomas becker', NULL); \
              INSERT INTO person_speakers VALUES ('p-tom', 'm1', 'Tom'), ('p-thomas', 'm2', 'Thomas Becker'); \
-             INSERT INTO transcripts VALUES ('t1', 'm1', 'Tom'), ('t2', 'm1', 'Speaker 1'), \
+             INSERT INTO transcripts (id, meeting_id, speaker) VALUES ('t1', 'm1', 'Tom'), ('t2', 'm1', 'Speaker 1'), \
                  ('t3', 'm2', 'Thomas Becker'), ('t4', 'm2', 'You'); \
              INSERT INTO action_items (id, meeting_id, text, owner_label, person_id) VALUES \
                  ('a1', 'm1', 'Send the contract', 'Tom', 'p-tom');",
@@ -2147,6 +2259,61 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn contact_edits_follow_exact_components_without_changing_capture_tracks() {
+        let pool = contacts_pool().await;
+        sqlx::raw_sql(
+            "ALTER TABLE transcripts ADD COLUMN capture_source TEXT;
+             UPDATE transcripts SET speaker = 'You + Tom', capture_source = 'system' WHERE id = 't1';
+             INSERT INTO transcripts (id, meeting_id, speaker, capture_source) VALUES
+                ('overlap', 'm1', 'Tom + Thomas Becker', 'mic'),
+                ('other', 'm1', 'Tommy + Speaker 2', 'system'),
+                ('unlinked', 'm2', 'Tom + You', NULL);
+             INSERT INTO person_speakers VALUES ('p-thomas', 'm1', 'Thomas Becker');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        PeopleRepository::update_person(
+            &pool,
+            "p-tom",
+            PersonInput {
+                display_name: "Tomas".into(),
+                email: None,
+                company: None,
+                role: None,
+                phone: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(speaker_of(&pool, "t1").await, "You + Tomas");
+        assert_eq!(speaker_of(&pool, "overlap").await, "Tomas + Thomas Becker");
+
+        PeopleRepository::merge_people(&pool, "p-tom", "p-thomas").await.unwrap();
+        assert_eq!(speaker_of(&pool, "t1").await, "You + Thomas Becker");
+        assert_eq!(speaker_of(&pool, "overlap").await, "Thomas Becker");
+        PeopleRepository::delete_person(&pool, "p-thomas").await.unwrap();
+        // Speaker 2 already appears in another overlap in this meeting.
+        assert_eq!(speaker_of(&pool, "t1").await, "You + Speaker 3");
+        assert_eq!(speaker_of(&pool, "overlap").await, "Speaker 3");
+        assert_eq!(speaker_of(&pool, "other").await, "Tommy + Speaker 2");
+        assert_eq!(speaker_of(&pool, "unlinked").await, "Tom + You");
+        let flags: Vec<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT capture_source, speaker_edited FROM transcripts
+             WHERE id IN ('t1','overlap','other','unlinked') ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(flags, [
+            (Some("system".into()), true),
+            (Some("mic".into()), true),
+            (Some("system".into()), false),
+            (None, false),
+        ]);
     }
 
     #[tokio::test]
@@ -2221,7 +2388,7 @@ mod tests {
         let pool = contacts_pool().await;
         sqlx::raw_sql(
             "INSERT INTO person_speakers VALUES ('p-tom', 'm2', 'Tom'); \
-             INSERT INTO transcripts VALUES ('t5', 'm2', 'Tom');",
+             INSERT INTO transcripts (id, meeting_id, speaker) VALUES ('t5', 'm2', 'Tom');",
         )
         .execute(&pool)
         .await

@@ -5,6 +5,9 @@ export interface Message {
   timestamp: string;
 }
 
+/** Only set for ASR on an individual capture track. */
+export type CaptureSource = 'mic' | 'system';
+
 export interface Transcript {
   id: string;
   text: string;
@@ -17,13 +20,21 @@ export interface Transcript {
   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
-  speaker?: string;           // Speaker label: "You" (mic) or "Guest" (system audio)
+  speaker?: string;
+  speaker_edited?: boolean;
+  capture_source?: CaptureSource;
+  /** Live acoustic match only; permanent links are stored with contacts. */
+  matched_person_id?: string;
 }
 
 export interface TranscriptUpdate {
+  /** Native capture ID, independent of the eventual saved meeting ID. */
+  recording_id?: string;
   text: string;
   timestamp: string; // Wall-clock time for reference
-  source: string;
+  source: string; // Historical field name for the live display label
+  capture_source?: CaptureSource;
+  matched_person_id?: string;
   sequence_id: number;
   chunk_start_time: number; // Legacy field
   is_partial: boolean;
@@ -108,17 +119,7 @@ export interface PaginatedTranscriptsResponse {
   has_more: boolean;
 }
 
-// Transcript segment data for virtualized display
-/**
- * A transcript line as rendered by `VirtualizedTranscriptView`.
- *
- * ⚠️ Three separate places convert `Transcript` → `TranscriptSegmentData`, and
- * each must copy every field it wants displayed. Omitting `speaker` in any one
- * of them silently hides speaker labels on that screen only:
- *   - `app/_components/TranscriptPanel.tsx`             (live recording)
- *   - `components/MeetingDetails/TranscriptPanel.tsx`   (details, non-paginated)
- *   - `hooks/usePaginatedTranscripts.ts`                (details, paginated)
- */
+/** A display fragment projected by `lib/transcript-turns`. */
 export interface TranscriptSegmentData {
   id: string;
   timestamp: number; // audio_start_time in seconds
@@ -126,12 +127,8 @@ export interface TranscriptSegmentData {
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
-  /**
-   * Display label for who spoke. Either "Speaker N" from diarization (live via
-   * `diarization::online`, or persisted by the Speakers action), or the legacy
-   * capture-source fallback "You". Undefined renders no label.
-   */
   speaker?: string;
+  capture_source?: CaptureSource;
 }
 
 export type GlobalSearchResultKind = 'person' | 'meeting' | 'transcript' | 'summary';

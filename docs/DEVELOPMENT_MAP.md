@@ -25,6 +25,8 @@ structured-data URLs and `site/sitemap.xml` together.
 | Diarization | Selected Pyannote/WeSpeaker or Nemotron engine | Assigns meeting-local speaker labels to audio/transcript turns. |
 | Capture provenance | Independent microphone/system tracks | Establishes the local `You` label; it is not inferred from speaker channel 0. |
 
+See [speaker attribution and capture provenance](SPEAKER_ATTRIBUTION.md) for
+the persisted fields, recovery lifetime, attribution rules, and queue handoff.
 Nemotron is diarization, not voice isolation. Its overlapping activity predictions
 do not produce separate audio tracks for each remote voice. Names, voiceprints,
 and a model's anonymous speaker channels are also different concepts.
@@ -144,7 +146,7 @@ recording_commands.rs: start command
         -> microphone: You
         -> Pyannote selected: online embedding/centroid speaker matching
         -> Nemotron selected: query streaming timeline by turn start + duration
-        -> transcript-update event
+         -> transcript-update event with independent capture_source
            -> frontend TranscriptContext + live transcript view
            -> native recording transcript accumulator/save path
 ```
@@ -159,12 +161,12 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 | `audio/recording_manager.rs` | Starts capture and the audio pipeline, coordinates source state and recording storage. |
 | `audio/pipeline.rs` | Alignment, independent source VAD, queueing completed turns, source/mixed track persistence, final audio drain. |
 | `audio/vad.rs` | Resampling and VAD clocks. `process_audio_observed` supplies continuous 16 kHz audio before speech segmentation. |
-| `audio/transcription/worker.rs` | ASR execution and the final speaker/source string carried by transcript updates. |
+| `audio/transcription/worker.rs` | ASR execution and the separate capture source, editable label and recording ID carried by transcript updates. |
 | `diarization/online.rs` | Selects the live engine at recording start; retains the existing Pyannote/WeSpeaker online clustering implementation. |
 | `diarization/live_nemotron.rs` | Dedicated streaming inference thread, bounded queue, timestamped history, overlap lookup, error notification, and input-close/stop distinction. |
 | `diarization/nemotron.rs` | Validates the pinned model and adapts the attributed Sortformer API to Meetily. Live configuration must not change offline defaults. |
 | `diarization/sortformer/` | Attributed model implementation, including speaker cache, feed/flush, streaming profiles, and ORT session construction. Preserve license/attribution. |
-| `audio/recording_saver.rs`, `audio/incremental_saver.rs` | Persistent transcript/source hints and recording tracks. A displayed rename alone does not update every save path. |
+| `audio/recording_saver.rs`, `audio/incremental_saver.rs` | Raw transcript snapshots and retained recording tracks. SQLite is authoritative for saved speaker edits. |
 | `audio/import.rs`, `audio/recording_preferences.rs` | [Import destination](IMPORT_RECORDINGS_FOLDER.md): saved folder lookup, source copy, and errors before transcription. |
 | `frontend/src/contexts/TranscriptContext.tsx` | Frontend transcript events, ordering/buffering, local recovery, and live state. |
 
@@ -199,7 +201,8 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
   audio retains `You`; remote model channels remain `Speaker N`.
 - Speaker channels are meeting-local. The live model/cache is recreated for each
   recording. Changing settings during a call affects the next live session.
-- One transcript turn currently gets one greatest-overlap label. Do not split
+- A speaker rerun scores only the matching track for each classified turn and
+  may render simultaneous system voices as a combined label. Do not split
   text or fabricate word timestamps to represent within-turn speaker changes.
 
 ### Worker and shutdown ownership
@@ -233,6 +236,8 @@ before an automatic or manual run, see [SUMMARY_TEMPLATES.md](SUMMARY_TEMPLATES.
 `diarization/mod.rs` owns persisted engine settings and offline command dispatch.
 Nemotron is Auto-detect only; manual counts belong to Pyannote. Rerunning speaker
 identification must preserve transcript text, row identity, and timestamps.
+`diarization/attribution.rs` owns shared assignment and transaction logic;
+`audio/capture_source.rs` owns recording selection shared with retranscription.
 Read [PR34_NEMOTRON.md](PR34_NEMOTRON.md) before changing that contract.
 
 The [retranscription queue](RETRANSCRIPTION_QUEUE.md) owns manual and post-call

@@ -163,9 +163,13 @@ pub struct MeetingTranscript {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    /// Speaker label: capture source ("You"/"Guest") or diarization ("Speaker N")
+    /// Meeting-local, editable display label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_source: Option<crate::audio::capture_source::CaptureSource>,
+    #[serde(default)]
+    pub speaker_edited: bool,
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -206,7 +210,7 @@ pub struct SaveTranscriptRequest {
     pub transcripts: Vec<TranscriptSegment>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct TranscriptSegment {
     pub id: String,
     pub text: String,
@@ -218,12 +222,22 @@ pub struct TranscriptSegment {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    /// Live speaker label ("You" / "Speaker N"). Must be persisted with the
-    /// meeting: the offline diarization pass identifies which cluster is the
-    /// local user by matching against the live "You" ranges, so dropping this
-    /// at save time silently erases the user's identity from every meeting.
+    /// Live label after meeting-scoped aliases and per-turn overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::audio::capture_source::CaptureSource::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capture_source: Option<crate::audio::capture_source::CaptureSource>,
+    #[serde(default)]
+    pub speaker_edited: bool,
+    /// Evidence for a live voice match during save only. Durable identity
+    /// lives in person_speakers; a rerun checks its own fresh profile matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(skip)]
+    pub matched_person_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1138,15 +1152,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
             // Convert Transcript to MeetingTranscript
             let meeting_transcripts = transcripts
                 .into_iter()
-                .map(|t| MeetingTranscript {
-                    id: t.id,
-                    text: t.transcript,
-                    timestamp: t.timestamp,
-                    audio_start_time: t.audio_start_time,
-                    audio_end_time: t.audio_end_time,
-                    duration: t.duration,
-                    speaker: t.speaker,
-                })
+                .map(MeetingTranscript::from)
                 .collect::<Vec<_>>();
 
             let has_more = (offset + meeting_transcripts.len() as i64) < total_count;

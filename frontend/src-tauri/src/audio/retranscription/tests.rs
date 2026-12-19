@@ -1,4 +1,5 @@
 use super::*;
+use crate::audio::{common::create_transcript_segments, constants::AUDIO_EXTENSIONS};
 
 #[derive(Debug)]
 enum Call {
@@ -434,7 +435,7 @@ fn retranscription_repairs_duration_and_preserves_metadata() {
         .unwrap(),
     )
     .unwrap();
-    write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a").unwrap();
+    write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a", test_recording_start()).unwrap();
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(result["duration_seconds"], 5.16);
     assert_eq!(result["meeting_id"], "original");
@@ -456,7 +457,7 @@ fn retranscription_queue_publication_preserves_concurrent_language_choice() {
     .unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| write_summary_language_to_metadata(folder, Some("fr")).unwrap());
-        scope.spawn(|| write_retranscription_metadata(folder, "m", 15.5, "audio.mp4").unwrap());
+        scope.spawn(|| write_retranscription_metadata(folder, "m", 15.5, "audio.mp4", test_recording_start()).unwrap());
     });
     let value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
@@ -465,7 +466,7 @@ fn retranscription_queue_publication_preserves_concurrent_language_choice() {
     assert_eq!(value["custom"], 1);
     assert!(value.get("detected_summary_language").is_none());
     std::fs::write(&metadata, "[]").unwrap();
-    assert!(write_retranscription_metadata(folder, "m", 5.0, "audio.mp4").is_err());
+    assert!(write_retranscription_metadata(folder, "m", 5.0, "audio.mp4", test_recording_start()).is_err());
     assert_eq!(std::fs::read_to_string(&metadata).unwrap(), "[]");
 }
 
@@ -539,10 +540,10 @@ fn test_vad_redemption_time_constant() {
 #[test]
 fn test_find_audio_file_common_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(find_audio_file(dir.path()).is_err());
+    assert!(RecordingAudio::in_folder(dir.path()).is_err());
     std::fs::write(dir.path().join("audio.mp4"), b"fake").unwrap();
-    let found = find_audio_file(dir.path()).unwrap();
-    assert_eq!(found.file_name().unwrap(), "audio.mp4");
+    let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+    assert_eq!(recording.playback().unwrap().file_name().unwrap(), "audio.mp4");
 }
 
 #[test]
@@ -550,31 +551,30 @@ fn dual_track_sources_preserve_deterministic_speaker_hints() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
     std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
-    let fallback = dir.path().join("audio.mp4");
-    let sources = find_retranscription_sources(dir.path(), &fallback);
+    let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
     assert_eq!(sources.len(), 2);
-    assert_eq!(sources[0].speaker_hint, Some("You"));
-    assert_eq!(sources[1].speaker_hint, Some("Guest"));
+    assert_eq!(sources[0].capture_source, Some(CaptureSource::Mic));
+    assert_eq!(sources[1].capture_source, Some(CaptureSource::System));
 }
 
 #[test]
 fn mixed_source_has_no_speaker_hint() {
     let dir = tempfile::tempdir().unwrap();
     let fallback = dir.path().join("audio.mp4");
-    let sources = find_retranscription_sources(dir.path(), &fallback);
+    std::fs::write(&fallback, b"mix").unwrap();
+    let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
     assert_eq!(sources.len(), 1);
-    assert_eq!(sources[0].speaker_hint, None);
+    assert_eq!(sources[0].capture_source, None);
 }
 
 #[test]
 fn source_hints_stay_aligned_with_successful_transcripts() {
     let transcripts = vec![
-        ("Hello one two three".to_string(), 14_970.0, 18_880.0),
-        ("Remote speech".to_string(), 16_770.0, 26_980.0),
+        AcceptedTurn { text: "Hello one two three".into(), start_ms: 14_970.0, end_ms: 18_880.0, capture_source: Some(CaptureSource::Mic) },
+        AcceptedTurn { text: "Remote speech".into(), start_ms: 16_770.0, end_ms: 26_980.0, capture_source: Some(CaptureSource::System) },
     ];
     let segments = create_source_labeled_segments(
         &transcripts,
-        &[Some("You"), Some("Guest")],
         test_recording_start(),
     )
     .unwrap();
@@ -582,7 +582,8 @@ fn source_hints_stay_aligned_with_successful_transcripts() {
     assert_eq!(segments[1].speaker.as_deref(), Some("Guest"));
     assert_eq!(segments[0].audio_start_time, Some(14.97));
     assert_eq!(segments[0].timestamp, "2026-08-30T12:00:14.970Z");
-    assert!(create_source_labeled_segments(&transcripts, &[None], test_recording_start()).is_err());
+    assert_eq!(segments[0].capture_source, Some(CaptureSource::Mic));
+    assert_eq!(segments[1].capture_source, Some(CaptureSource::System));
 }
 
 #[test]
@@ -592,7 +593,7 @@ fn retained_tracks_are_transcribed_separately() {
     std::fs::write(&fallback, b"mixed").unwrap();
     std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
     std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
-    let sources = find_retranscription_sources(dir.path(), &fallback);
+    let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].label, "microphone");
     assert_eq!(sources[0].positive_threshold, 0.20);
@@ -605,7 +606,7 @@ fn old_recordings_fall_back_to_mixed_audio() {
     let dir = tempfile::tempdir().unwrap();
     let fallback = dir.path().join("audio.mp4");
     std::fs::write(&fallback, b"mixed").unwrap();
-    let sources = find_retranscription_sources(dir.path(), &fallback);
+    let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].label, "mixed audio");
     assert_eq!(sources[0].path, fallback);
@@ -617,7 +618,7 @@ fn incomplete_retained_tracks_fall_back_to_mixed_audio() {
     let fallback = dir.path().join("audio.mp4");
     std::fs::write(&fallback, b"mixed").unwrap();
     std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
-    let sources = find_retranscription_sources(dir.path(), &fallback);
+    let sources = retranscription_sources(RecordingAudio::in_folder(dir.path()).unwrap());
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].label, "mixed audio");
     assert_eq!(sources[0].path, fallback);
@@ -627,8 +628,8 @@ fn incomplete_retained_tracks_fall_back_to_mixed_audio() {
 fn test_find_audio_file_non_mp4_extensions() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("audio.wav"), b"fake").unwrap();
-    let found = find_audio_file(dir.path()).unwrap();
-    assert_eq!(found.file_name().unwrap(), "audio.wav");
+    let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+    assert_eq!(recording.playback().unwrap().file_name().unwrap(), "audio.wav");
 }
 
 #[test]
@@ -636,8 +637,8 @@ fn test_find_audio_file_fallback_scan() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("my_recording.flac"), b"fake").unwrap();
     std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
-    let found = find_audio_file(dir.path()).unwrap();
-    assert_eq!(found.file_name().unwrap(), "my_recording.flac");
+    let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+    assert_eq!(recording.playback().unwrap().file_name().unwrap(), "my_recording.flac");
 }
 
 #[test]
@@ -646,16 +647,15 @@ fn retranscription_queue_never_replaces_a_meeting_from_a_lone_source_or_staging_
     let folder = dir.path();
     std::fs::write(folder.join(".audio-in-progress.mp4"), b"partial").unwrap();
     std::fs::write(folder.join("system.mp4"), b"system").unwrap();
-    assert!(find_audio_file(folder).is_err());
+    assert!(RecordingAudio::in_folder(folder).is_err());
     std::fs::write(folder.join("mic.mp4"), b"mic").unwrap();
-    let path = find_audio_file(folder).unwrap();
-    assert_eq!(find_retranscription_sources(folder, &path).len(), 2);
+    assert_eq!(retranscription_sources(RecordingAudio::in_folder(folder).unwrap()).len(), 2);
     std::fs::remove_file(folder.join("system.mp4")).unwrap();
-    assert!(find_audio_file(folder).is_err());
+    assert!(RecordingAudio::in_folder(folder).is_err());
     std::fs::write(folder.join("legacy.wav"), b"mixed").unwrap();
-    assert_eq!(find_audio_file(folder).unwrap(), folder.join("legacy.wav"));
+    assert_eq!(RecordingAudio::in_folder(folder).unwrap().playback(), Some(folder.join("legacy.wav").as_path()));
     std::fs::write(folder.join("legacy-two.wav"), b"other").unwrap();
-    assert!(find_audio_file(folder).is_err());
+    assert!(RecordingAudio::in_folder(folder).is_err());
 }
 
 #[test]
@@ -663,14 +663,14 @@ fn test_find_audio_file_priority_order() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("audio.m4a"), b"fake").unwrap();
     std::fs::write(dir.path().join("audio.mp4"), b"fake").unwrap();
-    let found = find_audio_file(dir.path()).unwrap();
-    assert_eq!(found.file_name().unwrap(), "audio.mp4");
+    let recording = RecordingAudio::in_folder(dir.path()).unwrap();
+    assert_eq!(recording.playback().unwrap().file_name().unwrap(), "audio.mp4");
 }
 
 #[test]
 fn test_find_audio_file_empty_folder() {
     let dir = tempfile::tempdir().unwrap();
-    let result = find_audio_file(dir.path());
+    let result = RecordingAudio::in_folder(dir.path());
     assert!(result
         .unwrap_err()
         .to_string()
@@ -679,7 +679,7 @@ fn test_find_audio_file_empty_folder() {
 
 #[test]
 fn test_find_audio_file_nonexistent_folder() {
-    assert!(find_audio_file(Path::new("/nonexistent/path/12345")).is_err());
+    assert!(RecordingAudio::in_folder(Path::new("/nonexistent/path/12345")).is_err());
 }
 
 #[test]

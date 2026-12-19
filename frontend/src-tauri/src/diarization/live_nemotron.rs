@@ -11,6 +11,13 @@ const STRIDE: u64 = 9 * 1280;
 const LOOKAHEAD: u64 = 4 * 1280;
 const HISTORY: u64 = 10 * 60 * RATE;
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct Channel {
+    pub index: usize,
+    /// An embedding of the whole turn is unsafe when another voice spoke.
+    pub clear: bool,
+}
+
 #[derive(Default)]
 struct Timeline {
     segments: VecDeque<StreamingSpeakerSegment>,
@@ -26,20 +33,30 @@ impl Timeline {
         self.segments.retain(|s| s.end >= oldest);
     }
 
-    fn label(&self, start: u64, end: u64) -> Option<String> {
-        if self.failed || end <= start || start < self.ready_until.saturating_sub(HISTORY) { return None; }
+    fn channel(&self, start: u64, end: u64) -> Option<Channel> {
+        if self.failed || end <= start || end > self.ready_until || start < self.ready_until.saturating_sub(HISTORY) {
+            return None;
+        }
         let mut coverage = [0u64; 8];
+        let mut through = [start; 8];
+        // Sortformer publishes sorted strides. Padding at a stride boundary
+        // can cover the same samples twice for one channel.
         for s in &self.segments {
             if s.speaker_id < coverage.len() {
-                coverage[s.speaker_id] += s.end.min(end).saturating_sub(s.start.max(start));
+                let last = &mut through[s.speaker_id];
+                let stop = s.end.min(end);
+                coverage[s.speaker_id] += stop.saturating_sub(s.start.max(*last));
+                *last = (*last).max(stop);
             }
         }
         let best = *coverage.iter().max()?;
         if best == 0 { return None; }
-        // A transcript turn may include multiple speakers. Do not fabricate word
-        // alignment or concatenate identities into a new pseudo-speaker label.
-        let speaker = coverage.iter().position(|&value| value == best)?;
-        Some(format!("Speaker {}", speaker + 1))
+        // Channel order cannot decide which speaker said the words on a tie.
+        if coverage.iter().filter(|&&value| value == best).count() != 1 { return None; }
+        let index = coverage.iter().position(|&value| value == best)?;
+        let clear = coverage.iter().filter(|&&value| value > 0).count() == 1
+            && best >= (end - start).div_ceil(2);
+        Some(Channel { index, clear })
     }
 }
 
@@ -140,16 +157,16 @@ pub fn finish() {
     }
 }
 
-pub fn label(start_seconds: f64, duration: f64) -> Option<String> {
-    if !start_seconds.is_finite() || !duration.is_finite() || duration <= 0.0 { return None; }
+pub(crate) fn channel(start_seconds: f64, duration: f64) -> Option<Channel> {
+    if !start_seconds.is_finite() || start_seconds < 0.0 || !duration.is_finite() || duration <= 0.0 { return None; }
     let shared = SESSION.lock().ok()?.as_ref()?.shared.clone();
-    let start = (start_seconds.max(0.0) * RATE as f64).round() as u64;
+    let start = (start_seconds * RATE as f64).round() as u64;
     let end = start.saturating_add((duration * RATE as f64).round() as u64);
     let state = shared.0.lock().ok()?;
     let (state, _) = shared.1.wait_timeout_while(state, Duration::from_millis(1500), |s| {
         !s.failed && !s.finished && s.ready_until < end
     }).ok()?;
-    state.label(start, end)
+    state.channel(start, end)
 }
 
 pub fn stop() {
@@ -184,8 +201,8 @@ mod tests {
         let state = session.shared.0.lock().unwrap();
         assert!(state.finished);
         assert_eq!(state.ready_until, audio.len() as u64);
-        assert!(state.label(0, 10 * RATE).is_some());
-        assert!(state.label(audio.len() as u64 - 10 * RATE, audio.len() as u64).is_some());
+        assert!(state.channel(0, 10 * RATE).is_some());
+        assert!(state.channel(audio.len() as u64 - 10 * RATE, audio.len() as u64).is_some());
     }
     fn segment(start: u64, end: u64, speaker_id: usize) -> StreamingSpeakerSegment {
         StreamingSpeakerSegment { start, end, speaker_id }
@@ -194,19 +211,33 @@ mod tests {
     fn labels_follow_overlap_not_the_last_detected_speaker() {
         let mut timeline = Timeline::default();
         timeline.append(vec![segment(0, RATE * 2, 2), segment(RATE * 2, RATE * 3, 0)], RATE * 3);
-        assert_eq!(timeline.label(0, RATE), Some("Speaker 3".into()));
-        assert_eq!(timeline.label(RATE * 2, RATE * 3), Some("Speaker 1".into()));
-        assert_eq!(timeline.label(RATE * 4, RATE * 5), None);
+        assert_eq!(timeline.channel(0, RATE), Some(Channel { index: 2, clear: true }));
+        assert_eq!(timeline.channel(RATE * 2, RATE * 3), Some(Channel { index: 0, clear: true }));
+        assert_eq!(timeline.channel(RATE * 4, RATE * 5), None);
+        assert_eq!(timeline.channel(RATE * 2, RATE * 3 + 1), None);
         timeline.failed = true;
-        assert_eq!(timeline.label(0, RATE), None);
+        assert_eq!(timeline.channel(0, RATE), None);
+    }
+    #[test]
+    fn live_tied_channels_leave_the_turn_at_its_source_label() {
+        let mut timeline = Timeline::default();
+        timeline.append(vec![segment(0, RATE, 6), segment(RATE, 2 * RATE, 0)], 2 * RATE);
+        assert_eq!(timeline.channel(0, 2 * RATE), None);
+        assert_eq!(timeline.channel(0, 2 * RATE - 1), Some(Channel { index: 6, clear: false }));
+        assert_eq!(timeline.channel(RATE, 2 * RATE), Some(Channel { index: 0, clear: true }));
+        let mut duplicate = Timeline::default();
+        duplicate.append(vec![
+            segment(0, RATE, 6), segment(RATE / 2, RATE, 6), segment(RATE, 2 * RATE, 0),
+        ], 2 * RATE);
+        assert_eq!(duplicate.channel(0, 2 * RATE), None);
     }
     #[test]
     fn history_is_bounded_and_old_turns_are_not_assigned_new_identities() {
         let mut timeline = Timeline::default();
         timeline.append(vec![segment(0, RATE, 0), segment(HISTORY, HISTORY + RATE, 1)], HISTORY + RATE * 2);
         assert_eq!(timeline.segments.len(), 1);
-        assert_eq!(timeline.label(0, RATE), None);
-        assert_eq!(timeline.label(HISTORY, HISTORY + RATE), Some("Speaker 2".into()));
+        assert_eq!(timeline.channel(0, RATE), None);
+        assert_eq!(timeline.channel(HISTORY, HISTORY + RATE), Some(Channel { index: 1, clear: true }));
     }
     #[test]
     fn flush_publishes_the_buffered_tail() {

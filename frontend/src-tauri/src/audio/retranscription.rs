@@ -7,8 +7,8 @@ mod queue;
 pub(crate) mod speakers;
 
 use super::batch::{Batch, BatchEngine, Control};
-use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
-use super::constants::AUDIO_EXTENSIONS;
+use super::capture_source::{CaptureSource, RecordingAudio};
+use super::common::{create_transcript_segment, split_segment_at_silence, write_transcripts_json};
 use super::decoder::decode_checked;
 use super::vad::{get_speech_chunks_checked, SpeechSegment};
 use crate::api::TranscriptSegment;
@@ -181,120 +181,70 @@ pub async fn start_retranscription_command<R: Runtime>(
     })
 }
 
-/// Prefer the meeting's playback file. Legacy imports may have a different
-/// name, but a lone source track or staging file is never a complete mix.
-fn find_audio_file(folder: &Path) -> Result<PathBuf> {
-    let candidates = [
-        "audio.mp4",
-        "audio.m4a",
-        "audio.wav",
-        "audio.mp3",
-        "audio.flac",
-        "audio.ogg",
-        "recording.mp4",
-        "audio.mkv",
-        "audio.webm",
-        "audio.wma",
-    ];
-
-    for name in candidates {
-        let path = folder.join(name);
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-
-    let mut legacy = None;
-    if let Ok(entries) = std::fs::read_dir(folder) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.starts_with('.') || matches!(name.as_str(), "mic.mp4" | "system.mp4") {
-                continue;
-            }
-            if let Some(ext) = path.extension() {
-                let ext = ext.to_string_lossy().to_lowercase();
-                if path.is_file() && AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-                    ensure!(
-                        legacy.is_none(),
-                        "Several recordings found. Could not identify the meeting audio."
-                    );
-                    legacy = Some(path);
-                }
-            }
-        }
-    }
-    if let Some(path) = legacy {
-        return Ok(path);
-    }
-    // With no playback mix, both retained tracks together can still supply
-    // the meeting. The shared speaker rerun resolves them from this parent.
-    let mic = folder.join("mic.mp4");
-    if mic.is_file() && folder.join("system.mp4").is_file() {
-        return Ok(mic);
-    }
-    Err(anyhow!("No audio file found in: {}", folder.display()))
-}
-
 struct RetranscriptionSource {
     path: PathBuf,
     label: &'static str,
-    speaker_hint: Option<&'static str>,
+    capture_source: Option<CaptureSource>,
     positive_threshold: f32,
     negative_threshold: f32,
 }
 
-fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<RetranscriptionSource> {
-    let mic_path = folder.join("mic.mp4");
-    let system_path = folder.join("system.mp4");
-    let mut sources = Vec::new();
-
-    if mic_path.is_file() && system_path.is_file() {
-        sources.push(RetranscriptionSource {
-            path: mic_path,
-            label: "microphone",
-            speaker_hint: Some("You"),
-            positive_threshold: 0.20,
-            negative_threshold: 0.10,
-        });
-        sources.push(RetranscriptionSource {
-            path: system_path,
-            label: "system audio",
-            speaker_hint: Some("Guest"),
-            positive_threshold: 0.50,
-            negative_threshold: 0.35,
-        });
-    }
-    if sources.is_empty() {
-        sources.push(RetranscriptionSource {
-            path: fallback.to_path_buf(),
+fn retranscription_sources(recording: RecordingAudio) -> Vec<RetranscriptionSource> {
+    match recording {
+        RecordingAudio::Separate { mic, system, .. } => vec![
+            RetranscriptionSource {
+                path: mic,
+                label: "microphone",
+                capture_source: Some(CaptureSource::Mic),
+                positive_threshold: 0.20,
+                negative_threshold: 0.10,
+            },
+            RetranscriptionSource {
+                path: system,
+                label: "system audio",
+                capture_source: Some(CaptureSource::System),
+                positive_threshold: 0.50,
+                negative_threshold: 0.35,
+            },
+        ],
+        RecordingAudio::Mixed(path) => vec![RetranscriptionSource {
+            path,
             label: "mixed audio",
-            speaker_hint: None,
+            capture_source: None,
             positive_threshold: 0.50,
             negative_threshold: 0.35,
-        });
+        }],
     }
+}
 
-    sources
+struct AcceptedTurn {
+    text: String,
+    start_ms: f64,
+    end_ms: f64,
+    capture_source: Option<CaptureSource>,
 }
 
 fn create_source_labeled_segments(
-    transcripts: &[(String, f64, f64)],
-    speaker_hints: &[Option<&str>],
+    transcripts: &[AcceptedTurn],
     recording_started_at: DateTime<Utc>,
 ) -> Result<Vec<TranscriptSegment>> {
-    ensure!(
-        transcripts.len() == speaker_hints.len(),
-        "Missing audio source information"
-    );
-    let mut segments = create_transcript_segments(transcripts, recording_started_at)?;
-    for (segment, speaker_hint) in segments.iter_mut().zip(speaker_hints) {
-        segment.speaker = speaker_hint.map(str::to_string);
-    }
-    Ok(segments)
+    // The batch splits and stably sorts inputs before starting ASR. Filtered
+    // or parked segments cannot shift source labels onto another turn.
+    transcripts
+        .iter()
+        .map(|turn| {
+            create_transcript_segment(
+                &turn.text,
+                turn.start_ms,
+                turn.end_ms,
+                recording_started_at,
+                turn.capture_source,
+            )
+        })
+        .collect()
 }
 
-type Segment = (SpeechSegment, Option<&'static str>);
+type Segment = (SpeechSegment, Option<CaptureSource>);
 
 struct Prepared {
     segments: Vec<Segment>,
@@ -305,17 +255,13 @@ struct Prepared {
 fn prepare(
     id: String,
     folder: String,
-    fallback: PathBuf,
+    recording: RecordingAudio,
     created: DateTime<Utc>,
 ) -> Result<Prepared> {
     let control = Control::Job(id.clone());
     let check = || control.blocking_checkpoint();
     check()?;
-    let sources = find_retranscription_sources(Path::new(&folder), &fallback);
-    ensure!(
-        sources.len() == 2 || fallback != Path::new(&folder).join("mic.mp4"),
-        "A retained source track is missing and the mixed recording is unavailable."
-    );
+    let sources = retranscription_sources(recording);
     let span = 24 / sources.len() as u8;
     let mut duration_seconds = 0.0_f64;
     let mut segments = Vec::new();
@@ -360,10 +306,10 @@ fn prepare(
                 segments.extend(
                     split_segment_at_silence(&segment, MAX_SEGMENT_SAMPLES, check)?
                         .into_iter()
-                        .map(|part| (part, source.speaker_hint)),
+                        .map(|part| (part, source.capture_source)),
                 );
             } else {
-                segments.push((segment, source.speaker_hint));
+                segments.push((segment, source.capture_source));
             }
         }
     }
@@ -385,10 +331,9 @@ async fn transcribe(
     audio: Prepared,
 ) -> Result<Vec<TranscriptSegment>> {
     let mut transcripts = Vec::new();
-    let mut hints = Vec::new();
     let total = audio.segments.len();
     QUEUE.progress(id, 25, "Loading transcription model…");
-    for (i, (segment, hint)) in audio.segments.into_iter().enumerate() {
+    for (i, (segment, capture_source)) in audio.segments.into_iter().enumerate() {
         // Completed samples are freed as the iterator advances. While parked,
         // its next item and the accepted text/time/source tuples stay together.
         batch.checkpoint().await?;
@@ -420,13 +365,17 @@ async fn transcribe(
         {
             continue;
         }
-        transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
-        hints.push(hint);
+        transcripts.push(AcceptedTurn {
+            text,
+            start_ms: segment.start_timestamp_ms,
+            end_ms: segment.end_timestamp_ms,
+            capture_source,
+        });
     }
     batch.release().await;
     QUEUE.turn(id).await.map_err(anyhow::Error::msg)?;
     ensure!(!transcripts.is_empty(), "No usable speech was transcribed.");
-    create_source_labeled_segments(&transcripts, &hints, audio.recording_start)
+    create_source_labeled_segments(&transcripts, audio.recording_start)
 }
 
 type PublicationGuards = (MutexGuard<'static, ()>, MutexGuard<'static, ()>);
@@ -450,10 +399,6 @@ async fn publication_guards(id: &str) -> Result<PublicationGuards> {
 async fn run(id: &str, pool: &SqlitePool, mut request: Request) -> Result<()> {
     QUEUE.turn(id).await.map_err(anyhow::Error::msg)?;
     let folder = PathBuf::from(&request.target.folder);
-    let path = {
-        let folder = folder.clone();
-        tokio::task::spawn_blocking(move || find_audio_file(&folder)).await??
-    };
     if request
         .post_call
         .as_ref()
@@ -462,11 +407,15 @@ async fn run(id: &str, pool: &SqlitePool, mut request: Request) -> Result<()> {
         QUEUE.saved(id, None);
     } else {
         let job = id.to_owned();
-        let source = path.clone();
         let directory = request.target.folder.clone();
         let created = request.target.created_at;
-        let audio =
-            tokio::task::spawn_blocking(move || prepare(job, directory, source, created)).await??;
+        let (audio, filename) = tokio::task::spawn_blocking(move || {
+            let recording = RecordingAudio::in_folder(&folder)?;
+            let filename = recording.playback().and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned());
+            let audio = prepare(job, directory, recording, created)?;
+            Ok::<_, anyhow::Error>((audio, filename))
+        }).await??;
         let duration = audio.duration_seconds;
         let recording_start = audio.recording_start;
         let batch = Batch::new(Control::Job(id.into()), request.parakeet, request.model);
@@ -478,7 +427,7 @@ async fn run(id: &str, pool: &SqlitePool, mut request: Request) -> Result<()> {
             recording_start,
             segments,
             duration,
-            &path,
+            filename.as_deref(),
         )
         .await?;
     }
@@ -487,7 +436,7 @@ async fn run(id: &str, pool: &SqlitePool, mut request: Request) -> Result<()> {
         crate::diarization::rerun_meeting(
             pool,
             request.target.meeting_id.clone(),
-            Some(path.to_string_lossy().into_owned()),
+            None,
             pass.num_speakers,
             None,
             Some(pass.engine),
@@ -506,7 +455,7 @@ async fn publish(
     recording_start: DateTime<Utc>,
     mut segments: Vec<TranscriptSegment>,
     duration: f64,
-    path: &Path,
+    filename: Option<&str>,
 ) -> Result<()> {
     QUEUE.progress(id, 80, "Checking for changes before saving…");
     loop {
@@ -519,14 +468,10 @@ async fn publish(
         QUEUE.progress(id, 85, "Updating transcript files…");
         let folder = PathBuf::from(&target.folder);
         let meeting_id = target.meeting_id.clone();
-        let filename = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let filename = filename.unwrap_or_default().to_owned();
         let warning = tokio::task::spawn_blocking(move || {
             write_transcripts_json(&folder, &segments)?;
-            write_retranscription_metadata(&folder, &meeting_id, duration, &filename)
+            write_retranscription_metadata(&folder, &meeting_id, duration, &filename, recording_start)
         })
         .await
         .unwrap_or_else(|e| Err(e.into()))
@@ -543,6 +488,7 @@ fn write_retranscription_metadata(
     meeting_id: &str,
     duration_seconds: f64,
     audio_filename: &str,
+    recording_started_at: DateTime<Utc>,
 ) -> Result<()> {
     let _metadata = crate::summary::metadata::metadata_write_guard();
     let metadata_path = folder.join("metadata.json");
@@ -570,7 +516,9 @@ fn write_retranscription_metadata(
         serde_json::json!({
             "version": "1.0",
             "meeting_id": meeting_id,
-            "created_at": now,
+            // The next pass reads this timestamp to reconstruct absolute
+            // transcript times. Do not move an older recording to today.
+            "created_at": recording_started_at.to_rfc3339(),
             "completed_at": now,
             "retranscribed_at": now,
             "duration_seconds": duration_seconds,

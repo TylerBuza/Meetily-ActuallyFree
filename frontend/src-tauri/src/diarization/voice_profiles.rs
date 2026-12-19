@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use sqlx::SqlitePool;
 
 use super::models::DiarizationModels;
+use crate::audio::capture_source::CaptureSource;
+use crate::database::repositories::transcript::{speaker_turns, SpeakerTurn};
 
 const MODEL: &str = "wespeaker-resnet34-LM/lda-128";
 const MATCH_THRESHOLD: f32 = 0.80;
@@ -142,7 +144,6 @@ static LIVE_MATCHER: Mutex<Option<LiveMatcher>> = Mutex::new(None);
 struct LiveMatcher {
     models: DiarizationModels,
     profiles: Vec<VoiceProfile>,
-    names: HashMap<String, String>,
 }
 
 /// Identity matching supplements Nemotron's meeting-local channels; it does not
@@ -153,7 +154,7 @@ pub fn start_live_matcher() -> Result<()> {
     let profiles = load_for_matching()?;
     if profiles.is_empty() { return Ok(()); }
     let models = DiarizationModels::load(&super::diarization_model_dir())?;
-    *guard = Some(LiveMatcher { models, profiles, names: HashMap::new() });
+    *guard = Some(LiveMatcher { models, profiles });
     Ok(())
 }
 
@@ -161,60 +162,108 @@ pub fn stop_live_matcher() {
     if let Ok(mut guard) = LIVE_MATCHER.lock() { *guard = None; }
 }
 
-/// Called on a blocking ASR worker, never on the capture thread.
-pub fn name_live_nemotron_turn(label: &str, samples: &[f32]) -> Option<String> {
-    if !label.starts_with("Speaker ") { return None; }
+/// A channel can be reused. Require evidence from this turn and never return
+/// another turn's cached name on a short, uncertain or failed comparison.
+pub fn match_live_nemotron_turn(samples: &[f32]) -> Option<MatchedProfile> {
+    if !(32_000..=240_000).contains(&samples.len()) {
+        return None;
+    }
     let mut guard = LIVE_MATCHER.lock().ok()?;
     let matcher = guard.as_mut()?;
-    // Short VAD fragments are poor enrollment comparisons. A verified earlier
-    // match for this meeting-local channel can still label them.
-    if samples.len() >= 32_000 && samples.len() <= 240_000 {
-        if let Ok(embedding) = matcher.models.embed(samples) {
-            if let Some(profile) = best_match(&embedding, &matcher.profiles) {
-                matcher.names.insert(label.to_string(), profile.name.clone());
-            }
-        }
+    let embedding = matcher.models.embed(samples).ok()?;
+    best_match(&embedding, &matcher.profiles).map(MatchedProfile::from)
+}
+
+/// Carry the actual acoustic match through to the database. A display name
+/// alone cannot identify the profile that was matched.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct MatchedProfile {
+    pub person_id: String,
+    pub name: String,
+}
+
+impl From<&VoiceProfile> for MatchedProfile {
+    fn from(profile: &VoiceProfile) -> Self {
+        Self { person_id: profile.person_id.clone(), name: profile.name.clone() }
     }
-    matcher.names.get(label).cloned()
 }
 
 /// Compare clean, non-overlapping system-track turns for each diarized remote
 /// channel. The caller keeps all unnamed channels and original timestamps.
-pub fn match_offline_speakers(track: &Path, segments: &[super::DiarizationSegment]) -> Result<HashMap<usize, String>> {
+pub fn match_offline_speakers(track: &Path, segments: &[super::DiarizationSegment]) -> Result<HashMap<usize, MatchedProfile>> {
     let profiles = load_for_matching()?;
     if profiles.is_empty() { return Ok(HashMap::new()); }
     let audio = crate::audio::retranscription::speakers::profile_audio(track)?;
     let mut models = DiarizationModels::load(&super::diarization_model_dir())?;
     let mut vectors: HashMap<usize, Vec<Vec<f32>>> = HashMap::new();
-    for segment in segments {
+    for (speaker, range) in clean_match_windows(segments, audio.len()) {
         crate::audio::retranscription::speakers::checkpoint()?;
-        let duration = segment.end - segment.start;
-        // Cross-track overlap with the local mic does not contaminate the
-        // separate system file. Only another remote channel makes it unsafe.
-        let remote_overlap = segments.iter().any(|other| other.speaker != segment.speaker
-            && other.start < segment.end && other.end > segment.start);
-        if remote_overlap || !(2.0..=15.0).contains(&duration) { continue; }
-        let entries = vectors.entry(segment.speaker).or_default();
+        let entries = vectors.entry(speaker).or_default();
         if entries.len() >= MATCH_TURNS { continue; }
-        let first = (segment.start * 16_000.0) as usize;
-        let last = (segment.end * 16_000.0) as usize;
-        if first >= last || last > audio.len() { continue; }
-        if let Ok(vector) = models.embed(&audio[first..last]) {
+        if let Ok(vector) = models.embed(&audio[range]) {
             if vector.len() == 128 { entries.push(vector); }
         }
     }
     let mut names = HashMap::new();
     for (speaker, samples) in vectors {
-        if samples.len() < 2 { continue; }
-        let mut mean = vec![0.0f32; 128];
-        for vector in &samples {
-            for (target, value) in mean.iter_mut().zip(vector) { *target += *value; }
-        }
-        if let Some(profile) = best_match(&mean, &profiles) {
-            names.insert(speaker, profile.name.clone());
+        if let Some(profile) = agreed_match(&samples, &profiles) {
+            names.insert(speaker, MatchedProfile::from(profile));
         }
     }
     Ok(names)
+}
+
+/// Inputs are from the system file alone. Duplicated or padded model
+/// intervals must not count the same audio twice as independent evidence.
+fn clean_match_windows(
+    segments: &[super::DiarizationSegment],
+    samples: usize,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut spans: Vec<_> = segments.iter().filter_map(|segment| {
+        if !(segment.start >= 0.0 && segment.end.is_finite() && segment.end > segment.start) {
+            return None;
+        }
+        let first = (f64::from(segment.start) * 16_000.0).round() as usize;
+        let last = (f64::from(segment.end) * 16_000.0).round() as usize;
+        (last > first).then_some((first, last, segment))
+    }).collect();
+    spans.sort_by_key(|&(first, _, _)| first);
+    let mut windows = Vec::new();
+    let mut through = 0;
+    for (index, &(first, last, segment)) in spans.iter().enumerate() {
+        // Short or explicitly overlapped speech can still contaminate a
+        // neighbouring cut. Advance the prefix maximum for every interval.
+        if first >= through
+            && !spans.get(index + 1).is_some_and(|next| next.0 < last)
+            && !segment.overlapped
+            && last <= samples
+            && (32_000..=240_000).contains(&(last - first))
+        {
+            windows.push((segment.speaker, first..last));
+        }
+        through = through.max(last);
+    }
+    windows
+}
+
+/// Averaging two different voices can produce a convincing match for a
+/// third. Require the aggregate and at least two individual turns to agree,
+/// with no clear match for a different contact on this channel.
+fn agreed_match<'a>(samples: &[Vec<f32>], profiles: &'a [VoiceProfile]) -> Option<&'a VoiceProfile> {
+    if samples.len() < 2 { return None; }
+    let mut mean = vec![0.0f32; 128];
+    for vector in samples {
+        for (target, value) in mean.iter_mut().zip(vector) { *target += *value; }
+    }
+    let winner = best_match(&mean, profiles)?;
+    let mut confirmations = 0;
+    for vector in samples {
+        if let Some(profile) = best_match(vector, profiles) {
+            if profile.person_id != winner.person_id { return None; }
+            confirmations += 1;
+        }
+    }
+    (confirmations >= 2).then_some(winner)
 }
 
 fn enabled_flag() -> &'static AtomicBool {
@@ -280,11 +329,6 @@ pub fn load_for_matching() -> Result<Vec<VoiceProfile>> {
     Ok(load()?.into_iter().filter(|profile| profile.model == MODEL && profile.embedding.len() == 128).collect())
 }
 
-pub fn active_person_links() -> Vec<(String, String)> {
-    load_for_matching().unwrap_or_default().into_iter()
-        .map(|profile| (profile.name, profile.person_id)).collect()
-}
-
 fn similarity(a: &[f32], b: &[f32]) -> Option<f32> {
     if a.len() != 128 || b.len() != 128 { return None; }
     let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
@@ -295,6 +339,8 @@ fn similarity(a: &[f32], b: &[f32]) -> Option<f32> {
 
 pub fn best_match<'a>(embedding: &[f32], profiles: &'a [VoiceProfile]) -> Option<&'a VoiceProfile> {
     let mut ranked: Vec<(f32, &VoiceProfile)> = profiles.iter()
+        .filter(|profile| !profile.person_id.trim().is_empty()
+            && crate::database::repositories::person::is_person_name(&profile.name))
         .filter_map(|profile| similarity(embedding, &profile.embedding).map(|score| (score, profile)))
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -335,6 +381,33 @@ fn embed_turns(track: &Path, turns: &[(f64, f64)]) -> Result<Vec<Vec<f32>>> {
     Ok(vectors)
 }
 
+/// Only an explicit label on a known system turn can teach a remote voice.
+/// A microphone rename doesn't make its interval eligible for cutting from
+/// system.mp4. Other system or unclassified speech can contaminate the cut.
+fn clear_system_turns(rows: &[SpeakerTurn], speaker: &str) -> Vec<(f64, f64)> {
+    let mut clear = Vec::new();
+    let mut through = 0.0_f64;
+    let mut spans = rows.iter()
+        .filter(|row| row.capture_source != Some(CaptureSource::Mic))
+        .filter_map(|row| row.interval().map(|(start, end)| (row, start, end)))
+        .peekable();
+    // speaker_turns orders by start. The furthest earlier end and the next
+    // start suffice even when there are nested intervals.
+    while let Some((row, start, end)) = spans.next() {
+        if start >= through
+            && !spans.peek().is_some_and(|(_, next, _)| *next < end)
+            && row.capture_source == Some(CaptureSource::System)
+            && row.speaker_edited
+            && row.speaker.as_deref() == Some(speaker)
+            && (2.0..=15.0).contains(&(end - start))
+        {
+            clear.push((start, end));
+        }
+        through = through.max(end);
+    }
+    spread(&clear, LEARN_TURNS)
+}
+
 /// One meeting's share of a named speaker's voice, with the contact it
 /// belongs to.
 async fn meeting_share(
@@ -355,6 +428,16 @@ async fn meeting_share(
             return Err(Meeting("Name this speaker before learning their voice.".into()));
         }
         return Err(Meeting("Only a named speaker on the call can have a voice profile.".into()));
+    }
+    let turns = {
+        let mut conn = pool.acquire().await.map_err(failed)?;
+        let rows = speaker_turns(&mut conn, meeting_id).await.map_err(failed)?;
+        clear_system_turns(&rows, speaker)
+    };
+    if turns.is_empty() {
+        return Err(Meeting(format!(
+            "To learn {speaker}'s voice, name clear turns of 2 to 15 seconds from the separate call track. Older recordings may need retranscription first."
+        )));
     }
     let mut identity: Option<(String, String)> = sqlx::query_as(
         "SELECT p.id, p.display_name FROM person_speakers ps JOIN people p ON p.id = ps.person_id \
@@ -381,30 +464,16 @@ async fn meeting_share(
     let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
         .bind(meeting_id).fetch_optional(pool).await.map_err(failed)?.flatten();
     let folder = folder.ok_or_else(|| Meeting("This meeting has no saved audio.".into()))?;
-    let track = PathBuf::from(folder).join("system.mp4");
-    if !track.is_file() {
+    let Ok(crate::audio::capture_source::RecordingAudio::Separate { system: track, .. }) =
+        crate::audio::capture_source::RecordingAudio::in_folder(Path::new(&folder))
+    else {
         return Err(Meeting(
             "This meeting has no separate call audio to learn from. Recordings made with Save audio on keep it; imported files do not.".into(),
         ));
-    }
-    let rows: Vec<(String, Option<f64>, Option<f64>)> = sqlx::query_as(
-        "SELECT COALESCE(speaker, ''), audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time",
-    ).bind(meeting_id).fetch_all(pool).await.map_err(failed)?;
-    let others: Vec<(f64, f64)> = rows.iter().filter(|(label, _, _)| label != speaker)
-        .filter_map(|(_, start, end)| Some((start.as_ref()?.to_owned(), end.as_ref()?.to_owned())))
-        .collect();
-    let clear: Vec<(f64, f64)> = rows.iter().filter(|(label, _, _)| label == speaker)
-        .filter_map(|(_, start, end)| Some((start.as_ref()?.to_owned(), end.as_ref()?.to_owned())))
-        .filter(|(start, end)| start.is_finite() && end.is_finite() && *start >= 0.0 && end - start >= 2.0 && end - start <= 15.0)
-        .filter(|(start, end)| !others.iter().any(|(other_start, other_end)| other_start < end && other_end > start))
-        .collect();
-    let turns = spread(&clear, LEARN_TURNS);
+    };
     let no_clear_turn = || Meeting(format!(
         "{name} has no clear turn of 2 to 15 seconds, with nobody talking over them, in this meeting."
     ));
-    if turns.is_empty() {
-        return Err(no_clear_turn());
-    }
     let vectors = tokio::task::spawn_blocking(move || embed_turns(&track, &turns))
         .await.map_err(|error| Meeting(error.to_string()))?.map_err(|error| Meeting(error.to_string()))?;
     if vectors.is_empty() {
@@ -599,12 +668,87 @@ pub fn contact_deleted(person_id: &str) {
 mod tests {
     use super::*;
     #[test]
+    fn enrollment_uses_only_confirmed_system_turns_with_clean_intervals() {
+        let line = |source, name: &str, start, end, edited| SpeakerTurn {
+            id: String::new(),
+            speaker: Some(name.into()),
+            capture_source: source,
+            speaker_edited: edited,
+            audio_start_time: Some(start),
+            audio_end_time: Some(end),
+        };
+        let system = Some(CaptureSource::System);
+        let mic = Some(CaptureSource::Mic);
+        let rows = [
+            line(mic, "Casey", 0.0, 3.0, true),
+            line(None, "Casey", 3.0, 6.0, true),
+            line(system, "Casey", 6.0, 8.0, true),
+            line(mic, "Sam", 6.0, 12.0, true),
+            line(system, "Casey", 8.0, 11.0, false),
+            line(system, "Casey", 11.0, 15.0, true),
+            line(None, "Casey", 12.0, 13.0, true),
+            line(system, "Sam", 15.0, 22.0, true),
+            line(system, "Casey", 17.0, 19.0, true),
+            line(system, "Casey", 19.0, 22.0, true),
+            line(system, "Casey", 22.0, 37.0, true),
+            line(system, "Casey", 37.0, 38.0, true),
+            line(system, "Casey", 38.0, f64::INFINITY, true),
+        ];
+        assert_eq!(clear_system_turns(&rows, "Casey"), [(6.0, 8.0), (22.0, 37.0)]);
+        assert!(clear_system_turns(&rows, "Sam").is_empty());
+    }
+
+    #[test]
+    fn offline_matches_require_independent_clean_system_intervals() {
+        let span = |speaker, start, end| super::super::DiarizationSegment {
+            speaker, start, end, overlapped: false,
+        };
+        let segments = [
+            span(7, 2.0, 4.0),
+            span(0, 0.0, 2.0),
+            span(7, 4.0, 8.0),
+            span(7, 4.0, 8.0),
+            span(1, 8.0, 13.0),
+            span(2, 9.0, 9.2),
+            span(0, 9.5, 12.5),
+            super::super::DiarizationSegment { overlapped: true, ..span(7, 13.0, 16.0) },
+            span(7, 16.0, 31.0),
+            span(7, 31.0, 33.0),
+            span(0, -1.0, 1.0),
+            span(1, f32::NAN, 15.0),
+        ];
+        assert_eq!(clean_match_windows(&segments, 32 * 16_000), [
+            (0, 0..32_000), (7, 32_000..64_000), (7, 256_000..496_000),
+        ]);
+    }
+
+    #[test]
+    fn conflicting_turns_cannot_name_a_channel_by_their_mean() {
+        let first = voice("p1", "Ada");
+        let mut second = voice("p2", "Bob");
+        second.embedding.swap(0, 1);
+        let mut third = voice("p3", "Casey");
+        third.embedding[..2].fill(std::f32::consts::FRAC_1_SQRT_2);
+        let a = first.embedding.clone();
+        let b = second.embedding.clone();
+        let profiles = [first, second, third];
+        assert_eq!(agreed_match(&[a.clone(), a.clone()], &profiles).unwrap().person_id, "p1");
+        assert!(agreed_match(&[a.clone(), b.clone()], &profiles).is_none());
+        assert!(agreed_match(&[a.clone(), vec![0.0; 128]], &profiles).is_none());
+        assert!(agreed_match(&[a.clone(), a.clone(), a.clone(), a.clone(), a, b], &profiles).is_none());
+    }
+
+    #[test]
     fn matching_requires_margin_and_correct_dimension() {
         let mut vector = vec![0.0; 128]; vector[0] = 1.0;
         let profile = VoiceProfile { person_id: "p1".into(), name: "Alice".into(), embedding: vector.clone(), samples: 2, model: MODEL.into(), sources: Vec::new() };
         assert_eq!(best_match(&vector, &[profile.clone()]).unwrap().name, "Alice");
         assert!(best_match(&vector, &[profile.clone(), profile]).is_none());
         assert!(best_match(&[1.0, 0.0], &[]).is_none());
+        for reserved in ["You", "Jay (You)", "Guest", "Unknown", "Speaker 0", "Alice + Bob"] {
+            assert!(best_match(&vector, &[voice("p1", reserved)]).is_none());
+        }
+        assert!(best_match(&vector, &[voice("", "Sam")]).is_none());
     }
 
     fn voice(person_id: &str, name: &str) -> VoiceProfile {

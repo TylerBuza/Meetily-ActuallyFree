@@ -50,7 +50,7 @@ impl<'a> Pass<'a> {
                 .await
                 .map_err(|e| e.to_string())?;
             self.target
-                .verify(&mut tx, None)
+                .verify(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?;
             if QUEUE.claim_save(self.id)? {

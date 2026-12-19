@@ -76,19 +76,19 @@ The existing `voiceprint.rs` belongs to the microphone user only. New
 `voice_profiles.rs` stores opt-in WeSpeaker post-LDA embeddings for explicitly
 named people, keyed by the existing `people` and `person_speakers` identity.
 Enrollment uses the separate system track and, from each meeting, up to twenty
-non-overlapping 2–15 second turns bearing that person's saved speaker label,
-spread across the meeting. A voice keeps a share per meeting (up to twelve) and
-is the mean of all their turns; it requires at least two successful embeddings. The model runs on a blocking worker; capture
-does no inference. Profiles are saved in local app data, can be listed and
-deleted in Labs, and matching is disabled by default.
+non-overlapping 2–15 second turns with known system provenance and an explicit
+edit assigning the person's name. A voice keeps a share per meeting (up to
+twelve) and is the mean of all its turns; it requires at least two successful
+embeddings. The model runs on a blocking worker; capture does no inference.
+Profiles are saved in local app data, can be listed and deleted in Labs, and
+matching is disabled by default.
 
-On a future Pyannote live session, the remote centroid must clear cosine 0.80
-and exceed the next profile by 0.08 before a name is assigned. For Nemotron
-live sessions, a separate WeSpeaker matcher compares 2–15 second system-audio
-speech turns on the transcription worker and caches a verified name for that
-meeting-local channel. Nemotron still owns diarization; its channel number is
-never treated as identity. Post-call diarization with either engine compares
-at least two clean system-track turns per remote channel against the profiles.
+For Pyannote live sessions, a 2–15 second system turn's embedding must clear
+cosine 0.80 and exceed the next profile by 0.08. For Nemotron, the same matcher
+requires a unique channel with clean activity on that turn. A channel never
+reuses an earlier turn's name. Post-call diarization with either engine requires
+agreement between the aggregate embedding and at least two independent clean
+system-track turns for the channel.
 Post-call transcription alone does not run this matching pass. The microphone
 still labels `You`. The person link is persisted with the transcript when a
 profile name is used. Profiles are a consent-based convenience, not verified
@@ -97,10 +97,11 @@ and the WeSpeaker model. Short, overlapping, or uncertain turns stay unnamed.
 Profile changes take effect next call for live matching and the next post-call
 diarization pass for an existing recording.
 
-Live manual names now create person links when the meeting is saved. For older
-meetings whose transcript has a name but lacks that link, enrollment repairs the
-link using the saved label. Only generic labels prompt the user to name the
-speaker; a named label missing from the saved transcript reports that condition.
+Live manual names create person links when the meeting is saved. A missing link
+can be repaired during enrollment once there are explicit, eligible system
+turns. Older recordings may need retranscription from both retained tracks and
+explicit speaker assignments first. See
+[speaker attribution](SPEAKER_ATTRIBUTION.md) for coverage and limits.
 
 ## Feature 8: Whisper silence guard
 

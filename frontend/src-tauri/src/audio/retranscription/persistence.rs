@@ -5,6 +5,10 @@
 use super::queue::Queue;
 use crate::api::TranscriptSegment;
 use crate::database::models::{DateTimeUtc, Transcript};
+use crate::database::repositories::{
+    person::{removed_speaker_names, PeopleRepository},
+    transcript::{insert_segment, speaker_turns, SpeakerTurn, TurnSpan},
+};
 use anyhow::{anyhow, ensure, Result};
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
@@ -18,12 +22,9 @@ pub(super) struct Target {
     version: [u8; 32],
 }
 
-type ManualRange = (f64, f64, String);
-
 async fn read_version(
     db: &mut SqliteConnection,
     meeting_id: &str,
-    mut names: Option<&mut Vec<ManualRange>>,
 ) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     let mut rows = sqlx::query_as::<_, Transcript>(
@@ -33,16 +34,6 @@ async fn read_version(
     .fetch(db);
     while let Some(row) = rows.try_next().await? {
         hash.update(serde_json::to_vec(&row)?);
-        if let (Some(out), Some(start), Some(end), Some(name)) = (
-            names.as_mut(),
-            row.audio_start_time,
-            row.audio_end_time,
-            row.speaker,
-        ) {
-            if end > start && crate::diarization::is_manual_speaker_label(&name) {
-                out.push((start, end, name));
-            }
-        }
     }
     Ok(hash.finalize().into())
 }
@@ -62,7 +53,7 @@ impl Target {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| anyhow!("The meeting was removed or its recording folder changed."))?;
-        let version = read_version(&mut tx, &meeting_id, None).await?;
+        let version = read_version(&mut tx, &meeting_id).await?;
         tx.commit().await?;
         Ok((
             Self {
@@ -78,7 +69,6 @@ impl Target {
     pub async fn verify(
         &self,
         db: &mut SqliteConnection,
-        names: Option<&mut Vec<ManualRange>>,
     ) -> Result<()> {
         let created: Option<DateTimeUtc> =
             sqlx::query_scalar("SELECT created_at FROM meetings WHERE id = ? AND folder_path = ?")
@@ -91,49 +81,55 @@ impl Target {
             "The meeting was removed or its recording changed."
         );
         ensure!(
-            read_version(db, &self.meeting_id, names).await? == self.version,
+            read_version(db, &self.meeting_id).await? == self.version,
             "The transcript or its speaker labels changed. Review the edits before trying again."
         );
         Ok(())
     }
 }
 
-// Keep the previous overlap policy for manually named ranges. Capture-source
-// hints have already been applied by create_source_labeled_segments. Never
-// replace a microphone label with the name of a simultaneous remote speaker.
-fn preserve_names(
-    queue: &Queue,
-    id: &str,
-    segments: &mut [TranscriptSegment],
-    ranges: &mut [ManualRange],
-) -> bool {
-    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Both sources have been merged by start time. Expired ranges can never
-    // match another segment, even when the two sources overlap.
-    let mut first = 0;
-    for (index, segment) in segments.iter_mut().enumerate() {
-        if index % 32 == 0 && queue.interrupted(id) {
-            return false;
+fn restore_speaker_edit(segment: &mut TranscriptSegment, previous: &[SpeakerTurn]) {
+    let (Some(start), Some(end)) = (segment.audio_start_time, segment.audio_end_time) else {
+        return;
+    };
+    let Some(line) = TurnSpan::seconds(start, end) else { return };
+    // Require an unambiguous edit covering half the new turn. The mix cannot
+    // inherit a track edit, and a legacy name does not identify either track.
+    let mut candidate: Option<&SpeakerTurn> = None;
+    let mut through = line.start;
+    let mut covered = 0;
+    for row in previous {
+        let Some(span) = TurnSpan::of(row) else { continue };
+        if span.start >= line.end {
+            break;
         }
-        if segment.speaker.as_deref() == Some("You") {
+        let Some(overlap) = line.intersect(span) else { continue };
+        if overlap.duration() <= 50 {
             continue;
         }
-        let (Some(start), Some(end)) = (segment.audio_start_time, segment.audio_end_time) else {
-            continue;
-        };
-        while first < ranges.len() && ranges[first].1 <= start {
-            first += 1;
-        }
-        let mut best = 0.05;
-        for (from, to, name) in ranges[first..].iter().take_while(|(from, ..)| *from < end) {
-            let overlap = end.min(*to) - start.max(*from);
-            if overlap > best {
-                best = overlap;
-                segment.speaker = Some(name.clone());
+        if row.capture_source != segment.capture_source {
+            if segment.capture_source.is_none() {
+                return;
             }
+            continue;
         }
+        let legacy_name = row.capture_source.is_none() && row.keep_label()
+            && row.speaker.as_deref().is_some_and(|label| {
+                !label.trim().eq_ignore_ascii_case("unknown") && !label.contains(" + ")
+            });
+        if (!row.speaker_edited && !legacy_name) || candidate.is_some_and(|other| other.speaker != row.speaker) {
+            return;
+        }
+        if candidate.is_none() || row.speaker_edited {
+            candidate = Some(row);
+        }
+        covered += overlap.end.saturating_sub(through.max(overlap.start));
+        through = through.max(overlap.end);
     }
-    true
+    if let Some(row) = candidate.filter(|_| covered >= line.duration().div_ceil(2)) {
+        segment.speaker = row.speaker.clone();
+        segment.speaker_edited = row.speaker_edited;
+    }
 }
 
 /// Called with the speaker operation and file publication guards held. `false`
@@ -152,12 +148,25 @@ pub(super) async fn replace(
         "No usable speech was transcribed."
     );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let mut names = Vec::new();
-    target.verify(&mut tx, Some(&mut names)).await?;
-    if !preserve_names(queue, id, segments, &mut names) {
-        tx.rollback().await?;
-        return Ok(false);
+    target.verify(&mut tx).await?;
+    let previous = speaker_turns(&mut tx, &target.meeting_id).await?;
+    let mut remaining = previous.as_slice();
+    for (index, segment) in segments.iter_mut().enumerate() {
+        if index % 32 == 0 && queue.interrupted(id) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if let Some(start) = segment.audio_start_time {
+            while let Some(first) = remaining.first() {
+                if first.interval().is_some_and(|(_, end)| end > start) {
+                    break;
+                }
+                remaining = &remaining[1..];
+            }
+        }
+        restore_speaker_edit(segment, remaining);
     }
+    let removed = removed_speaker_names(&previous, segments.iter().filter_map(|row| row.speaker.as_deref()));
 
     if recording_start != target.created_at {
         sqlx::query("UPDATE meetings SET created_at = ? WHERE id = ?")
@@ -175,26 +184,15 @@ pub(super) async fn replace(
             tx.rollback().await?;
             return Ok(false);
         }
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&row.id)
-        .bind(&target.meeting_id)
-        .bind(&row.text)
-        .bind(&row.timestamp)
-        .bind(row.audio_start_time)
-        .bind(row.audio_end_time)
-        .bind(row.duration)
-        .bind(&row.speaker)
-        .execute(&mut *tx)
-        .await?;
+        insert_segment(&mut tx, &target.meeting_id, &row.id, &row.timestamp, row).await?;
     }
-    let version = read_version(&mut tx, &target.meeting_id, None).await?;
+    PeopleRepository::unlink_removed_speakers(&mut tx, &target.meeting_id, removed).await?;
+    let version = read_version(&mut tx, &target.meeting_id).await?;
     if !queue.claim_save(id).map_err(anyhow::Error::msg)? {
         tx.rollback().await?;
         return Ok(false);
     }
+    // Managed SQLite connections notify the export worker only at commit.
     tx.commit().await?;
     target.created_at = recording_start;
     target.version = version;
@@ -204,6 +202,7 @@ pub(super) async fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::capture_source::CaptureSource;
     use crate::audio::retranscription::queue::{Action, Kind, Status};
 
     async fn fixture() -> (SqlitePool, Queue, Target) {
@@ -217,16 +216,16 @@ mod tests {
             "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, folder_path TEXT, created_at TEXT);
              CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, timestamp TEXT,
                  audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT, summary TEXT,
-                 action_items TEXT, key_points TEXT);
+                  action_items TEXT, key_points TEXT, capture_source TEXT, speaker_edited INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE summary_processes (meeting_id TEXT, result TEXT, user_edited INTEGER);
-             CREATE TABLE person_speakers (meeting_id TEXT, speaker_label TEXT);
+              CREATE TABLE person_speakers (meeting_id TEXT, speaker_label TEXT, component_key TEXT);
              INSERT INTO meetings VALUES ('a','first','folder-A','2026-09-01T00:00:00Z'),
                  ('b','second','folder-B','2026-09-01T00:00:00Z');
              INSERT INTO transcripts VALUES
-                 ('old','a','protected edit','original',0,2,2,'Avery',NULL,NULL,NULL),
-                 ('other','b','unrelated','original',0,2,2,'Sam',NULL,NULL,NULL);
+                  ('old','a','protected edit','original',0,2,2,'Avery',NULL,NULL,NULL,'system',1),
+                  ('other','b','unrelated','original',0,2,2,'Sam',NULL,NULL,NULL,NULL,0);
              INSERT INTO summary_processes VALUES ('a','edited notes',1);
-             INSERT INTO person_speakers VALUES ('a','Avery');"
+              INSERT INTO person_speakers VALUES ('a','Avery','avery');"
         ).execute(&pool).await.unwrap();
         let (target, title) = Target::capture(&pool, "a".into(), "folder-A".into())
             .await
@@ -250,6 +249,8 @@ mod tests {
                 audio_end_time: Some(1.5),
                 duration: Some(0.5),
                 speaker: Some(if id == "mic" { "You" } else { "Guest" }.into()),
+                capture_source: Some(if id == "mic" { CaptureSource::Mic } else { CaptureSource::System }),
+                speaker_edited: false,
             })
             .collect()
     }
@@ -294,12 +295,11 @@ mod tests {
         for (id, delete) in [("cancel-write", false), ("delete-write", true)] {
             let folder = tempfile::tempdir().unwrap();
             let file = folder.path().join("transcripts.json");
-            let source = folder.path().join("audio.wav");
             std::fs::write(&file, "protected").unwrap();
             let (pool, mut target) = publication_fixture(folder.path(), id).await;
             let start = target.created_at;
             let pending = PUBLICATION.lock().await;
-            let save = publish(id, &pool, &mut target, start, rows(), 4.0, &source);
+            let save = publish(id, &pool, &mut target, start, rows(), 4.0, Some("audio.wav"));
             tokio::pin!(save);
             tokio::select! {
                 biased;
@@ -348,7 +348,6 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let metadata = folder.path().join("metadata.json");
         let file = folder.path().join("transcripts.json");
-        let source = folder.path().join("audio.wav");
         std::fs::write(&metadata, "malformed").unwrap();
         let (pool, mut target) = publication_fixture(folder.path(), id).await;
         sqlx::raw_sql(
@@ -357,7 +356,7 @@ mod tests {
         ).execute(&pool).await.unwrap();
         let start = target.created_at;
         let live = QUEUE.reserve_recording();
-        let save = publish(id, &pool, &mut target, start, rows(), 4.0, &source);
+        let save = publish(id, &pool, &mut target, start, rows(), 4.0, Some("audio.wav"));
         tokio::pin!(save);
         tokio::select! {
             biased;
@@ -383,6 +382,9 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(data["segments"][0]["speaker"], "You");
         assert_eq!(data["segments"][1]["speaker"], "Avery");
+        assert_eq!(data["segments"][0]["capture_source"], "mic");
+        assert_eq!(data["segments"][1]["capture_source"], "system");
+        assert_eq!(data["segments"][1]["speaker_edited"], true);
         let writes: Vec<String> = sqlx::query_scalar("SELECT id FROM writes ORDER BY id")
             .fetch_all(&pool)
             .await
