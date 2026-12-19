@@ -94,10 +94,11 @@ pub(crate) async fn api_retry_auto_exports(
 pub(crate) async fn api_next_auto_export(
     window: WebviewWindow,
     state: State<'_, AppState>,
+    exports: State<'_, AutoExport>,
     recover: bool,
 ) -> Result<queue::Reply> {
     main_window(&window)?;
-    queue::next(state.db_manager.pool(), recover).await
+    exports.claim(state.db_manager.pool(), recover).await
 }
 
 #[tauri::command]

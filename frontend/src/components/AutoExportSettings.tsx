@@ -36,6 +36,7 @@ export function AutoExportSettings() {
   const [readFailed, setReadFailed] = useState(false);
   const version = useRef(-1);
   const request = useRef(0);
+  const operationId = useRef(0);
 
   const refresh = useCallback(async () => {
     const id = ++request.current;
@@ -66,6 +67,7 @@ export function AutoExportSettings() {
     }
     return () => {
       ++request.current;
+      ++operationId.current;
       window.removeEventListener('focus', refresh);
       void subscription.then(unlisten => unlisten?.()).catch(() => {});
     };
@@ -84,14 +86,17 @@ export function AutoExportSettings() {
   };
 
   const run = async (operation: Operation) => {
-    if (!saved || busy) return;
+    // A probe of a new folder can hang. Keep the saved grant revocable and
+    // ignore the old operation's reply once Turn off takes precedence.
+    if (!saved || (busy && (operation !== 'disable' || busy === 'disable'))) return;
     if (operation === 'save' && (!folder || !preview || !changed)) return;
+    const id = ++operationId.current;
     setError('');
     setBusy(operation);
     try {
       if (operation === 'choose') {
         const picked = await invoke<Choice | null>('api_select_auto_export_folder');
-        if (picked) setChoice(picked);
+        if (picked && id === operationId.current) setChoice(picked);
         return;
       }
       if (operation === 'retry') {
@@ -102,15 +107,16 @@ export function AutoExportSettings() {
           : { enabled: true, version: saved.version, selection: choice?.id, format, pattern: pattern.trim() };
         await invoke('api_save_auto_export', { change });
       }
-      await refresh();
+      if (id === operationId.current) await refresh();
     } catch (reason) {
+      if (id !== operationId.current) return;
       if (operation === 'disable') setError('Could not turn off automatic export. It may still be on. Please retry.');
       else if (operation === 'choose') setError('Could not choose that folder. Try an accessible folder.');
       else if (operation === 'retry') setError('Could not retry automatic export. Please try again.');
       else setError(`Could not save changes. ${exportFailure(reason)}`);
       await refresh();
     } finally {
-      setBusy(null);
+      if (id === operationId.current) setBusy(null);
     }
   };
 
@@ -122,7 +128,7 @@ export function AutoExportSettings() {
           {saved && !readFailed && <span role="status" className="ml-2 text-xs font-medium text-af-text-3">{saved.enabled ? 'On' : 'Off'}</span>}
         </h3>
         {saved?.enabled && (
-          <Button size="sm" variant="secondary" disabled={!!busy} loading={busy === 'disable'} onClick={() => run('disable')}>
+          <Button size="sm" variant="secondary" disabled={busy === 'disable'} loading={busy === 'disable'} onClick={() => run('disable')}>
             Turn off
           </Button>
         )}
@@ -178,7 +184,8 @@ export function AutoExportSettings() {
           </div>
           <p className="text-[13px] leading-relaxed text-af-text-2">
             Files include speaker names and are unencrypted. Anyone with access to the folder or its synced copies can read them.
-            Turning this off cancels queued exports. Files stay in the folder even if you turn this off or delete a meeting.
+            Turning this off cancels queued exports. A write already in progress can still finish.
+            Turning this off or deleting a meeting leaves exported files in place.
           </p>
           {saved.enabled && changed && (
             <p className="text-[13px] text-af-text-2">

@@ -8,6 +8,7 @@ use files::Directory;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -84,7 +85,11 @@ impl Format {
 pub(crate) struct AutoExport {
     data: PathBuf,
     selection: Mutex<Option<(Uuid, Directory)>>,
-    writer: Mutex<()>,
+    // Only claims and publication serialize. The blocking worker owns this
+    // gate even if the invoking WebView goes away during the OS write.
+    writer: Arc<Mutex<()>>,
+    #[cfg(test)]
+    pause: std::sync::Mutex<Option<tests::Pause>>,
 }
 
 #[derive(Serialize)]
@@ -123,7 +128,9 @@ impl AutoExport {
         Self {
             data,
             selection: Mutex::new(None),
-            writer: Mutex::new(()),
+            writer: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            pause: std::sync::Mutex::new(None),
         }
     }
 
@@ -178,7 +185,6 @@ impl AutoExport {
     }
 
     async fn save(&self, pool: &SqlitePool, change: Change) -> Result<()> {
-        let mut selection = self.selection.lock().await;
         let mut config = queue::config(pool).await?;
         if config.version != change.version {
             return Err(Error::Settings);
@@ -192,18 +198,26 @@ impl AutoExport {
             }
             config.format = change.format.ok_or(Error::Settings)?;
             if let Some(id) = change.selection {
-                let (_, chosen) = selection
+                // The folder probe may hang. Never make Turn off wait for it.
+                let directory = self
+                    .selection
+                    .lock()
+                    .await
                     .as_ref()
                     .filter(|(key, _)| *key == id)
+                    .map(|(_, chosen)| chosen.clone())
                     .ok_or(Error::Selection)?;
-                let directory = chosen.clone();
                 let grant = Uuid::new_v4();
                 let data = self.data.clone();
                 let previous = old.clone();
+                #[cfg(test)]
+                let pause = self.pause.lock().unwrap().take();
                 // Reauthorizing the same folder rotates its grant but keeps
                 // completed meetings eligible for later speaker updates.
                 folder_changed = tokio::task::spawn_blocking(move || {
                     let prior = previous.and_then(|id| Directory::load(&data, &id).ok());
+                    #[cfg(test)]
+                    tests::pause_at(&pause, tests::Stage::Grant);
                     directory.grant(&data, grant)?;
                     Ok::<_, Error>(prior.as_ref() != Some(&directory))
                 })
@@ -217,10 +231,24 @@ impl AutoExport {
             // Turning off never requires a reachable directory or a valid draft.
             config.grant_id = None;
         }
-        let result = queue::configure(pool, &config, folder_changed).await;
-        if result.is_ok() {
-            *selection = None;
-        }
+        let result = {
+            let mut selection = self.selection.lock().await;
+            // A different choice or a disable during the probe invalidates this
+            // token. configure also compares the persisted settings version.
+            if change.enabled
+                && change
+                    .selection
+                    .is_some_and(|id| !selection.as_ref().is_some_and(|(key, _)| *key == id))
+            {
+                Err(Error::Selection)
+            } else {
+                let result = queue::configure(pool, &config, folder_changed).await;
+                if result.is_ok() {
+                    *selection = None;
+                }
+                result
+            }
+        };
         if config.grant_id != old {
             let unused = if result.is_ok() { old } else { config.grant_id };
             if let Some(id) = unused {

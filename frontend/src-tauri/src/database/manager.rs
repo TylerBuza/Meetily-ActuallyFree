@@ -1,6 +1,6 @@
 use sqlx::{
     migrate::{MigrateDatabase, MigrateError, Migrator},
-    Result, Sqlite, SqlitePool, Transaction,
+    Connection, Result, Sqlite, SqliteConnection, SqlitePool, Transaction,
 };
 use std::fs;
 use std::path::Path;
@@ -54,24 +54,36 @@ impl DatabaseManager {
             Sqlite::create_database(tauri_db_path).await?;
             None
         };
-        let migration_pool = match &import {
+        // Own the migration connection through close. Returning a checkout to
+        // a pool is asynchronous and can leave the staged database open when
+        // Windows tries to rename it. No app connections exist at this point.
+        let mut migration = match &import {
             Some(staged) => {
-                SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(staged))
-                    .await?
+                let options = sqlx::sqlite::SqliteConnectOptions::new().filename(staged);
+                SqliteConnection::connect_with(&options).await?
             }
-            None => SqlitePool::connect(tauri_db_path).await?,
+            None => SqliteConnection::connect(tauri_db_path).await?,
         };
         let migrated = async {
-            Self::run_migrations(&migration_pool).await?;
+            Self::run_migrations(&mut migration).await?;
             if import.is_some() {
-                crate::auto_export::reset_imported_library(&migration_pool).await?;
+                crate::auto_export::reset_imported_library(&mut migration).await?;
+                // Only the main file is published. Check the reset made it
+                // there without changing the library's journal mode.
+                let (busy, pages, written): (i64, i64, i64) =
+                    sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                        .fetch_one(&mut migration)
+                        .await?;
+                if busy != 0 || pages != written {
+                    return Err(sqlx::Error::Protocol(
+                        "Could not checkpoint the imported library".into(),
+                    ));
+                }
             }
             Ok::<_, sqlx::Error>(())
         }
         .await;
-        // A failed checksum pass can leave another pooled SQLite connection
-        // holding the pre-migration schema. Reopen before serving app queries.
-        migration_pool.close().await;
+        migration.close().await?;
         migrated?;
         if let Some(staged) = import {
             staged
@@ -93,19 +105,19 @@ impl DatabaseManager {
         })
     }
 
-    async fn run_migrations(pool: &SqlitePool) -> Result<()> {
-        match MIGRATOR.run(pool).await {
+    async fn run_migrations(connection: &mut SqliteConnection) -> Result<()> {
+        match MIGRATOR.run_direct(connection).await {
             Ok(()) => Ok(()),
             Err(MigrateError::VersionMismatch(PEOPLE_MIGRATION_VERSION)) => {
-                Self::repair_people_migration_checksum(pool).await?;
-                MIGRATOR.run(pool).await.map_err(Into::into)
+                Self::repair_people_migration_checksum(connection).await?;
+                MIGRATOR.run_direct(connection).await.map_err(Into::into)
             }
             Err(error) => Err(error.into()),
         }
     }
 
-    async fn repair_people_migration_checksum(pool: &SqlitePool) -> Result<()> {
-        let mut transaction = pool.begin().await?;
+    async fn repair_people_migration_checksum(connection: &mut SqliteConnection) -> Result<()> {
+        let mut transaction = connection.begin().await?;
         let stored_checksum = sqlx::query_scalar::<_, String>(
             "SELECT upper(hex(checksum)) FROM _sqlx_migrations WHERE version = ? AND success = 1",
         )
@@ -431,7 +443,9 @@ mod tests {
         .await
         .unwrap();
 
-        DatabaseManager::run_migrations(&pool).await.unwrap();
+        DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
 
         let stored_checksum: String = sqlx::query_scalar(
             "SELECT upper(hex(checksum)) FROM _sqlx_migrations WHERE version = ?",
@@ -461,7 +475,9 @@ mod tests {
             .await
             .unwrap();
 
-        let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap_err();
         assert!(error
             .to_string()
             .contains("previously applied but has been modified"));
@@ -487,7 +503,9 @@ mod tests {
         .await
         .unwrap();
 
-        let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("schema differs"));
     }
 
@@ -507,7 +525,9 @@ mod tests {
         .await
         .unwrap();
 
-        let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("schema differs"));
     }
 }

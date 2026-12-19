@@ -14,9 +14,61 @@ use crate::{
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use sqlx::sqlite::SqlitePoolOptions;
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::{mpsc, Arc},
+    time::Duration,
+};
 use tempfile::{tempdir, TempDir};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::timeout};
+
+mod publication;
+
+// Per-service barriers exercise the production worker and actual filesystem.
+// A dropped test controller always releases the blocking thread, even on panic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    Grant,
+    Sync,
+    Verify,
+    Issued,
+    Published,
+}
+
+pub(super) struct Pause {
+    stage: Stage,
+    entered: Arc<Notify>,
+    resume: mpsc::Receiver<()>,
+}
+
+pub(super) fn pause_at(pause: &Option<Pause>, stage: Stage) {
+    if let Some(pause) = pause.as_ref().filter(|p| p.stage == stage) {
+        pause.entered.notify_one();
+        if let Err(mpsc::RecvTimeoutError::Timeout) =
+            pause.resume.recv_timeout(Duration::from_secs(20))
+        {
+            panic!("test failed to release {stage:?}");
+        }
+    }
+}
+
+struct Blocked {
+    entered: Arc<Notify>,
+    resume: mpsc::Sender<()>,
+}
+
+impl Blocked {
+    async fn wait(&self) {
+        timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .unwrap();
+    }
+
+    fn release(self) {
+        self.resume.send(()).unwrap();
+    }
+}
 
 struct Fixture {
     pool: SqlitePool,
@@ -31,6 +83,17 @@ fn start() -> DateTime<Utc> {
 }
 
 impl Fixture {
+    fn block(&self, stage: Stage) -> Blocked {
+        let entered = Arc::new(Notify::new());
+        let (resume, receiver) = mpsc::channel();
+        *self.service.pause.lock().unwrap() = Some(Pause {
+            stage,
+            entered: entered.clone(),
+            resume: receiver,
+        });
+        Blocked { entered, resume }
+    }
+
     async fn new() -> Self {
         Self::open("sqlite::memory:", 1).await
     }
@@ -81,6 +144,10 @@ impl Fixture {
     }
 
     async fn save(&self, title: &str) -> String {
+        Self::save_to(&self.pool, title).await
+    }
+
+    async fn save_to(pool: &SqlitePool, title: &str) -> String {
         let turns = [
             (11.5, "Guest", "Second"),
             (0., "You", "First"),
@@ -95,7 +162,7 @@ impl Fixture {
             .unwrap()
         });
         TranscriptsRepository::save_transcript(
-            &self.pool,
+            pool,
             title,
             &turns,
             Some("private-path".into()),
@@ -107,8 +174,25 @@ impl Fixture {
         .meeting_id
     }
 
+    async fn disable(&self) {
+        self.service
+            .save(
+                &self.pool,
+                Change {
+                    enabled: false,
+                    version: self.settings().await.version,
+                    selection: None,
+                    format: None,
+                    pattern: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     async fn ready(&self) -> Value {
-        let next = serde_json::to_value(queue::next(&self.pool, false).await.unwrap()).unwrap();
+        let next =
+            serde_json::to_value(self.service.claim(&self.pool, false).await.unwrap()).unwrap();
         assert_eq!(next["state"], "ready", "{next}");
         next["job"].clone()
     }
@@ -126,7 +210,7 @@ impl Fixture {
 
     async fn idle(&self) {
         assert!(matches!(
-            queue::next(&self.pool, false).await.unwrap(),
+            self.service.claim(&self.pool, false).await.unwrap(),
             Reply::Idle
         ));
     }
@@ -249,8 +333,8 @@ async fn reopening_keeps_consent_but_copying_a_database_discards_grants_jobs_and
     sqlx::raw_sql(
         "UPDATE auto_export_settings SET grant_id = 'fixture';
          INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m', 'Meeting', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
-         INSERT INTO auto_export_files (meeting_id, directory_key, format, filename, digest)
-            VALUES ('m', 'old', 'markdown', 'existing.md', 'digest');"
+         INSERT INTO auto_export_files (meeting_id, directory_key, format, filename, digest, pending_digest)
+            VALUES ('m', 'old', 'markdown', 'existing.md', 'digest', 'pending');"
     ).execute(original.pool()).await.unwrap();
     original.cleanup().await.unwrap();
     let reopened = DatabaseManager::new(legacy, fresh).await.unwrap();
@@ -284,6 +368,10 @@ async fn reopening_keeps_consent_but_copying_a_database_discards_grants_jobs_and
         .await
         .unwrap();
     original.cleanup().await.unwrap();
+    let imported = DatabaseManager::new(fresh, legacy).await.unwrap();
+    // Closing the staged copy must also release every sidecar before rename.
+    // The published database can be reopened without the old staging path.
+    imported.cleanup().await.unwrap();
     let imported = DatabaseManager::new(fresh, legacy).await.unwrap();
     assert!(queue::config(imported.pool())
         .await
@@ -549,40 +637,19 @@ async fn a_save_or_disable_after_staging_invalidates_the_final_rename() {
     let id = f.save("First").await;
     for disable in [false, true] {
         let job = f.ready().await;
-        let document = Destination {
-            directory: Directory::picked(f.folder.path()).unwrap(),
-            meeting_id: id.clone(),
-            title: job["meeting"]["title"].as_str().unwrap().into(),
-            created_at: start(),
-            format: Format::Markdown,
-            pattern: "{title}".into(),
-            receipt: None,
-        }
-        .prepare(b"# Staged".to_vec())
-        .unwrap();
-        assert_eq!(f.paths().len(), 1);
-        if disable {
-            f.service
-                .save(
-                    &f.pool,
-                    Change {
-                        enabled: false,
-                        version: 1,
-                        selection: None,
-                        format: None,
-                        pattern: None,
-                    },
-                )
-                .await
-                .unwrap();
-        } else {
-            Meetings::update_meeting_title(&f.pool, &id, "Second")
-                .await
-                .unwrap();
-        }
-        let result = queue::commit_document(&f.pool, job["ticket"].as_str().unwrap(), document)
-            .await
-            .unwrap();
+        let hold = f.block(Stage::Verify);
+        let (result, ()) = tokio::join!(f.finish(&job, "# Staged"), async {
+            hold.wait().await;
+            assert_eq!(f.paths().len(), 1);
+            if disable {
+                f.disable().await;
+            } else {
+                Meetings::update_meeting_title(&f.pool, &id, "Second")
+                    .await
+                    .unwrap();
+            }
+            hold.release();
+        });
         assert!(matches!(result, Reply::Superseded));
         assert!(f.paths().is_empty());
         assert_eq!(
@@ -845,18 +912,20 @@ fn patterns_are_leaf_names_and_new_writes_never_clobber_a_collision() {
         format: Format::Markdown,
         meeting_id: "../untrusted".into(),
         receipt: None,
+        pause: None,
     };
     let staged = destination().prepare(b"# Export".to_vec()).unwrap();
     let first = folder.path().join(&staged.receipt.filename);
     assert_eq!(first.parent(), Some(folder.path()));
     fs::write(&first, "Existing").unwrap();
-    assert_eq!(staged.publish(), Err(Error::Conflict));
+    assert_eq!(staged.publish(|| Ok(true)), Err(Error::Conflict));
     let next = destination().prepare(b"# Export".to_vec()).unwrap();
     assert!(next.receipt.filename.contains(" (2)~"));
     let forged = Destination {
         receipt: Some(files::Receipt {
             filename: format!("../{}", next.receipt.filename),
             digest: String::new(),
+            pending_digest: None,
         }),
         ..destination()
     };
@@ -864,7 +933,7 @@ fn patterns_are_leaf_names_and_new_writes_never_clobber_a_collision() {
         forged.prepare(b"# Other".to_vec()),
         Err(Error::Conflict)
     ));
-    next.publish().unwrap();
+    assert!(next.publish(|| Ok(true)).unwrap());
     assert_eq!(fs::read_to_string(first).unwrap(), "Existing");
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
 }
@@ -917,7 +986,7 @@ async fn disconnected_folder_fails_closed_and_continues_to_other_jobs() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn locked_destination_rolls_back_the_receipt_and_leaves_no_partial_files() {
+async fn locked_destination_keeps_the_confirmed_receipt_and_leaves_no_partial_files() {
     use std::os::windows::fs::OpenOptionsExt;
     let f = Fixture::new().await;
     f.enable(f.folder.path()).await;

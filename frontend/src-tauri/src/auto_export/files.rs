@@ -1,5 +1,7 @@
 //! All paths and filenames are native-owned. No IPC command accepts a directory,
 //! basename, extension or overwrite flag from the renderer.
+#[cfg(test)]
+use super::tests::{pause_at, Pause, Stage};
 use super::{Error, Format, Result};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -204,6 +206,7 @@ fn stem(pattern: &str, title: &str, created_at: DateTime<Utc>) -> Result<String>
 pub(super) struct Receipt {
     pub filename: String,
     pub digest: String,
+    pub pending_digest: Option<String>,
 }
 
 // Include the file ID as well as its bytes. An unrelated replacement at
@@ -223,6 +226,8 @@ pub(super) struct Destination {
     pub format: Format,
     pub pattern: String,
     pub receipt: Option<Receipt>,
+    #[cfg(test)]
+    pub pause: Option<Pause>,
 }
 
 fn stage(folder: &Path) -> Result<NamedTempFile> {
@@ -284,6 +289,11 @@ impl Destination {
         let root = self.directory.verify()?;
         let filename = self.filename()?;
         let path = self.directory.path.join(&filename);
+        let mut confirmed = self
+            .receipt
+            .as_ref()
+            .map(|r| r.digest.clone())
+            .unwrap_or_default();
         let previous = match path.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(_) => return Err(Error::Write),
@@ -306,14 +316,22 @@ impl Destination {
                 let mut hash = receipt_hash(&current)?;
                 io::copy(&mut (&current).take(MAX_BYTES as u64 + 1), &mut hash)
                     .map_err(|_| Error::Write)?;
-                if format!("{:x}", hash.finalize()) != receipt.digest {
+                // A crash, lost acknowledgement or an ambiguous OS error can
+                // leave either file at this name. Carry forward only the one
+                // whose identity AND bytes we actually verified, never a path.
+                let observed = format!("{:x}", hash.finalize());
+                if observed != receipt.digest && receipt.pending_digest.as_ref() != Some(&observed)
+                {
                     return Err(Error::Conflict);
                 }
+                confirmed = observed;
                 Some((current, metadata))
             }
         };
         let mut file = stage(&self.directory.path)?;
         file.write_all(&bytes).map_err(|_| Error::Write)?;
+        #[cfg(test)]
+        pause_at(&self.pause, Stage::Sync);
         file.as_file().sync_all().map_err(|_| Error::Write)?;
         let staged = file.as_file().metadata().map_err(|_| Error::Write)?;
         if staged.len() != bytes.len() as u64 {
@@ -324,27 +342,46 @@ impl Destination {
             receipt_hash(file.as_file())?.chain_update(bytes).finalize()
         );
         Ok(Prepared {
+            receipt: Publication {
+                meeting_id: self.meeting_id,
+                directory_key: self.directory.key(),
+                format: self.format,
+                filename,
+                confirmed,
+                digest,
+            },
             directory: self.directory,
-            meeting_id: self.meeting_id,
-            format: self.format,
             previous,
             staged,
             file,
-            receipt: Receipt { filename, digest },
             _root: root,
+            #[cfg(test)]
+            pause: self.pause,
         })
     }
 }
 
-pub(super) struct Prepared {
-    pub receipt: Receipt,
-    pub directory: Directory,
+/// Only this metadata crosses the database boundary. In particular, dropping a
+/// staged file or closing a handle can itself wait on the destination.
+#[derive(Clone)]
+pub(super) struct Publication {
     pub meeting_id: String,
+    pub directory_key: String,
     pub format: Format,
+    pub filename: String,
+    pub confirmed: String,
+    pub digest: String,
+}
+
+pub(super) struct Prepared {
+    pub receipt: Publication,
+    directory: Directory,
     previous: Option<(File, Metadata)>,
     staged: Metadata,
     file: NamedTempFile,
     _root: File,
+    #[cfg(test)]
+    pause: Option<Pause>,
 }
 
 fn same_file(path: &Path, held: &File, expected: &Metadata) -> bool {
@@ -377,18 +414,29 @@ fn same_file(path: &Path, held: &File, expected: &Metadata) -> bool {
 }
 
 impl Prepared {
-    // Called only after the native ticket is rechecked under the SQLite
-    // writer lock. No copying, truncation or remove-then-rename fallback.
-    pub(super) fn publish(self) -> Result<()> {
+    // Probes may stall just like the rename. Ask for the final go-ahead *after*
+    // these checks. No SQL statement, transaction or pool checkout covers I/O.
+    pub(super) fn publish(self, authorize: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        #[cfg(test)]
+        pause_at(&self.pause, Stage::Verify);
         let _root = self.directory.verify()?;
         let target = self.directory.path.join(&self.receipt.filename);
         if !same_file(self.file.path(), self.file.as_file(), &self.staged) {
             return Err(Error::Write);
         }
-        if let Some((held, expected)) = self.previous {
-            if !same_file(&target, &held, &expected) {
+        if let Some((held, expected)) = &self.previous {
+            if !same_file(&target, held, expected) {
                 return Err(Error::Conflict);
             }
+        }
+        if !authorize()? {
+            return Ok(false);
+        }
+        // Point of no return. A later edit schedules a new document; disabling
+        // or deleting cannot recall an operation handed to the filesystem.
+        #[cfg(test)]
+        pause_at(&self.pause, Stage::Issued);
+        if let Some((held, _)) = self.previous {
             // Windows MoveFileExW can fail with ACCESS_DENIED even when an
             // existing handle was opened with FILE_SHARE_DELETE.
             drop(held);
@@ -402,6 +450,8 @@ impl Prepared {
                 }
             })?;
         }
-        Ok(())
+        #[cfg(test)]
+        pause_at(&self.pause, Stage::Published);
+        Ok(true)
     }
 }

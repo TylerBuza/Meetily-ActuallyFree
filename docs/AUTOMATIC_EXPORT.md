@@ -37,9 +37,11 @@ history.
   appropriate. **Retry exports** requeues outstanding work. Failed jobs also
   retry on a new qualifying save or a settings change. Reloading alone does
   not repeatedly retry a failure.
-- **Turn off** cancels the queue and revokes the folder approval. Selecting a
-  folder again is required to re-enable it. Deleting a meeting removes its job
-  and file receipts. Neither operation deletes external files.
+- **Turn off** revokes approval and cancels queued work, including a proposed
+  folder change that is still checking write access. Selecting a folder again
+  is required to re-enable it. Deleting a meeting removes its job and receipts.
+  An already issued filesystem write can still finish in the original folder.
+  Neither operation deletes external files.
 
 ## Ownership and integration
 
@@ -50,8 +52,10 @@ history.
    and display path. Saving checks the settings version and write access.
    SQLite stores an opaque grant ID. The canonical directory and filesystem
    identity live in `auto-export-<uuid>.json` under the install data root.
-   Legacy `.db` import stages the copy and clears grants, jobs and receipts
-   before making it the active library. A failed reset leaves the source alone.
+   Legacy `.db` import stages the copy and clears grants, jobs and receipts.
+   It checks the WAL checkpoint and explicitly closes the single migration
+   connection before renaming the database, including on Windows. A failed
+   reset leaves the source alone and no new active library.
 2. `20261219173000_auto_export.sql` updates `auto_export_jobs` in the **same
    transaction** as a source edit. Rollback discards both. Each participating
    meeting has one row; newer changes invalidate an in-flight ticket and move
@@ -63,10 +67,12 @@ history.
    pool and ends the listener. Preserve these hooks if adding other listeners.
 3. Stop (`TranscriptsRepository::save_transcript`) and audio import
    (`create_meeting_with_transcripts`) commit the meeting and turns together.
-   For #80, `audio/retranscription/persistence.rs::replace` is the integration
-   point: deleting and inserting `transcripts` on the managed pool already
+   On the `e103599` base, `audio/retranscription.rs::run_retranscription` commits
+   the `transcripts` delete/insert before writing JSON and metadata mirrors.
+   When integrating #80, the same transaction in
+   `audio/retranscription/persistence.rs::replace` on the managed pool already
    fires the triggers. A rollback leaves the previous document alone. Keep
-   JSON and metadata mirrors in `retranscription.rs::run` outside this path.
+   mirror writes in `retranscription.rs::run` outside this path.
    For #69, a committed `UPDATE transcripts SET speaker = …` refreshes the
    participating meeting. The exporter reads stored labels, including overlaps,
    without inferring identities. If attribution moves the visible label to a
@@ -83,14 +89,30 @@ history.
    `api_finish_auto_export` receives bytes and the ticket, or a failure code.
    The renderer supplies no output path. Pending work survives exit, and a new
    page or idle window focus can reclaim an interrupted render.
-5. `auto_export/files.rs` checks the approved directory and leaf name. New
-   files use up to 32 collision candidates and no-clobber publication. For an
-   update, the existing regular file must match the receipt's SHA-256 digest
-   of its filesystem identity and bytes. A blocking worker stages and syncs
-   the new file in the destination. `queue::commit_document` rechecks the ticket
-   under `BEGIN IMMEDIATE`, records the receipt, publishes by rename and
-   commits. A rejected ticket drops the temporary file. An ordinary rename
-   failure rolls back the receipt. There is no truncate or delete-first path.
+5. The blocking worker in `auto_export/queue.rs` owns an export-only mutex
+   through acknowledgement, even when its caller goes away. A replacement
+   WebView waits on the same mutex **before** claiming another snapshot. Each
+   database operation releases its connection before destination I/O. Settings,
+   Stop, edits and deletion never take that mutex. `files.rs` checks the approved
+   directory and leaf name. It tries up to 32 collision candidates for new
+   files and uses a no-clobber rename. Updates require a matching SHA-256
+   digest of the existing regular file's filesystem identity and bytes.
+6. After staging and syncing, `Claim::reserve` records the staged file's
+   fingerprint in `pending_digest` conditional on the ticket, meeting, grant,
+   settings version and format. Migration `20261219183130` adds just this
+   nullable column; `digest` retains the confirmed fingerprint (empty for a
+   first write). `Prepared::publish` rechecks the directory, staged file and
+   old target. The worker rereads the local grant, then `Claim::current` checks
+   the ticket and reservation one last time. A rejection withdraws the
+   candidate and drops the staging file.
+7. **Cancellation boundary:** once the final check authorizes the OS rename,
+   it can finish despite a later edit, disable, folder change or deletion.
+   `Claim::confirm` records the actual file only if the reservation still
+   exists, and marks only the matching ticket saved. It never grants access,
+   inserts a job or recreates a deleted receipt. A newer save remains queued;
+   its publisher runs after the old one, so an older version can be visible
+   until the new export succeeds. It cannot overwrite a newer export. The
+   queue survives exit.
 
 ## Limits and verification
 
@@ -100,12 +122,13 @@ history.
   Helvetica/WinAnsi text in PDF and invalid XML characters in Word fail with
   advice to choose a different format. These checks preserve the prior file.
 - The filesystem and SQLite cannot share a crash-atomic commit. A hard stop
-  can leave a staging file or a published file without its new receipt. The
-  next attempt may report a conflict or use a separate collision name.
-  Identity changes introduced by sync tools can also cause a conflict. Use a
-  trusted local directory: a competing process can still race the final
-  metadata check and rename. Slow or unavailable storage can delay native
-  filesystem calls; the worker timeout applies to rendering only.
+  can leave a staging file. If a rename has an uncertain outcome or the app
+  exits before confirmation, the next authorized attempt accepts only the
+  confirmed or pending file identity **and** bytes. It reports a conflict for
+  external edits and replacements. A competing process can still race the
+  final metadata check and rename. Use a trusted local directory. A stalled
+  filesystem can delay subsequent automatic exports. The worker timeout
+  applies to rendering only; saving to the library and revocation stay available.
 - From `frontend/`, run `bun test tests/lib/auto-export.test.ts` and
   `bun test tests/settings/auto-export.test.tsx` separately. They exercise
   worker output (including Word XML), format failures, wakeup coalescing,
@@ -117,7 +140,13 @@ history.
   migrated SQLite and temporary directories. They cover opt-in, committed and
   rolled-back saves, summary recovery, label refresh, stale tickets after
   staging, deletion, collisions, external edits, unavailable directories and
-  Windows sharing failures. Unix has a separate symlink test.
+  Windows sharing failures. Unix has a separate symlink test. The focused
+  `auto_export::tests::publication::` group uses barriers at file sync,
+  destination verification and rename handoff to simulate 5.6-second delays
+  on real temporary files, beyond SQLite's five-second busy timeout. It checks
+  an independent Stop save, edits, delete, disable and reopening, plus a
+  dropped caller, a missing grant, a stalled folder change and recovery after
+  a lost receipt acknowledgement.
 - Local Windows checks used an isolated offline Rust harness with Tauri
   boundaries stubbed, plus an isolated Webpack worker bundle. Synthetic import,
   label and replacement persistence and a save/edit round trip in all five

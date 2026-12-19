@@ -14,6 +14,7 @@ let changes: unknown[];
 let retries: number;
 let claims: unknown[];
 let queue: unknown[];
+let saving: Promise<void> | undefined;
 
 beforeEach(() => {
   Object.defineProperty(globalThis, 'window', {
@@ -25,6 +26,7 @@ beforeEach(() => {
   retries = 0;
   claims = [];
   queue = [];
+  saving = undefined;
   saved = {
     version: 0, enabled: false, folder: null, format: 'markdown', pattern: '{date} {time} {title}',
     pending: 0, failed: 0, failure: null, failedMeeting: null, failedFile: null,
@@ -45,6 +47,7 @@ beforeEach(() => {
     if (cmd !== 'api_save_auto_export') throw new Error(cmd);
     const { change } = args as { change: Partial<Settings> & { enabled: boolean; selection?: string } };
     changes.push(change);
+    if (change.enabled && saving) return saving;
     saved = {
       ...saved, version: saved.version + 1, enabled: change.enabled,
       folder: !change.enabled ? null : change.selection ? selected!.folder : saved.folder,
@@ -156,6 +159,26 @@ test('unverified settings and failed disable are visible and never report a succ
   await click('Turn off');
   expect(saved.enabled).toBe(false);
   expect(content()).not.toContain('It may still be on');
+});
+
+test('Turn off remains available during a folder probe and ignores its late rejection', async () => {
+  saved = { ...saved, enabled: true, folder: 'C:/original' };
+  selected = { id: 'second', folder: 'C:/slow' };
+  await mount();
+  expect(content()).toContain('A write already in progress can still finish');
+  await click('Change folder');
+  let rejectSave!: () => void;
+  saving = new Promise((_, reject) => { rejectSave = () => reject('selection'); });
+  let reply!: Promise<void>;
+  await act(async () => { reply = button('Save changes').onClick(); });
+  expect(button('Save changes').disabled).toBe(true);
+  await click('Turn off');
+  expect(saved.enabled).toBe(false);
+  await act(async () => { rejectSave(); await reply; });
+  expect(changes).toHaveLength(2);
+  expect(changes[1]).toEqual({ enabled: false, version: 0 });
+  expect(content()).toContain('No folder selected');
+  expect(content()).not.toContain('Could not save changes');
 });
 
 test('the main listener drains on native saves, offers recovery and stops on unmount', async () => {
