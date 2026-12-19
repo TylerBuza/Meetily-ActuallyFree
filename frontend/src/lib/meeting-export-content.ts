@@ -2,6 +2,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { blocksToMarkdown, completeSummaryMarkdown, parseSummaryData } from '@/lib/summary-markdown';
 import type { PaginatedTranscriptsResponse, Transcript } from '@/types';
 
+export interface ExportTurn {
+  id: string;
+  text: string;
+  audio_start_time?: number | null;
+  speaker?: string | null;
+}
+
 /** The count and rows in each page share a native snapshot, but a second
  * request can see a different transcript (e.g. after retranscription). */
 export async function readExportTranscripts(meetingId: string): Promise<Transcript[]> {
@@ -22,8 +29,13 @@ export async function readExportTranscripts(meetingId: string): Promise<Transcri
   if (full.total_count !== first.total_count) {
     throw new Error('The transcript changed during export. Please try again.');
   }
+  validateExportTurns(full.transcripts);
+  return full.transcripts;
+}
+
+export function validateExportTurns(rows: ExportTurn[]): void {
   const seen = new Set<string>();
-  for (const row of full.transcripts) {
+  for (const row of rows) {
     if (typeof row?.id !== 'string' || !row.id || seen.has(row.id) || typeof row.text !== 'string' ||
         (row.speaker != null && typeof row.speaker !== 'string') ||
         (row.audio_start_time != null && !Number.isFinite(row.audio_start_time))) {
@@ -31,7 +43,6 @@ export async function readExportTranscripts(meetingId: string): Promise<Transcri
     }
     seen.add(row.id);
   }
-  return full.transcripts;
 }
 
 // The display renderer tolerates missing text. When blocks are the only

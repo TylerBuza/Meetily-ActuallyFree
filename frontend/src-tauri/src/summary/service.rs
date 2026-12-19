@@ -6,7 +6,7 @@ use crate::summary::run::{GeneratedSummary, SummaryRun};
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{extract_meeting_name_from_markdown, generate_meeting_summary, language_name_from_code};
-use crate::summary::templates::{self, Template};
+use crate::summary::templates::{ResolvedTemplate, Template};
 use crate::ollama::metadata::ModelMetadataCache;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -245,7 +245,7 @@ impl SummaryService {
         model_provider: String,
         model_name: String,
         custom_prompt: String,
-        template_id: String,
+        template: ResolvedTemplate,
         summary_language: Option<String>,
     ) {
         let emit_progress = |event| {
@@ -261,7 +261,7 @@ impl SummaryService {
             model_provider,
             model_name,
             custom_prompt,
-            template_id,
+            template,
             summary_language,
             |message| emit_progress(run.progress("generating", message)),
         )
@@ -287,7 +287,7 @@ impl SummaryService {
         model_provider: String,
         model_name: String,
         custom_prompt: String,
-        template_id: String,
+        resolved_template: ResolvedTemplate,
         summary_language: Option<String>,
         generating: impl FnOnce(&str),
     ) -> Result<GeneratedSummary, SummaryError> {
@@ -461,8 +461,10 @@ impl SummaryService {
             info!("📝 Detected transcript summary language: {}", code);
         }
 
-        let template = templates::get_template(&template_id)
-            .map_err(|e| format!("Failed to load template '{template_id}': {e}"))?;
+        let ResolvedTemplate {
+            id: template_id,
+            template,
+        } = resolved_template;
         let template_fingerprint = template_cache_fingerprint(&template);
 
         let cache_source = build_summary_cache_source(
@@ -667,6 +669,10 @@ mod tests {
             template_cache_fingerprint(&test_template("Summary")),
             template_cache_fingerprint(&test_template("Decisions"))
         );
+        let mut edited = test_template("Summary");
+        let before = template_cache_fingerprint(&edited);
+        edited.sections[0].format = "list".into();
+        assert_ne!(before, template_cache_fingerprint(&edited));
     }
 
     #[test]

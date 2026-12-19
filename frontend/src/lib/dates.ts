@@ -1,20 +1,56 @@
 /** Date wording shared by lists, headers, and search. */
-import { DEFAULT_LOCALE, type Locale } from '@/i18n/locales';
-import { translate } from '@/i18n/translate';
+import { DEFAULT_LOCALE, type Locale } from '../i18n/locales.ts';
+import { translate } from '../i18n/translate.ts';
 
 const DAY_MS = 86_400_000;
 
-/**
- * UI callers pass the current locale. Prompts and export metadata intentionally
- * keep their existing English wording and system calendar, even if a user
- * switches the interface while an operation is in flight.
- */
-function intlLocale(locale: Locale): string | undefined {
-  return locale === 'zh-CN' ? locale : undefined;
+// JavaScriptCore can retain a Date's local fields after a system zone
+// change. Read them from a fresh copy of the instant, including for labels
+// such as "Yesterday" that must agree with the formatted clock time.
+function localDate(date: Date): Date {
+  return new Date(date.getTime());
+}
+
+// At most two formatters per fixed shape. Titles, prompts and export metadata
+// omit the display locale, preserving the system clock and calendar. Cache
+// neither the input date nor its offset: a reused instant can cross a zone.
+function localFormat(options: Intl.DateTimeFormatOptions) {
+  const formats: Partial<Record<Locale, Intl.DateTimeFormat>> = {};
+  return (date: Date, locale: Locale = DEFAULT_LOCALE): string => {
+    // Date.toLocale* returns "Invalid Date" here, whereas Intl.format throws.
+    const local = localDate(date);
+    const instant = local.getTime();
+    if (Number.isNaN(instant)) return date.toString();
+    // A default-zone formatter remembers the zone at construction. Format
+    // local clock fields in a fixed zone so independently warmed shapes
+    // agree after a system zone change. Use this instant's offset for DST.
+    const localTime = instant - local.getTimezoneOffset() * 60_000;
+    // The offset can push a valid date beyond Date's ±100 million day range.
+    const key = locale === 'zh-CN' ? locale : DEFAULT_LOCALE;
+    const language = key === DEFAULT_LOCALE ? undefined : key;
+    if (Math.abs(localTime) > 100_000_000 * DAY_MS) return local.toLocaleString(language, options);
+    const formatter = formats[key] ??= new Intl.DateTimeFormat(language, { ...options, timeZone: 'UTC' });
+    return formatter.format(localTime);
+  };
+}
+
+const month = localFormat({ month: 'long' });
+const monthYear = localFormat({ month: 'long', year: 'numeric' });
+const weekday = localFormat({ weekday: 'long' });
+export const formatLongDate = localFormat({ weekday: 'long', month: 'long', day: 'numeric' });
+export const formatWeekdayShort = localFormat({ weekday: 'short' });
+const monthDayYear = localFormat({ month: 'short', day: 'numeric', year: 'numeric' });
+const weekdayDate = localFormat({ weekday: 'short', month: 'short', day: 'numeric' });
+const weekdayDateYear = localFormat({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+export const formatMonthDay = localFormat({ month: 'short', day: 'numeric' });
+export const formatTime = localFormat({ hour: 'numeric', minute: '2-digit' });
+
+export function formatWeekdayDate(date: Date, includeYear = false, locale: Locale = DEFAULT_LOCALE): string {
+  return includeYear ? weekdayDateYear(date, locale) : weekdayDate(date, locale);
 }
 
 function startOfDay(date: Date): number {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  return localDate(date).setHours(0, 0, 0, 0);
 }
 
 export function parseDate(value?: string | null): Date | null {
@@ -28,23 +64,25 @@ function relativeDateSection(date: Date, now: Date) {
   if (days <= 0) return 'dates.today';
   if (days === 1) return 'dates.yesterday';
   if (days < 7) return 'dates.previous7Days';
-  if (date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth()) return 'dates.earlierThisMonth';
+  const then = localDate(date);
+  const today = localDate(now);
+  if (then.getFullYear() === today.getFullYear() && then.getMonth() === today.getMonth()) return 'dates.earlierThisMonth';
   return null;
 }
 
 /** Keep list rows (and any inline editors) mounted when their heading changes language. */
 export function dateSectionKey(date: Date, now: Date): string {
-  return relativeDateSection(date, now) ?? `month:${date.getFullYear()}:${date.getMonth()}`;
+  const key = relativeDateSection(date, now);
+  if (key) return key;
+  const then = localDate(date);
+  return `month:${then.getFullYear()}:${then.getMonth()}`;
 }
 
 /** Section a date falls in, relative to now: Today, Yesterday, Previous 7 days, … */
 export function dateSection(date: Date, now: Date = new Date(), locale: Locale = DEFAULT_LOCALE): string {
   const key = relativeDateSection(date, now);
   if (key) return translate(locale, key);
-  return date.toLocaleDateString(intlLocale(locale), {
-    month: 'long',
-    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
-  });
+  return localDate(date).getFullYear() === localDate(now).getFullYear() ? month(date, locale) : monthYear(date, locale);
 }
 
 /** True when the date belongs to the Today or Yesterday section. Callers use this
@@ -53,36 +91,13 @@ export function isRecentDateSection(date: Date, now: Date = new Date()): boolean
   return Math.round((startOfDay(now) - startOfDay(date)) / DAY_MS) <= 1;
 }
 
-export function formatTime(date: Date, locale: Locale = DEFAULT_LOCALE): string {
-  return date.toLocaleTimeString(intlLocale(locale), { hour: 'numeric', minute: '2-digit' });
-}
-
 /** Large clock time on the recording-ready screen. */
 export function formatClockTime(date: Date, locale: Locale): string {
   return formatTime(date, locale).replace(/\u202f/g, ' ');
 }
 
-/** "Saturday, November 28" / "11月28日星期六". */
-export function formatLongDate(date: Date, locale: Locale): string {
-  return date.toLocaleDateString(intlLocale(locale), { weekday: 'long', month: 'long', day: 'numeric' });
-}
-
-/** "Thu" / "周四". */
-export function formatWeekdayShort(date: Date, locale: Locale): string {
-  return date.toLocaleDateString(intlLocale(locale), { weekday: 'short' });
-}
-
-/** Library rows use just month and day, including meetings from previous years. */
-export function formatMonthDay(date: Date, locale: Locale): string {
-  return date.toLocaleDateString(intlLocale(locale), { month: 'short', day: 'numeric' });
-}
-
 export function formatShortDate(date: Date, now: Date = new Date(), locale: Locale = DEFAULT_LOCALE): string {
-  return date.toLocaleDateString(intlLocale(locale), {
-    month: 'short',
-    day: 'numeric',
-    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
-  });
+  return localDate(date).getFullYear() === localDate(now).getFullYear() ? formatMonthDay(date, locale) : monthDayYear(date, locale);
 }
 
 /** "Today, 2:30 PM", "Yesterday, 9:00 AM", "Sep 12, 4:15 PM". */
@@ -92,7 +107,7 @@ export function formatWhen(date: Date, now: Date = new Date(), locale: Locale = 
   if (days === 0) return translate(locale, 'dates.todayWithTime', { time });
   if (days === 1) return translate(locale, 'dates.yesterdayWithTime', { time });
   const day = days > 1 && days < 7
-    ? date.toLocaleDateString(intlLocale(locale), { weekday: 'long' })
+    ? weekday(date, locale)
     : formatShortDate(date, now, locale);
   return translate(locale, 'dates.dateWithTime', { day, time });
 }

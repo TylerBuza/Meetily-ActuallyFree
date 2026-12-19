@@ -77,8 +77,7 @@ const feedback: Messages['feedback'] = {
   exportFailed: '导出失败',
 
   // 摘要模板
-  templateSelected: '已选择模板',
-  usingTemplateForSummary: '使用“{template}”模板生成摘要',
+  usingTemplateForSummary: '本次会议将使用“{template}”模板',
 
   // 摘要生成
   summaryGenerated: '摘要生成成功！',

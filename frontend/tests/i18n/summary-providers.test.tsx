@@ -327,6 +327,7 @@ function settings() {
   view.values.set('summaryLanguageRecents', '["zh-tw","en"]')
   replies.set('get_ollama_models', [])
   replies.set('api_get_summary_timeout', { minutes: 15 })
+  replies.set('api_list_templates', [{ id: 'literal-id', name: literal, isDefault: true, isCustom: false, description: 'Notes' }])
   return renderLocalized(<OllamaDownloadProvider><SummaryModelSettings /></OllamaDownloadProvider>, 'en', view)
 }
 
@@ -346,6 +347,8 @@ test('the summary settings panel does not refetch, toggle automatic summaries or
   expect(automatic.props['aria-label']).toBe('自动生成摘要')
   expect(automatic.props['aria-checked']).toBe(false)
   expect(text()).toContain('如果选择云服务商，相关会议内容会发送给该服务商处理')
+  expect(text()).toContain('摘要模板')
+  expect(text()).toContain(literal)
   expect(toggle).not.toHaveBeenCalled()
   expect(emit).not.toHaveBeenCalled()
   expect(view.storage.setItem).not.toHaveBeenCalled()
@@ -359,7 +362,7 @@ test('the summary settings panel does not refetch, toggle automatic summaries or
   change('en')
   expect(minutes.props.value).toBe('44')
   expect(invoke.mock.calls.map(([name]) => name).sort()).toEqual([
-    'api_get_auto_generate_setting', 'api_get_model_config', 'api_get_summary_timeout', 'api_save_model_config', 'get_ollama_models',
+    'api_get_auto_generate_setting', 'api_get_model_config', 'api_get_summary_timeout', 'api_list_templates', 'api_save_model_config', 'get_ollama_models',
   ])
   expect(invoke.mock.calls.at(-1)).toEqual(['api_save_model_config', config])
   expect(emit).not.toHaveBeenCalled()

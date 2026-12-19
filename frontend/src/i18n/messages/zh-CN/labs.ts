@@ -91,13 +91,13 @@ const labs: Messages['labs'] = {
   claudeTestCallTitle: '请 CLI 回复一个单词。此测试会消耗订阅额度或产生 API 费用。',
 
   // 关于
-  aboutVersionLine: '版本 {version} · 隐私优先的本地会议助手',
+  aboutVersionLine: '版本 {version} · 本地优先的会议助手',
   aboutParagraph:
-    '这是 Meetily 的免费开源分支，全部功能向所有人开放。录制和转写在本机进行，支持的设备可使用 GPU 加速。生成摘要时可选用本地模型或云端模型。',
+    '这是 Meetily 的免费开源分支，可以在你的设备上录制、转写会议并生成摘要。可选的云服务商会收到音频或文本。即使使用本地模型，你授权的助手客户端也可以将获准访问的内容发送给其他服务。',
   aboutOnDevice: '本地运行',
   aboutOnDeviceDescription: '本地转写与摘要',
-  aboutPrivate: '隐私',
-  aboutPrivateDescription: '无遥测。你选择的云服务商和你授权的助手客户端可以接收会议内容。',
+  aboutSharing: '共享控制',
+  aboutSharingDescription: '由你选择助手可以读取的会议和字段。',
   aboutActuallyFree: '真正免费',
   aboutActuallyFreeDescription: '全部功能，无付费墙',
   aboutLinks: '链接',

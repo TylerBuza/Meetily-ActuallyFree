@@ -32,6 +32,8 @@ mock.module('@tauri-apps/api/event', () => ({
 mock.module('@tauri-apps/api/core', () => ({
   invoke: async (name: string, args: any) => {
     switch (name) {
+      case 'get_onboarding_status': return { completed: true };
+      case 'get_pending_crash_report': return null;
       case 'get_reconnection_status': return readSnapshot();
       case 'show_simple_notification': return notify(args);
       case 'attempt_device_reconnect': return new Promise((reply, reject) => requests.push({ args, reply, reject }));
@@ -83,6 +85,7 @@ mock.module('@/components/ui/popover', () => ({
   Popover: childrenOnly, PopoverTrigger: childrenOnly, PopoverContent: childrenOnly,
 }));
 const { ConfigProvider, useConfig } = await import('../../src/contexts/ConfigContext');
+const { useRecordingStartup } = await import('../../src/hooks/useRecordingStartup');
 const { RecordingControls } = await import('../../src/components/RecordingControls');
 const { RecordingSettings } = await import('../../src/components/RecordingSettings');
 const { useRecordingStart } = await import('../../src/hooks/useRecordingStart');
@@ -97,12 +100,16 @@ function Recorder() {
   return <RecordingControls isRecording={live} onRecordingStart={handleRecordingStart} onRecordingStop={noop}
     idleMutes={idleMutes} onToggleIdleMute={toggleIdleMute} />;
 }
-const shell = (onRecorder: boolean | 'settings' = true) => (
-  <ConfigProvider>
-    <Observe />
-    {onRecorder === 'settings' ? <RecordingSettings /> : onRecorder && <Recorder />}
-  </ConfigProvider>
-);
+function Shell({ page }: { page: boolean | 'settings' }) {
+  const { savedDevices } = useRecordingStartup(false);
+  return (
+    <ConfigProvider savedDevices={savedDevices}>
+      <Observe />
+      {page === 'settings' ? <RecordingSettings /> : page && <Recorder />}
+    </ConfigProvider>
+  );
+}
+const shell = (page: boolean | 'settings' = true) => <Shell page={page} />;
 const mount = (page: boolean | 'settings' = true) => act(async () => { root = create(shell(page)); });
 const reload = async () => {
   await act(async () => { root.unmount(); });
@@ -138,6 +145,7 @@ const view = () => JSON.stringify(root.toJSON());
 beforeEach(() => {
   const storage = new Map<string, string>();
   Object.defineProperty(globalThis, 'window', { configurable: true, value: Object.assign(new EventTarget(), {
+    setTimeout, clearTimeout,
     matchMedia: () => ({ matches: true }),
     sessionStorage: {
       getItem: (key: string) => storage.get(key) ?? null,

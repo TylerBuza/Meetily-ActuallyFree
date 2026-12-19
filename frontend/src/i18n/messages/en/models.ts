@@ -181,7 +181,7 @@ const models = {
   network: 'Network',
   localFirstNoTelemetry: 'Local-first · no telemetry',
   networkNoteDefault:
-    'Local models run on this device. Cloud providers you choose and assistant clients you approve can receive meeting content.',
+    'Cloud providers you choose receive audio or text. Even with local models, assistants can send approved content to other services.',
   refresh: 'Refresh',
   unloadStt: 'Unload STT',
   freeAllMemory: 'Free all memory',

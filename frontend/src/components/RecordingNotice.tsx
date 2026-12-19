@@ -23,16 +23,25 @@ export function RecordingNotice({ onAcknowledged }: { onAcknowledged: () => void
 
   useEffect(() => {
     let disposed = false;
+    // A stalled store must still leave a way to acknowledge this session.
+    // Once the notice is visible a late reply cannot bypass it.
+    const timer = window.setTimeout(() => {
+      disposed = true;
+      setOpen(true);
+    }, 8000);
     void load(STORE, options).then(async store => {
+      if (disposed) return;
       const acknowledged = await store.get<boolean>(ACKNOWLEDGED);
       if (disposed) return;
+      window.clearTimeout(timer);
       if (acknowledged === true) onAcknowledged();
       else setOpen(true);
-    }).catch(error => {
-      console.error('Could not read recording notice preference:', error);
-      if (!disposed) setOpen(true);
+    }).catch(() => {
+      if (disposed) return;
+      window.clearTimeout(timer);
+      setOpen(true);
     });
-    return () => { disposed = true; };
+    return () => { disposed = true; window.clearTimeout(timer); };
   }, [onAcknowledged]);
 
   const acknowledge = async () => {

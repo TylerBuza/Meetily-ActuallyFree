@@ -78,8 +78,7 @@ const feedback = {
   exportFailed: 'Export failed',
 
   // Summary templates
-  templateSelected: 'Template selected',
-  usingTemplateForSummary: 'Using "{template}" template for summary generation',
+  usingTemplateForSummary: 'Using “{template}” for this meeting',
 
   // Summary generation
   summaryGenerated: 'Summary generated successfully!',

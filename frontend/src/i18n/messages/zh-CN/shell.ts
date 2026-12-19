@@ -108,7 +108,7 @@ const shell: Messages['shell'] = {
   updateAvailableInline: '有可用更新：v{version}',
   whatMakesDifferent: 'Meetily 的不同之处',
   privacyFirst: '隐私优先',
-  privacyFirstBody: '本地模型在你的设备上处理会议内容。如果选择云服务商，处理请求所需的内容会发送给该服务商。你授权的助手客户端也可以接收会议内容。',
+  privacyFirstBody: '本地模型在你的设备上处理会议内容。如果选择云服务商，处理请求所需的内容会发送给该服务商。即使使用本地模型，你授权的助手客户端也可以将获准访问的会议内容发送给其他服务。',
   useAnyModel: '任意模型',
   useAnyModelBody: '喜欢本地开源模型？很好。想接入外部 API？也可以。不被锁定。',
   costSmart: '成本更省',

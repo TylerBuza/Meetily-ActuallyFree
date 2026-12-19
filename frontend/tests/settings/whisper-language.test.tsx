@@ -70,7 +70,7 @@ function Page() {
   start = useRecordingStart().handleRecordingStart;
   return <Settings />;
 }
-const app = () => <ConfigProvider><Page /></ConfigProvider>;
+const app = () => <ConfigProvider savedDevices={{ micDevice: null, systemDevice: null }}><Page /></ConfigProvider>;
 let root: ReactTestRenderer;
 const select = () => root.root.findByType(Select).props;
 async function mount() {

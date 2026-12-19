@@ -7,13 +7,16 @@ import { UiLanguagePicker } from '../../src/components/settings/UiLanguagePicker
 import { renderLocalized } from './render'
 import { installWindow } from './window'
 
-const templates = [{ id: 'client-01', name: 'You · 客户 {template} $&', description: 'Leave this alone.' }]
+const templates = [
+  { id: 'standard_meeting', name: 'Standard Meeting Notes', description: 'General', isDefault: true, isCustom: false },
+  { id: 'custom_09', name: 'You · 客户 {template} $&', description: 'Leave this alone.', isDefault: false, isCustom: true },
+]
 const invoke = mock(async (command: string, _args?: unknown) => {
   if (command === 'api_list_templates') return templates
   if (command === 'api_save_meeting_summary_language') return { storage: 'metadata' }
   throw new Error(`Unexpected command: ${command}`)
 })
-const success = mock((_message: string, _options: { description: string }) => {})
+const success = mock((_message: string) => {})
 const track = mock((_feature: string) => {})
 mock.module('@tauri-apps/api/core', () => ({ invoke }))
 mock.module('sonner', () => ({ toast: { success } }))
@@ -165,7 +168,7 @@ test('a retained template handler uses the current locale and the exact template
   let state!: ReturnType<typeof useTemplates>
   function Templates() {
     useI18n()
-    state = useTemplates()
+    state = useTemplates('meeting-01')
     return null
   }
   const { change } = renderLocalized(<Templates />)
@@ -174,11 +177,18 @@ test('a retained template handler uses the current locale and the exact template
   change('zh-CN')
   expect(state.availableTemplates).toEqual(templates)
   expect(state.selectedTemplate).toBe('standard_meeting')
-  act(() => choose(templates[0].id, templates[0].name))
+  expect(state.templateOverride).toBeNull()
+  act(() => choose(templates[1].id, templates[1].name))
   change('en')
   expect(state.handleTemplateSelection).toBe(choose)
+  expect(state.selectedTemplate).toBe(templates[1].id)
+  expect(state.templateOverride).toBe(templates[1].id)
+  change('zh-CN')
+  change('en')
+  act(() => choose(templates[0].id, templates[0].name))
   expect(state.selectedTemplate).toBe(templates[0].id)
-  expect(success.mock.calls).toEqual([['已选择模板', { description: `使用“${templates[0].name}”模板生成摘要` }]])
-  expect(track.mock.calls).toEqual([['template_selected']])
+  expect(state.templateOverride).toBeNull()
+  expect(success.mock.calls).toEqual([[`本次会议将使用“${templates[1].name}”模板`], [`Using “${templates[0].name}” for this meeting`]])
+  expect(track).not.toHaveBeenCalled()
   expect(invoke.mock.calls).toEqual([['api_list_templates']])
 })

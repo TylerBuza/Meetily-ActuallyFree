@@ -7,7 +7,7 @@
  *
  * `/meetings?person=<id>` opens it filtered to one contact.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -88,7 +88,7 @@ export default function MeetingsPage() {
   const [range, setRange] = useState<Range>('any');
   const [sort, setSort] = useState<Sort>('newest');
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [anchor, setAnchor] = useState<string | null>(null);
+  const anchor = useRef<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
   const [exportIds, setExportIds] = useState<string[] | null>(null);
@@ -184,14 +184,18 @@ export default function MeetingsPage() {
     for (const meeting of filtered) {
       const date = parseDate(meeting.created_at);
       const key = date ? dateSectionKey(date, now) : 'undated';
-      const section = map.get(key) ?? { key, date, now, meetings: [] };
-      section.meetings.push(meeting);
-      map.set(key, section);
+      const section = map.get(key);
+      if (section) section.meetings.push(meeting);
+      else map.set(key, { key, date, now, meetings: [meeting] });
     }
     return [...map.values()];
   }, [filtered, sort]);
 
   const orderedIds = useMemo(() => filtered.map((meeting) => meeting.id), [filtered]);
+  // Shift-click needs the current order, but changing the filter shouldn't
+  // replace every unchanged row's event handlers.
+  const selectionOrder = useRef(orderedIds);
+  useEffect(() => { selectionOrder.current = orderedIds; }, [orderedIds]);
   const selecting = selected.size > 0;
   const filtersActive = query.trim() !== '' || groupFilter !== ALL_GROUPS || personFilter !== null || range !== 'any';
 
@@ -215,14 +219,17 @@ export default function MeetingsPage() {
 
   const toggle = useCallback(
     (id: string, range: boolean) => {
+      const previous = anchor.current;
+      const order = selectionOrder.current;
+      anchor.current = id;
       setSelected((current) => {
         const next = new Set(current);
-        if (range && anchor) {
-          const from = orderedIds.indexOf(anchor);
-          const to = orderedIds.indexOf(id);
+        if (range && previous) {
+          const from = order.indexOf(previous);
+          const to = order.indexOf(id);
           if (from !== -1 && to !== -1) {
             const [lo, hi] = from < to ? [from, to] : [to, from];
-            for (let index = lo; index <= hi; index++) next.add(orderedIds[index]);
+            for (let index = lo; index <= hi; index++) next.add(order[index]);
             return next;
           }
         }
@@ -230,15 +237,22 @@ export default function MeetingsPage() {
         else next.add(id);
         return next;
       });
-      setAnchor(id);
     },
-    [anchor, orderedIds],
+    [],
   );
 
-  const open = (meeting: CurrentMeeting) => {
+  const open = useCallback((meeting: CurrentMeeting) => {
     setCurrentMeeting({ id: meeting.id, title: meeting.title });
     router.push(`/meeting-details?id=${encodeURIComponent(meeting.id)}`);
-  };
+  }, [router, setCurrentMeeting]);
+
+  const finishRename = useCallback(async (meeting: CurrentMeeting, title: string | null) => {
+    setRenaming(null);
+    if (title !== null && title.trim() && title.trim() !== meeting.title) {
+      const ok = await renameMeeting(meeting.id, title);
+      if (ok && currentMeeting?.id === meeting.id) setCurrentMeeting({ id: meeting.id, title: title.trim() });
+    }
+  }, [currentMeeting?.id, setCurrentMeeting]);
 
   const clearFilters = () => {
     setQuery('');
@@ -398,22 +412,16 @@ export default function MeetingsPage() {
                       <LibraryRow
                         key={meeting.id}
                         meeting={meeting}
+                        timeZoneOffset={parseDate(meeting.created_at)?.getTimezoneOffset()}
                         selected={selected.has(meeting.id)}
                         selecting={selecting}
                         renaming={renaming === meeting.id}
-                        onToggle={(rangeSelect) => toggle(meeting.id, rangeSelect)}
-                        onOpen={() => open(meeting)}
-                        onRenameStart={() => setRenaming(meeting.id)}
-                        onRenameEnd={async (title) => {
-                          setRenaming(null);
-                          if (title !== null && title.trim() && title.trim() !== meeting.title) {
-                            const ok = await renameMeeting(meeting.id, title);
-                            if (ok && currentMeeting?.id === meeting.id) setCurrentMeeting({ id: meeting.id, title: title.trim() });
-                          }
-                        }}
-                        onMove={(groupId, name) => moveMeetingsToGroup([meeting.id], groupId, name)}
-                        onExport={() => setExportIds([meeting.id])}
-                        onDelete={() => setPendingDelete([meeting.id])}
+                        onToggle={toggle}
+                        onOpen={open}
+                        onRenameStart={setRenaming}
+                        onRenameEnd={finishRename}
+                        onExport={setExportIds}
+                        onDelete={setPendingDelete}
                       />
                     ))}
                   </ul>
@@ -483,7 +491,7 @@ export default function MeetingsPage() {
   );
 }
 
-function LibraryRow({
+const LibraryRow = memo(function LibraryRow({
   meeting,
   selected,
   selecting,
@@ -492,26 +500,28 @@ function LibraryRow({
   onOpen,
   onRenameStart,
   onRenameEnd,
-  onMove,
   onExport,
   onDelete,
 }: {
   meeting: CurrentMeeting;
+  // Part of memo's comparison. Use the offset at this meeting: two zones
+  // with the same offset today may have differed when it was recorded.
+  timeZoneOffset: number | undefined;
   selected: boolean;
   selecting: boolean;
   renaming: boolean;
-  onToggle: (range: boolean) => void;
-  onOpen: () => void;
-  onRenameStart: () => void;
-  onRenameEnd: (title: string | null) => void;
-  onMove: (groupId: string | null, name?: string) => void;
-  onExport: () => void;
-  onDelete: () => void;
+  onToggle: (id: string, range: boolean) => void;
+  onOpen: (meeting: CurrentMeeting) => void;
+  onRenameStart: (id: string) => void;
+  onRenameEnd: (meeting: CurrentMeeting, title: string | null) => void;
+  onExport: (ids: string[]) => void;
+  onDelete: (ids: string[]) => void;
 }) {
   const { groups, groupById } = useWorkspace();
   const { locale, t } = useI18n();
   const group = groupById(meeting.group_id);
   const date = parseDate(meeting.created_at);
+  // Both row layouts use a month and day, even for older meetings.
   const day = date ? formatMonthDay(date, locale) : '';
   const duration = formatDuration(meeting.duration_seconds, locale);
   const title = displayTitle(meeting.title, meeting.created_at, t('common.untitledMeeting'));
@@ -529,12 +539,12 @@ function LibraryRow({
       )}
       onClick={(event) => {
         if (renaming) return;
-        if (event.shiftKey || event.metaKey || event.ctrlKey || selecting) onToggle(event.shiftKey);
-        else onOpen();
+        if (event.shiftKey || event.metaKey || event.ctrlKey || selecting) onToggle(meeting.id, event.shiftKey);
+        else onOpen(meeting);
       }}
       onDoubleClick={(event) => {
         event.preventDefault();
-        onRenameStart();
+        onRenameStart(meeting.id);
       }}
     >
       <span onClick={(event) => event.stopPropagation()} className="flex items-center">
@@ -542,7 +552,7 @@ function LibraryRow({
           checked={selected}
           onClick={(event) => {
             event.stopPropagation();
-            onToggle(event.shiftKey);
+            onToggle(meeting.id, event.shiftKey);
           }}
           aria-label={t(selected ? 'home.deselectNamed' : 'home.selectNamed', { title })}
           className={cn('transition-opacity', selecting || selected ? 'opacity-100' : 'opacity-40 group-hover/row:opacity-100')}
@@ -558,10 +568,10 @@ function LibraryRow({
             onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => {
               if (isComposing(event)) return;
-              if (event.key === 'Enter') onRenameEnd(draft);
-              if (event.key === 'Escape') onRenameEnd(null);
+              if (event.key === 'Enter') onRenameEnd(meeting, draft);
+              if (event.key === 'Escape') onRenameEnd(meeting, null);
             }}
-            onBlur={() => onRenameEnd(draft)}
+            onBlur={() => onRenameEnd(meeting, draft)}
             aria-label={t('home.meetingTitleLabel')}
             className="af-bare h-7 w-full rounded-md !border !border-af-accent !bg-af-panel-2 px-2 text-[13px] text-af-text outline-none"
           />
@@ -579,7 +589,7 @@ function LibraryRow({
 
       <div className="hidden min-w-0 sm:block">{group && <GroupChip group={group} size="xs" />}</div>
       <span className="hidden truncate text-xs tabular-nums text-af-text-3 sm:block">
-        {date ? t('dates.dateWithTime', { day, time: formatTime(date, locale) }) : ''}
+          {date ? t('dates.dateWithTime', { day, time: formatTime(date, locale) }) : ''}
       </span>
       <span className="hidden text-right text-xs tabular-nums text-af-text-3 sm:block">{duration}</span>
 
@@ -595,11 +605,11 @@ function LibraryRow({
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-52" onClick={(event) => event.stopPropagation()}>
-          <DropdownMenuItem onSelect={onOpen}>
+          <DropdownMenuItem onSelect={() => onOpen(meeting)}>
             <ArrowUpRight />
             {t('home.open')}
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={onRenameStart}>
+          <DropdownMenuItem onSelect={() => onRenameStart(meeting.id)}>
             <Pencil />
             {t('common.rename')}
           </DropdownMenuItem>
@@ -610,7 +620,7 @@ function LibraryRow({
             </DropdownMenuSubTrigger>
             <DropdownMenuSubContent className="max-h-72 w-56 overflow-y-auto">
               {groups.map((entry) => (
-                <DropdownMenuItem key={entry.id} onSelect={() => onMove(entry.id, entry.name)}>
+                <DropdownMenuItem key={entry.id} onSelect={() => moveMeetingsToGroup([meeting.id], entry.id, entry.name)}>
                   <GroupDot color={entry.color} />
                   <span className="truncate">{entry.name}</span>
                   {meeting.group_id === entry.id && <Check className="ml-auto !text-af-accent" />}
@@ -622,19 +632,19 @@ function LibraryRow({
                 {t('home.newGroupEllipsis')}
               </DropdownMenuItem>
               {meeting.group_id && (
-                <DropdownMenuItem onSelect={() => onMove(null)}>
+                <DropdownMenuItem onSelect={() => moveMeetingsToGroup([meeting.id], null)}>
                   <X />
                   {t('home.removeFromGroup')}
                 </DropdownMenuItem>
               )}
             </DropdownMenuSubContent>
           </DropdownMenuSub>
-          <DropdownMenuItem onSelect={onExport}>
+          <DropdownMenuItem onSelect={() => onExport([meeting.id])}>
             <Download />
             {t('home.exportEllipsis')}
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem variant="danger" onSelect={onDelete}>
+          <DropdownMenuItem variant="danger" onSelect={() => onDelete([meeting.id])}>
             <Trash2 />
             {t('home.deleteEllipsis')}
           </DropdownMenuItem>
@@ -642,4 +652,4 @@ function LibraryRow({
       </DropdownMenu>
     </li>
   );
-}
+});

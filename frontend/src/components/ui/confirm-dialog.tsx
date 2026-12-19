@@ -21,6 +21,8 @@ export interface ConfirmDialogProps {
   description?: React.ReactNode
   confirmLabel?: string
   cancelLabel?: string
+  initialFocus?: "confirm" | "cancel"
+  onCloseAutoFocus?: React.ComponentProps<typeof DialogContent>["onCloseAutoFocus"]
   /** `danger` for destructive actions (delete, remove). */
   variant?: "default" | "danger"
   onConfirm: () => void | Promise<void>
@@ -34,12 +36,12 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   cancelLabel,
+  initialFocus = "confirm",
+  onCloseAutoFocus,
   variant = "default",
   onConfirm,
 }: ConfirmDialogProps) {
   const { t } = useI18n()
-  const confirmText = confirmLabel ?? t('ui.confirm')
-  const cancelText = cancelLabel ?? t('ui.cancel')
   const [working, setWorking] = React.useState(false)
 
   const confirm = async () => {
@@ -54,7 +56,7 @@ export function ConfirmDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !working && onOpenChange(next)}>
-      <DialogContent className="max-w-md" showCloseButton={false}>
+      <DialogContent className="max-w-md" showCloseButton={false} onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader className="pr-0">
           <div className="flex items-start gap-3">
             {variant === "danger" && (
@@ -70,10 +72,16 @@ export function ConfirmDialog({
         </DialogHeader>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={working}>
-            {cancelText}
+            {cancelLabel ?? t('ui.cancel')}
           </Button>
-          <Button variant={variant === "danger" ? "danger" : "primary"} onClick={confirm} loading={working} autoFocus>
-            {confirmText}
+          {/* For cancel, let Radix focus the first action after it pauses the parent focus trap. */}
+          <Button
+            variant={variant === "danger" ? "danger" : "primary"}
+            onClick={confirm}
+            loading={working}
+            autoFocus={initialFocus === "confirm"}
+          >
+            {confirmLabel ?? t('ui.confirm')}
           </Button>
         </DialogFooter>
       </DialogContent>

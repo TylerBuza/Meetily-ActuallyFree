@@ -18,8 +18,7 @@ interface MeetingDetectionSettings {
 }
 
 /**
- * Meeting Detection settings panel. Watches running processes for meeting apps
- * (Zoom / Teams / Slack / Webex / Discord / …) and prompts to start recording.
+ * Meeting Detection settings panel. Native detection owns the platform signal.
  * Fully on-device. Persisted install-locally via Rust.
  */
 export function MeetingDetectionSettings() {
@@ -75,8 +74,9 @@ export function MeetingDetectionSettings() {
               Meeting Detection
             </h3>
             <p className="text-sm text-af-text-2">
-              Watch for meeting apps (Zoom, Teams, Slack, Webex, Discord…) and prompt you to start
-              recording when one starts. Runs entirely on-device — no network, no telemetry.
+              On Windows, get a recording prompt when a watched app uses your microphone.
+              For camera-only calls, start recording manually.
+              On macOS and Linux, get a prompt when a watched app is open. All checks run on your device.
             </p>
           </div>
           <Switch checked={md.enabled} onCheckedChange={(v) => saveMd({ ...md, enabled: v })} />
@@ -128,6 +128,10 @@ export function MeetingDetectionSettings() {
               <p className="text-xs text-af-text-3 mt-1">
                 Watched apps: {md.meeting_apps.join(', ')}
               </p>
+              <p className="text-xs text-af-text-3 mt-1">
+                Windows also checks for a meeting window in a browser using the microphone.
+                To ignore browser meetings, enter chrome.exe, msedge.exe, firefox.exe.
+              </p>
             </div>
           </div>
         )}
@@ -143,8 +147,9 @@ export function MeetingDetectionSettings() {
             <Badge variant="accent" size="xs">Labs</Badge>
           </h3>
           <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">
-            Instead of prompting, record a detected call once it uses your microphone or camera, and stop and save when it
-            ends. Recordings you start yourself are never stopped.
+            On Windows, record detected calls and save after audio activity ends.
+            A microphone test or another browser tab can trigger recording.
+            You control when manually started recordings stop.
           </p>
         </div>
         <Switch

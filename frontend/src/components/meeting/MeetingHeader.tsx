@@ -40,7 +40,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { GroupPicker } from '@/components/groups/GroupBits';
 import { RetranscribeDialog } from '@/components/MeetingDetails/RetranscribeDialog';
 import { useConfig } from '@/contexts/ConfigContext';
-import { formatDuration, parseDate } from '@/lib/dates';
+import { formatDuration, formatTime, formatWeekdayDate, parseDate } from '@/lib/dates';
 import { timeRange } from '@/lib/meeting-titles';
 import { deleteMeetings } from '@/lib/meeting-actions';
 import { useUserName } from '@/hooks/useUserName';
@@ -104,7 +104,7 @@ export function MeetingHeader({
   const start = parseDate(createdAt);
   const end = start && durationSeconds ? new Date(start.getTime() + durationSeconds * 1000) : null;
   const when = start
-    ? `${start.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: start.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' })} · ${end ? timeRange(start, end) : start.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`
+    ? `${formatWeekdayDate(start, start.getFullYear() !== new Date().getFullYear())} · ${end ? timeRange(start, end) : formatTime(start)}`
     : null;
 
   const identify = useCallback(async () => {

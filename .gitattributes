@@ -11,3 +11,5 @@ frontend/src-tauri/migrations/20260926010000_add_groups.sql text eol=lf
 frontend/src-tauri/migrations/20260928000000_unified_workspace.sql text eol=lf
 frontend/src-tauri/migrations/20260928010000_reset_placeholder_titles.sql text eol=lf
 frontend/src-tauri/migrations/20261214000000_summary_requests.sql text eol=lf
+frontend/src-tauri/migrations/20261219173000_auto_export.sql text eol=lf
+frontend/src-tauri/migrations/20261219183130_auto_export_publication.sql text eol=lf

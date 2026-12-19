@@ -159,12 +159,6 @@ jobs:
           done
           pnpm exec tauri build --target "$TARGET" --bundles dmg
 
-      - name: Test native capture, permissions, and transcription regressions
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --release -p meetily --lib --target "$TARGET" -- --test-threads=1
-
       - name: Verify Apple Silicon bundle
         id: artifact
         shell: bash
@@ -248,7 +242,14 @@ jobs:
             assert_macos_compatible "$sidecar"
           done
 
-          "$APP_PATH/Contents/MacOS/ffmpeg" -version
+          # Tauri removes the staging app after bundling. Cargo tests run outside
+          # the bundle, so expose the read-only DMG's FFmpeg only for this suite.
+          (
+            export PATH="$APP_PATH/Contents/MacOS:$PATH"
+            test "$(command -v ffmpeg)" = "$APP_PATH/Contents/MacOS/ffmpeg"
+            ffmpeg -version
+            cargo test --release -p meetily --lib --target "$TARGET" -- --test-threads=1
+          )
           FFMPEG_TEST="$RUNNER_TEMP/ffmpeg-smoke.m4a"
           "$APP_PATH/Contents/MacOS/ffmpeg" \
             -f lavfi -i "anullsrc=r=48000:cl=mono" \

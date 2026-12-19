@@ -101,7 +101,7 @@ test('About discloses cloud use and switches language during a single user-initi
   change('zh-CN')
   expect(button('检查中...').props.disabled).toBe(true)
   expect(text()).toContain('如果选择云服务商，处理请求所需的内容会发送给该服务商')
-  expect(text()).toContain('你授权的助手客户端也可以接收会议内容')
+  expect(text()).toContain('即使使用本地模型，你授权的助手客户端也可以将获准访问的会议内容发送给其他服务')
   expect(root.findByType('img').props.alt).toBe('Meetily 标志')
   await act(async () => finish({ available: false, currentVersion: 'test-1' }))
   expect(success.mock.calls).toEqual([['你已是最新版本']])

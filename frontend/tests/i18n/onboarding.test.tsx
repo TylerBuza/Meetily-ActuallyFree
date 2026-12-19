@@ -87,7 +87,8 @@ afterEach(async () => {
 test('a first launch offers Chinese before the update choice and keeps the chosen boolean', async () => {
   await mount(1)
   expect(text()).toContain('Welcome to Meetily')
-  expect(text()).toContain('assistant clients you approve')
+  expect(text()).toContain('Cloud providers are optional.')
+  expect(text()).toContain('Even with local models, assistants can send approved content to other services.')
   choose('zh-CN')
   expect(text()).toContain('欢迎使用 Meetily')
   expect(text()).toContain('云服务商')

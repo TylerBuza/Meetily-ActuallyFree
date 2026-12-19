@@ -9,16 +9,13 @@
  * Rust records titles starting with DEFAULT_PREFIX as automatic (see
  * is_default_meeting_title). Summaries never rename a meeting; only the user does.
  */
+import { formatMonthDay, formatTime, formatWeekdayDate } from './dates.ts';
 
 export const DEFAULT_PREFIX = 'Meeting · ';
 
-const dayLabel = (date: Date) =>
-  date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-const shortDay = (date: Date) => date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 // Newer ICU puts a narrow no-break space before AM/PM; titles are typed and
 // searched, so keep a plain space.
-const timeLabel = (date: Date) =>
-  date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }).replace(/\u202f/g, ' ');
+const timeLabel = (date: Date) => formatTime(date).replace(/\u202f/g, ' ');
 
 /** "2:30–3:15 PM", or "11:30 AM–12:15 PM" when the meridiem changes. */
 export function timeRange(start: Date, end: Date): string {
@@ -33,19 +30,19 @@ export function timeRange(start: Date, end: Date): string {
 }
 
 export function defaultMeetingTitle(start: Date): string {
-  return `${DEFAULT_PREFIX}${dayLabel(start)} · ${timeLabel(start)}`;
+  return `${DEFAULT_PREFIX}${formatWeekdayDate(start)} · ${timeLabel(start)}`;
 }
 
 /** Adds the end of the time slot to an untouched default title. */
 export function finalizeDefaultTitle(title: string, start: Date, end: Date): string {
   if (title !== defaultMeetingTitle(start)) return title;
   if (end.getTime() - start.getTime() < 60_000) return title;
-  return `${DEFAULT_PREFIX}${dayLabel(start)} · ${timeRange(start, end)}`;
+  return `${DEFAULT_PREFIX}${formatWeekdayDate(start)} · ${timeRange(start, end)}`;
 }
 
 /** "Weekly Standup — Sep 28"; adds the time if that name is already taken. */
 export function groupMeetingTitle(groupName: string, start: Date, existingTitles: string[] = []): string {
-  const base = `${groupName.trim()} — ${shortDay(start)}`;
+  const base = `${groupName.trim()} — ${formatMonthDay(start)}`;
   return existingTitles.includes(base) ? `${base}, ${timeLabel(start)}` : base;
 }
 

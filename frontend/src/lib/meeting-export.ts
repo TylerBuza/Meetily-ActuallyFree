@@ -8,7 +8,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { MessageKey } from '@/i18n';
 import { tNow } from '@/i18n/translate';
 import { exportSummaryAs, type ExportFormat } from '@/lib/exportSummary';
-import { blocksForExport, readExportTranscripts, summaryForExport } from '@/lib/meeting-export-content';
+import { blocksForExport, readExportTranscripts, summaryForExport, validateExportTurns, type ExportTurn } from '@/lib/meeting-export-content';
 import type { SummarySnapshot } from '@/lib/summary-watch';
 import { getMeetingNotes, listActionItems } from '@/lib/workspace-api';
 import { displayTitle } from '@/lib/meeting-titles';
@@ -29,7 +29,7 @@ export interface ExportableMeeting {
   id: string;
   title: string;
   created_at?: string;
-  duration_seconds?: number;
+  duration_seconds?: number | null;
   groupName?: string | null;
 }
 
@@ -46,6 +46,14 @@ function clock(seconds: number): string {
 /** Pushes headings down so they sit under the meeting's own sections. */
 function demoteHeadings(markdown: string, levels: number): string {
   return markdown.replace(/^(#{1,6})(\s)/gm, (_, hashes: string, space: string) => `${'#'.repeat(Math.min(6, hashes.length + levels))}${space}`);
+}
+
+function transcriptBody(rows: ExportTurn[]): string {
+  return rows.map((row) => {
+    const time = row.audio_start_time != null ? `[${clock(row.audio_start_time)}] ` : '';
+    const speaker = row.speaker?.trim() ? `**${row.speaker.trim()}:** ` : '';
+    return `${time}${speaker}${row.text.trim()}`;
+  }).join('\n\n');
 }
 
 async function readSection(meetingId: string, part: ExportPart): Promise<string> {
@@ -85,38 +93,52 @@ async function readSection(meetingId: string, part: ExportPart): Promise<string>
       }
       return demoteHeadings(summaryForExport(snapshot.data), 2);
     }
-    case 'transcript': {
-      const rows = await readExportTranscripts(meetingId);
-      return rows.map((row) => {
-        const time = row.audio_start_time != null ? `[${clock(row.audio_start_time)}] ` : '';
-        const speaker = row.speaker?.trim() ? `**${row.speaker.trim()}:** ` : '';
-        return `${time}${speaker}${row.text.trim()}`;
-      }).join('\n\n');
-    }
+    case 'transcript': return transcriptBody(await readExportTranscripts(meetingId));
   }
 }
 
-export async function meetingMarkdown(meeting: ExportableMeeting, parts: Set<ExportPart>): Promise<string> {
+function formatMeeting(
+  meeting: ExportableMeeting,
+  bodies: Partial<Record<ExportPart, string>>,
+  when: (start: Date) => string = formatWhen,
+): string {
   const start = parseDate(meeting.created_at);
-  const meta = [start ? formatWhen(start) : null, formatDuration(meeting.duration_seconds) || null, meeting.groupName || null]
+  const meta = [start ? when(start) : null, formatDuration(meeting.duration_seconds) || null, meeting.groupName || null]
     .filter(Boolean)
     .join(' · ');
   const title = displayTitle(meeting.title, meeting.created_at);
   const sections: string[] = [`# ${title}`];
   if (meta) sections.push(`_${meta}_`);
+  for (const { id, label } of EXPORT_PARTS) {
+    if (bodies[id]) sections.push(`## ${label}\n\n${bodies[id]}`);
+  }
+  return sections.join('\n\n');
+}
 
+/** Automatic export already has all selected fields from one SQLite snapshot. */
+export function savedMeetingMarkdown(meeting: ExportableMeeting, summary: unknown, transcripts: ExportTurn[]): string {
+  validateExportTurns(transcripts);
+  // A continuously refreshed file needs a date that stays true tomorrow.
+  return formatMeeting(meeting, {
+    summary: demoteHeadings(summaryForExport(summary), 2),
+    transcript: transcriptBody(transcripts),
+  }, start => start.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
+}
+
+export async function meetingMarkdown(meeting: ExportableMeeting, parts: Set<ExportPart>): Promise<string> {
+  const bodies: Partial<Record<ExportPart, string>> = {};
   // The batch has one destination. A failed read must stop it before the
   // picker opens, even if earlier meetings were prepared successfully.
-  for (const { id, label, labelKey } of EXPORT_PARTS) {
+  for (const { id, labelKey } of EXPORT_PARTS) {
     if (!parts.has(id)) continue;
     try {
-      const body = await readSection(meeting.id, id);
-      if (body) sections.push(`## ${label}\n\n${body}`);
+      bodies[id] = await readSection(meeting.id, id);
     } catch (cause) {
+      const title = displayTitle(meeting.title, meeting.created_at);
       throw new Error(tNow('home.exportReadFailed', { section: tNow(labelKey), title }), { cause });
     }
   }
-  return sections.join('\n\n');
+  return formatMeeting(meeting, bodies);
 }
 
 /**

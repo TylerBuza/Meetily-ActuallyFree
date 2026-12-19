@@ -1,7 +1,8 @@
-import { DEFAULT_LOCALE, isLocale, type Locale } from './locales'
-import { en, type MessageKey } from './messages/en'
-import { zhCN } from './messages/zh-CN'
-import { flattenMessages, type TranslateValues } from './types'
+// The title and calendar helpers are also loaded directly by node --test.
+import { DEFAULT_LOCALE, isLocale, type Locale } from './locales.ts'
+import { en, type MessageKey } from './messages/en/index.ts'
+import { zhCN } from './messages/zh-CN/index.ts'
+import { flattenMessages, type TranslateValues } from './types.ts'
 
 /** Flattened `{ "namespace.key": "text" }` dictionaries, built once at import. */
 export const MESSAGES: Record<Locale, Record<string, string>> = {

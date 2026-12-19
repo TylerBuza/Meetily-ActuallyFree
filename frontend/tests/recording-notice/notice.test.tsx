@@ -28,6 +28,7 @@ const acknowledged = mock(() => {});
 let root: ReactTestRenderer;
 const boot = async () => {
   cached = disk;
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { setTimeout, clearTimeout } });
   await act(async () => { root = create(<RecordingNotice onAcknowledged={acknowledged} />); });
 };
 const acknowledgeButton = () => root.root.findAllByType('button').find(node => node.props['aria-label'])!;

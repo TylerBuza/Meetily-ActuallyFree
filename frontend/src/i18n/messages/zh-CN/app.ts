@@ -5,6 +5,7 @@ const app: Messages['app'] = {
   checkingSetup: '正在检查初始设置…',
   startupSlow: '检查初始设置的时间比预期更长。',
   startupError: '无法检查初始设置状态，请重试。',
+  audioSettingsUnavailable: '音频设置不可用。请重试以启用录制和会议检测。',
   liveSpeakerLabelingUnavailable: '实时说话人标注不可用',
   completeSetupFirst: '请先完成初始设置',
   completeSetupFirstTray: '你需要先完成初始设置，然后才能开始录制。',

@@ -296,16 +296,7 @@ pub(super) async fn summary_snapshot(
 
             // A failed or cancelled generation can still have a saved result.
             let data = if for_export {
-                // Older pending jobs could have a stripped result alongside
-                // the original backup. Don't export a version recovery would replace.
-                let pending = matches!(status.as_str(), "pending" | "processing" | "summarizing");
-                if process.result_backup.is_some()
-                    && (process.result.is_none()
-                        || (pending && process.result != process.result_backup))
-                {
-                    return Err("Saved summary is awaiting recovery.".into());
-                }
-                process.result.map(parse_export_summary).transpose()?
+                saved_export_summary(&status, process.result, process.result_backup)?
             } else if let Some(result_str) = process.result {
                 match serde_json::from_str::<serde_json::Value>(&result_str) {
                     Ok(parsed) => Some(parsed),
@@ -360,6 +351,21 @@ pub(super) async fn summary_snapshot(
             Err(format!("Failed to retrieve summary: {}", e))
         }
     }
+}
+
+/// Manual and automatic export share the read-only recovery and decode rules.
+pub(crate) fn saved_export_summary(
+    status: &str,
+    result: Option<String>,
+    backup: Option<String>,
+) -> Result<Option<serde_json::Value>, String> {
+    // Older pending jobs could have a stripped result alongside the original
+    // backup. Don't export a version recovery would replace.
+    let pending = matches!(status, "pending" | "processing" | "summarizing");
+    if backup.is_some() && (result.is_none() || (pending && result != backup)) {
+        return Err("Saved summary is awaiting recovery.".into());
+    }
+    result.map(parse_export_summary).transpose()
 }
 
 fn parse_export_summary(raw: String) -> Result<serde_json::Value, String> {
@@ -425,8 +431,12 @@ pub async fn api_process_transcript<R: Runtime>(
 
     let pool = state.db_manager.pool().clone();
     let final_prompt = custom_prompt.unwrap_or_else(|| "".to_string());
-    let final_template_id = template_id.unwrap_or_else(|| "daily_standup".to_string());
     let run = SummaryRun::start(&pool, &m_id, &LLMProvider::from_str(&model)?).await?;
+    // Hold the reservation during disk access, but leave prior content alone if
+    // resolution fails. Automatic starts can arrive before the picker has loaded.
+    let template =
+        super::templates::with_catalog(move |catalog| catalog.resolve(template_id.as_deref()))
+            .await?;
     let process_id = run.id.clone();
 
     // Normalise empty / whitespace-only to None so "" and null behave identically
@@ -465,7 +475,7 @@ pub async fn api_process_transcript<R: Runtime>(
             model,
             model_name,
             final_prompt,
-            final_template_id,
+            template,
             summary_language,
         )
         .await;

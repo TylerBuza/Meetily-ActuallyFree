@@ -1828,6 +1828,10 @@ impl Default for AudioPipelineManager {
 mod hardware_qualification;
 
 #[cfg(test)]
+#[path = "track_drift_tests.rs"]
+mod track_drift_tests;
+
+#[cfg(test)]
 mod ring_buffer_tests {
     use super::*;
     use crate::audio::devices::DeviceType as AudioDeviceType;

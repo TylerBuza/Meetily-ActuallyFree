@@ -183,7 +183,7 @@ const models: Messages['models'] = {
   network: '网络',
   localFirstNoTelemetry: '本地优先 · 无遥测',
   networkNoteDefault:
-    '本地模型在此设备上运行。你选择的云服务商和你授权的助手客户端可以接收会议内容。',
+    '你选择的云服务商会收到音频或文本。即使使用本地模型，你授权的助手客户端也可以将获准访问的内容发送给其他服务。',
   refresh: '刷新',
   unloadStt: '卸载 STT',
   freeAllMemory: '释放全部内存',

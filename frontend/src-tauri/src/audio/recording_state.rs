@@ -520,7 +520,12 @@ impl RecordingState {
     }
 
     pub fn get_active_recording_duration(&self) -> Option<f64> {
-        self.clock.lock().unwrap().active(Instant::now()).map(|d| d.as_secs_f64())
+        self.active_elapsed().map(|d| d.as_secs_f64())
+    }
+
+    /// Keep callback clock arithmetic in Duration until the block-end conversion.
+    pub(super) fn active_elapsed(&self) -> Option<Duration> {
+        self.clock.lock().unwrap().active(Instant::now())
     }
 
     pub fn get_total_pause_duration(&self) -> f64 {

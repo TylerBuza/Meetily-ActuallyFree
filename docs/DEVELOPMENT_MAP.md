@@ -31,6 +31,11 @@ and a model's anonymous speaker channels are also different concepts.
 
 ## 2. Recording data flow
 
+For meeting prompts and opt-in automatic Start/Stop, see
+[Windows meeting detection](WINDOWS_MEETING_DETECTION.md). It covers #76,
+WASAPI session ownership, the WebView readiness handshake, process-only prompts
+on macOS/Linux, and the limits of inferring a call from audio activity.
+
 See the [November issues, PRs and upstream release review](OPEN_REPORTS_AND_UPSTREAM_2026_11.md)
 for the per-app scope check, capture resampler/queue timing fixes, local drift
 measurement tool, revised Parakeet sources, and hardware qualification limits.
@@ -44,6 +49,11 @@ Windows CPAL mic/system blocks and macOS CPAL mic blocks use bounded workers, wi
 capture timestamps, queued mute state, and stop/drain ordering owned by
 `audio/stream.rs`, `audio/pipeline.rs`, and `audio/recording_manager.rs`.
 CPAL capture age is converted to block-end recording seconds before processing.
+On Windows, each CPAL stream uses WASAPI intervals to bound the callback's
+active recording time. See [Windows track timing and issue #73](WINDOWS_TRACK_TIMING.md)
+for the 20-minute saved-track comparison, 1,209-second replay and
+[opt-in offline counterexamples](WINDOWS_TRACK_TIMING.md#opt-in-offline-counterexamples)
+showing why lag alone cannot distinguish callback delay, upstream loss and clock error.
 The shared mixer uses its full 400 ms missing-source allowance and drains input
 before enforcing further waiting; it no longer pops queued samples off the front.
 Per-instance local logs count inserted silence and discarded late samples.
@@ -115,6 +125,9 @@ Export access remain in `components/meeting/MeetingHeader.tsx` and
 `MeetingDocument.tsx`. Narrow-content browser checks are still required.
 For **Your notes** in a saved meeting, see [meeting notes](MEETING_NOTES.md)
 for edit ownership, write ordering, navigation, and retry behavior.
+For date formatting, list filtering, virtualized rows, live text and scroll
+behavior, and deep links into paginated transcripts, see
+[library and transcript rendering](TRANSCRIPT_RENDERING.md).
 
 ```text
 recording_commands.rs: start command
@@ -152,6 +165,7 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 | `diarization/nemotron.rs` | Validates the pinned model and adapts the attributed Sortformer API to Meetily. Live configuration must not change offline defaults. |
 | `diarization/sortformer/` | Attributed model implementation, including speaker cache, feed/flush, streaming profiles, and ORT session construction. Preserve license/attribution. |
 | `audio/recording_saver.rs`, `audio/incremental_saver.rs` | Persistent transcript/source hints and recording tracks. A displayed rename alone does not update every save path. |
+| `audio/import.rs`, `audio/recording_preferences.rs` | [Import destination](IMPORT_RECORDINGS_FOLDER.md): saved folder lookup, source copy, and errors before transcription. |
 | `frontend/src/contexts/TranscriptContext.tsx` | Frontend transcript events, ordering/buffering, local recovery, and live state. |
 
 ### Time and identity invariants
@@ -213,6 +227,8 @@ source labels rather than guessing a speaker or switching engines.
 Summary request timeouts, cancellation and restart recovery, generated-title
 ownership and completion refresh are documented in
 [SUMMARY_GENERATED_TITLES.md](SUMMARY_GENERATED_TITLES.md).
+For Settings → Summaries, the meeting picker, and native template selection
+before an automatic or manual run, see [SUMMARY_TEMPLATES.md](SUMMARY_TEMPLATES.md).
 
 `diarization/mod.rs` owns persisted engine settings and offline command dispatch.
 Nemotron is Auto-detect only; manual counts belong to Pyannote. Rerunning speaker
@@ -311,6 +327,11 @@ do not initialize real models or qualify hardware or a reported freeze.
   See [meeting export integrity](MEETING_EXPORT.md) for the combined-document
   read checks in `meeting-export.ts` and shared transcript and summary handling
   in `meeting-export-content.ts`.
+- [Automatic export (#72)](AUTOMATIC_EXPORT.md) is opt-in under Settings →
+  General. SQLite triggers enqueue committed meeting changes. `src-tauri/src/auto_export/`
+  owns folder approval, snapshots, retries and publication; `AutoExportWorker`
+  runs the shared document renderers in a Web Worker. Keep retranscription and
+  attribution updates on the managed database pool so they wake the exporter.
 - Vocabulary IPC names are now model-neutral (`api_get_vocabulary`,
   `api_save_global_vocabulary`, `api_save_meeting_vocabulary`). Existing vocabulary
   database tables remain. `parakeet_engine/model.rs` owns glossary token boosts and
@@ -493,6 +514,13 @@ exit while crash reporting is deliberately suspended remains undetected.
 
 ### Home meeting library
 
+`database/repositories/{person,transcript}.rs` use transcript `rowid` as the
+last tie-breaker before global search limits, per-meeting snippet selection,
+and mapped person excerpts and context. Existing time priorities, person
+links and final ranking still apply. Native `search_ties_` tests cover equal
+and missing times with and without a meeting index and `ANALYZE`. Row order
+applies to the saved turns; retranscription can replace them.
+
 `components/Sidebar/index.tsx` renders the text-only **Meetily · Actually Free**
 wordmark, with the original blue/soft-blue colors on one line. It opens About;
 the adjacent collapse control remains separate. The 16px wordmark was visually
@@ -527,6 +555,22 @@ auto-start flag for the recording hook. Topic extraction remains heuristic and
 depends on a recognizable Key Topics heading or legacy section. Verification
 covers frontend/native builds and the Windows installer payload; a local installer
 is not a published release.
+
+### Local meeting access over MCP
+
+See [LOCAL_MEETING_MCP.md](LOCAL_MEETING_MCP.md) for setup, field permissions,
+trust assumptions, protocol limits and qualification. Settings → Assistant
+access uses `MeetingAccessSettings.tsx` and the main-window commands in
+`frontend/src-tauri/src/mcp_access.rs`. `mcp_access_review` returns an
+opaque revision of the chosen fields and selected transcript identities;
+approval rechecks it. Only the desktop issues or revokes the time-limited
+permission. `frontend/src-tauri/src/main.rs` dispatches
+`--mcp-stdio` before desktop initialization; the `meetily-mcp` crate owns
+the read-only projections, per-request checks and stdio lifecycle. Keep
+the normal startup, migration, global summary search and model paths out
+of the client process. Tests: `cargo test -p meetily-mcp`, its opt-in
+`official_sdk_stdio` test, native `mcp_access::tests` and isolated
+`frontend/tests/settings/{meeting-access,sharing-copy}.test.tsx` groups.
 
 ### Speaker colors in transcripts
 

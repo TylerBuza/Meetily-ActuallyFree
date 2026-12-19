@@ -38,11 +38,40 @@ OS loopback, installed WebView, model inference or real speech.
 
 ### Launch ownership and readiness
 
+`app/layout.tsx` uses `useRecordingStartup` to wait for setup status and,
+when setup is complete, the pending crash report **before** mounting app
+providers. Finishing onboarding leaves these checks to the reloaded page.
+A rejected diagnostic read lets startup continue; an actual report requires
+the dialog to finish. A slow check offers Retry after eight seconds. The
+current reply remains valid until retry or teardown. Failed setup never
+implies completion.
+
+After that check the shell reads saved devices and `RecordingNotice` reads
+the acknowledgement. A failed notice read or an eight-second wait shows
+the notice for explicit acknowledgement. A failed or incomplete device read
+offers Retry immediately; a slow one offers it after eight seconds. Start
+stays disabled in both cases. A successful read may specify two explicit
+nulls (system defaults). `ConfigProvider` applies that snapshot on the same
+render that enables Start; newer in-memory choices override it per lane,
+including an explicit default or a recovered live switch. The notice is a
+reminder to obtain consent; it cannot obtain participants' consent.
+
+The shell passes two permissions to `RecordingStateProvider`. After setup,
+crash handling and notice acknowledgement, `recoveryAllowed` lets an idle
+recorder [recover interrupted transcripts](RECORDING_CHECKPOINT_RECOVERY.md#recovery-dialog)
+while audio settings are pending or unavailable. `startAllowed` additionally
+requires the device snapshot. It gates `canStart`, `claimStart`, the tray
+listener and [meeting detection](WINDOWS_MEETING_DETECTION.md). Restoring a
+live native recording and manually stopping it work independently of both
+permissions. `meeting-startup.test.tsx` exercises the ordering and recovery
+dialog; `recording-start.test.tsx` covers preflight and the Stop/save handoff.
+
 At `f9006f6`, the native **Start Recording** menu item reloaded `/`, discarding
 idle mutes even on the recorder. The item is now start-only. `tray.rs` focuses
 the main window and emits `request-recording-start`. `TrayRecordingStart`
-listens after setup and notice acknowledgement, then checks for a pending
-click. Both paths use the single-use `take_tray_recording_start` command.
+listens once startup, device settings and acknowledgement are ready, then
+checks for a pending click. Both paths use the single-use
+`take_tray_recording_start` command.
 Native requests expire after 60 seconds. Stop has its own menu action.
 
 `lib/recording-launch.ts` keeps one request in the current main WebView for

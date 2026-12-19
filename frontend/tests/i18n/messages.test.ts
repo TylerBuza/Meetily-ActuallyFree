@@ -68,14 +68,19 @@ test('translate resolves the active locale and falls back to English, then to th
   expect(translate('en', 'no.such.message' as MessageKey)).toBe('no.such.message')
 })
 
-test('privacy notices cover both chosen cloud providers and approved assistant clients', () => {
-  for (const key of [
-    'onboarding.welcomeFeaturePrivacy', 'shell.privacyFirstBody', 'labs.aboutPrivateDescription', 'models.networkNoteDefault',
+test('privacy notices cover cloud processing and forwarding by approved assistants even with local models', () => {
+  for (const keys of [
+    ['onboarding.welcomeDescription', 'onboarding.welcomeFeaturePrivacy'],
+    ['shell.privacyFirstBody'], ['labs.aboutParagraph'], ['models.networkNoteDefault'],
   ] as const) {
-    expect(translate('en', key)).toMatch(/cloud provider/i)
-    expect(translate('en', key)).toMatch(/assistant clients you approve/i)
-    expect(translate('zh-CN', key)).toContain('云服务商')
-    expect(translate('zh-CN', key)).toContain('你授权的助手客户端')
+    const en = keys.map(key => translate('en', key)).join(' ')
+    const zh = keys.map(key => translate('zh-CN', key)).join('')
+    expect(en).toMatch(/cloud provider/i)
+    expect(en).toMatch(/even with local models/i)
+    expect(en).toMatch(/assistant(s| clients you approve) can send .* to other services/i)
+    expect(zh).toContain('云服务商')
+    expect(zh).toContain('即使使用本地模型，你授权的助手客户端也可以将获准访问的')
+    expect(zh).toContain('发送给其他服务')
   }
   for (const key of [
     'onboarding.welcomeDescription', 'labs.aboutParagraph', 'summaries.summaryModelDescription', 'models.networkNoteDefault',

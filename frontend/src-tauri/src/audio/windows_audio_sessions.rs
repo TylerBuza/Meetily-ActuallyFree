@@ -9,12 +9,14 @@ use std::time::Duration;
 use sysinfo::{Pid, System};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio_util::sync::CancellationToken;
-use windows::core::Interface;
+use windows::core::{Interface, HRESULT};
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eRender, AudioSessionState, AudioSessionStateActive, EDataFlow, IAudioSessionControl,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, StructuredStorage, CLSCTX_ALL,
@@ -191,19 +193,99 @@ fn is_zoom_process_name(name: &str) -> bool {
         .any(|part| part == "zoom")
 }
 
-unsafe fn enumerate_audible_zoom_sessions(system: &System) -> Result<Vec<ZoomRoute>> {
-    let initialization = CoInitializeEx(None, COINIT_MULTITHREADED);
-    initialization
+struct ComGuard;
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+unsafe fn init_com() -> Result<ComGuard> {
+    // Both S_OK and S_FALSE require a matching CoUninitialize on this thread.
+    CoInitializeEx(None, COINIT_MULTITHREADED)
         .ok()
         .map_err(|error| anyhow!("Failed to initialize COM: {error}"))?;
-    struct ComGuard;
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-    let _guard = ComGuard;
+    Ok(ComGuard)
+}
 
+#[derive(Default)]
+pub(crate) struct SessionOwners {
+    pub pids: HashSet<u32>,
+    /// A positive match remains useful, but a partial scan cannot prove absence.
+    pub incomplete: bool,
+}
+
+fn active_application_pid(
+    state: AudioSessionState,
+    system_sounds: impl FnOnce() -> HRESULT,
+    process_id: impl FnOnce() -> (HRESULT, u32),
+) -> windows::core::Result<Option<u32>> {
+    if state != AudioSessionStateActive {
+        return Ok(None);
+    }
+    let system = system_sounds();
+    system.ok()?;
+    if system != S_FALSE {
+        return Ok(None);
+    }
+    let (status, pid) = process_id();
+    status.ok()?;
+    // AUDCLNT_S_NO_SINGLE_PROCESS is also a success, but the returned PID is
+    // just the creator of a shared session. Only S_OK identifies the owner.
+    Ok((status == S_OK && pid != 0).then_some(pid))
+}
+
+unsafe fn active_owner(session: IAudioSessionControl) -> windows::core::Result<Option<u32>> {
+    let control = session.cast::<IAudioSessionControl2>()?;
+    active_application_pid(
+        control.GetState()?,
+        || control.IsSystemSoundsSession(),
+        || {
+            // windows 0.54's GetProcessId wrapper discards the success HRESULT.
+            let mut pid = 0;
+            let status =
+                (Interface::vtable(&control).GetProcessId)(Interface::as_raw(&control), &mut pid);
+            (status, pid)
+        },
+    )
+}
+
+/// Snapshot session metadata on the calling blocking thread; no capture client,
+/// audio samples, device names or peak meters are needed for detection.
+pub(crate) fn active_session_pids(flow: EDataFlow) -> Result<SessionOwners> {
+    unsafe {
+        let _guard = init_com()?;
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let devices = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let mut owners = SessionOwners::default();
+        for i in 0..devices.GetCount()? {
+            // An exclusive or disappearing endpoint must not hide other devices.
+            let sessions = devices
+                .Item(i)
+                .and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+                .and_then(|m| m.GetSessionEnumerator())
+                .and_then(|s| s.GetCount().map(|n| (s, n)));
+            let Ok((sessions, n)) = sessions else {
+                owners.incomplete = true;
+                continue;
+            };
+            for j in 0..n {
+                match sessions.GetSession(j).and_then(|s| active_owner(s)) {
+                    Ok(Some(pid)) => {
+                        owners.pids.insert(pid);
+                    }
+                    Ok(None) => {}
+                    Err(_) => owners.incomplete = true,
+                }
+            }
+        }
+        Ok(owners)
+    }
+}
+
+unsafe fn enumerate_audible_zoom_sessions(system: &System) -> Result<Vec<ZoomRoute>> {
+    let _guard = init_com()?;
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
     let mut routes = Vec::new();
@@ -295,6 +377,36 @@ unsafe fn device_friendly_name(device: &IMMDevice) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_detection_requires_single_owner_success() {
+        use windows::Win32::Foundation::E_FAIL;
+        let pid = |status, value| {
+            active_application_pid(AudioSessionStateActive, || S_FALSE, || (status, value))
+        };
+        assert_eq!(pid(S_OK, 42).unwrap(), Some(42));
+        assert_eq!(pid(S_OK, 0).unwrap(), None);
+        assert_eq!(pid(S_FALSE, 42).unwrap(), None);
+        // AUDCLNT_S_NO_SINGLE_PROCESS = AUDCLNT_SUCCESS(0x00d).
+        assert_eq!(pid(HRESULT(0x0889000d), 42).unwrap(), None);
+        assert!(pid(E_FAIL, 42).is_err());
+    }
+
+    #[test]
+    fn meeting_detection_skips_idle_expired_and_system_sessions() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Media::Audio::{AudioSessionStateExpired, AudioSessionStateInactive};
+        for state in [AudioSessionStateInactive, AudioSessionStateExpired] {
+            assert_eq!(
+                active_application_pid(state, || panic!(), || panic!()).unwrap(),
+                None
+            );
+        }
+        let system =
+            |status| active_application_pid(AudioSessionStateActive, || status, || panic!());
+        assert_eq!(system(S_OK).unwrap(), None);
+        assert!(system(E_FAIL).is_err());
+    }
 
     #[test]
     fn detects_zoom_process_name_tokens() {

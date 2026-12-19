@@ -150,42 +150,52 @@ test('a pending confirmation remains disabled without repeating the action', asy
   expect(closed.mock.calls).toEqual([[false]])
 })
 
-test('template fields retain instructions and save the original format, ID and JSON once', async () => {
-  let finish!: (value: string) => void
-  const save = mock((_id: string, _json: string) => new Promise<string>(resolve => { finish = resolve }))
+test('a Chinese-only template name saves with an opaque ID and unchanged section data once', async () => {
+  let finish!: () => void
+  invoke.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
   const close = mock(() => {})
-  const { root, change, button } = renderLocalized(
-    <TemplateEditorModal open availableTemplates={[]} onClose={close} onSave={save} onDelete={async () => {}} />,
+  const { root, change, button, text } = renderLocalized(
+    <TemplateEditorModal editId={null} opener={{ focus() {} } as HTMLButtonElement} availableTemplates={[]} onClose={close} />,
     'zh-CN',
   )
-  const name = '客户访谈 Project-01'
+  const name = '客户访谈'
   const description = '原文 {name} $&'
   const title = '保留标题'
   const instruction = '逐字保留 “You” 和时间戳。'
-  act(() => {
-    root.findAllByType('input').forEach((node, i) => node.props.onChange({ target: { value: ['访谈', description, title][i] } }))
-    root.findByType('textarea').props.onChange({ target: { value: instruction } })
-    root.findByType('select').props.onChange('table')
-  })
+  const item_format = '| 人员 |\n| --- |'
+  const inputs = root.findAllByType('input')
+  const areas = root.findAllByType('textarea')
+  act(() => inputs[0].props.onChange({ target: { value: name } }))
+  act(() => inputs[1].props.onChange({ target: { value: description } }))
+  act(() => inputs[2].props.onChange({ target: { value: title } }))
+  act(() => root.findByType('select').props.onChange('table'))
+  act(() => areas[1].props.onChange({ target: { value: item_format } }))
   await act(async () => button('保存模板').props.onClick())
-  expect(toast.error.mock.calls.at(-1)?.[0]).toContain('英文字母')
-  expect(save).not.toHaveBeenCalled()
+  expect(text()).toContain('请为每个部分填写标题和写作说明')
+  expect(invoke).not.toHaveBeenCalled()
   expect(escapePrevented(root.findByType('section').props.onEscapeKeyDown, { isComposing: true })).toBe(true)
   expect(close).not.toHaveBeenCalled()
-  act(() => root.findAllByType('input')[0].props.onChange({ target: { value: name } }))
   expect(root.findAllByType('option').map(option => option.children[0])).toEqual(['列表', '段落', '表格', '单行'])
   change('en')
-  expect(root.findByType('textarea').props.value).toBe(instruction)
+  expect(text()).toContain('Give every section a title')
+  act(() => areas[0].props.onChange({ target: { value: instruction } }))
+  change('zh-CN')
+  change('en')
+  expect(areas[0].props.value).toBe(instruction)
   act(() => { void button('Save template').props.onClick() })
   change('zh-CN')
   expect(button('保存模板').props.disabled).toBe(true)
-  expect(save).toHaveBeenCalledTimes(1)
-  const [id, body] = save.mock.calls[0]
-  expect(id).toBe('project_01')
-  expect(JSON.parse(body)).toEqual({ name, description, sections: [{ title, instruction, format: 'table' }] })
-  await act(async () => finish('ok'))
-  expect(toast.success.mock.calls).toEqual([[`模板“${name}”已保存`]])
+  expect(invoke).toHaveBeenCalledTimes(1)
+  const [command, args] = invoke.mock.calls[0]
+  expect(command).toBe('api_save_custom_template')
+  expect(args).toMatchObject({ templateId: expect.stringMatching(/^custom_\d+(-\d+){3}$/), editing: false })
+  expect(JSON.parse((args as { templateJson: string }).templateJson)).toEqual({
+    name, description, sections: [{ title, instruction, format: 'table', item_format }],
+  })
+  await act(async () => finish())
+  expect(toast.success.mock.calls).toEqual([['模板已保存']])
   expect(close).toHaveBeenCalledTimes(1)
+  invoke.mockClear()
 })
 
 test('macOS permission warning preserves the capture limitation and exact settings links', async () => {

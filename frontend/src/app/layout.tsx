@@ -11,9 +11,9 @@ import { X } from 'lucide-react'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
-import { I18nProvider, useI18n } from '@/i18n'
+import { I18nProvider, tNow, useI18n } from '@/i18n'
 import { UiLanguagePicker } from '@/components/settings/UiLanguagePicker'
-import { launchRecording, prepareRecordingLaunch, requestRecordingStop } from '@/lib/recording-launch'
+import { listenForMeetings } from '@/lib/meeting-detection'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { applyAppTheme, getSavedAppTheme, themeInfo, THEME_BOOT_SCRIPT, useAppTheme } from '@/lib/app-theme'
@@ -23,7 +23,7 @@ import { AppTooltipGuard } from '@/components/AppTooltipGuard'
 import { RecordingStateProvider } from '@/contexts/RecordingStateContext'
 import { OllamaDownloadProvider } from '@/contexts/OllamaDownloadContext'
 import { TranscriptProvider } from '@/contexts/TranscriptContext'
-import { ConfigProvider, useConfig } from '@/contexts/ConfigContext'
+import { ConfigProvider } from '@/contexts/ConfigContext'
 import { OnboardingProvider } from '@/contexts/OnboardingContext'
 import { OptionalModelDownloadsProvider } from '@/contexts/OptionalModelDownloadsContext'
 import { DownloadProgressToastProvider } from '@/components/shared/DownloadProgressToast'
@@ -31,9 +31,7 @@ import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
-import { loadLabsPreferences } from '@/lib/labs'
-import { automatedRecording, endAutomatedRecording } from '@/lib/meeting-automation'
-import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
+import { useRecordingStartup } from '@/hooks/useRecordingStartup'
 import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
 import { RouteWarmup } from '@/components/RouteWarmup'
 import { CHROME_BOOT_SCRIPT } from '@/lib/window-chrome'
@@ -41,6 +39,7 @@ import { RecordingPill } from '@/components/recording/RecordingPill'
 import { TrayRecordingStart } from '@/components/recording/TrayRecordingStart'
 import { GroupEditorHost } from '@/components/groups/GroupEditor'
 import { RecordingNotice } from '@/components/RecordingNotice'
+import { AutoExportWorker } from '@/components/AutoExportWorker'
 
 // Development only: in a plain browser (no Tauri bridge) serve sample data so
 // screens can be reviewed at http://localhost:3118. Stripped from production.
@@ -139,17 +138,28 @@ function ConditionalImportDialog({
   );
 }
 
-type StartupError = 'app.startupSlow' | 'app.startupError'
-
-// Keep locale subscriptions out of the shell's startup and recording effects.
-function StartupStatus({ error, retry }: { error: StartupError | null; retry: () => void }) {
+// Keep language subscriptions outside the startup and recording effects.
+function StartupStatus({ error, retry }: {
+  error: ReturnType<typeof useRecordingStartup>['startupError']
+  retry: () => void
+}) {
   const { t } = useI18n()
   return (
     <main className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--af-bg)] text-af-text">
       {error && <UiLanguagePicker compact />}
-      <p role="status">{t(error ?? 'app.checkingSetup')}</p>
+      <p role="status">{t(error === 'slow' ? 'app.startupSlow' : error === 'failed' ? 'app.startupError' : 'app.checkingSetup')}</p>
       {error && <button onClick={retry}>{t('common.retry')}</button>}
     </main>
+  )
+}
+
+function DeviceRetry({ retry }: { retry: () => void }) {
+  const { t } = useI18n()
+  return (
+    <div role="alert" className="fixed inset-x-4 top-12 z-50 mx-auto w-fit rounded-xl border border-af-border bg-af-elevated px-4 py-3 text-sm text-af-text shadow-lg">
+      {t('app.audioSettingsUnavailable')}{' '}
+      <button className="font-semibold underline" onClick={retry}>{t('common.retry')}</button>
+    </div>
   )
 }
 
@@ -160,22 +170,17 @@ export default function RootLayout({
 }) {
   const pathname = usePathname()
   const router = useRouter()
-  // Notification and meeting-detection starts work from any page.
-  const startRecordingAnywhere = useRef<() => void>(() => undefined)
+  // Replacing the router during navigation must not tear down either
+  // listener: cleanup would cancel the launch before the recorder mounts.
+  const currentRouter = useRef(router)
+  useEffect(() => { currentRouter.current = router }, [router])
+  const navigateToRecorder = useCallback((href: string) => currentRouter.current.push(href), [])
   const isMinibar = (pathname ?? '').startsWith('/minibar')
-  const [showOnboarding, setShowOnboarding] = useState(false)
-  const [onboardingCompleted, setOnboardingCompleted] = useState(false)
-  // Paint a retryable startup screen until native setup status is known.
-  const [startupResolved, setStartupResolved] = useState(false)
-  const [startupError, setStartupError] = useState<StartupError | null>(null)
-  const [startupAttempt, setStartupAttempt] = useState(0)
-  const [pendingCrashReport, setPendingCrashReport] = useState<PendingCrashReport | null>(null)
-  const [recordingNoticeAcknowledged, setRecordingNoticeAcknowledged] = useState(false)
-  const acknowledgeRecordingNotice = useCallback(() => setRecordingNoticeAcknowledged(true), [])
-  startRecordingAnywhere.current = () => {
-    if (!recordingNoticeAcknowledged) return
-    launchRecording((href) => router.push(href))
-  }
+  const {
+    startupResolved, startupError, retryStartup, onboardingCompleted, pendingCrashReport, dismissReport,
+    acknowledgeRecordingNotice, savedDevices, retryDevices, startAllowed, recoveryAllowed,
+  } = useRecordingStartup(isMinibar)
+  const showOnboarding = !onboardingCompleted
 
   // Import audio state
   const [showDropOverlay, setShowDropOverlay] = useState(false)
@@ -214,52 +219,12 @@ export default function RootLayout({
     }
   }, [isMinibar])
 
-  useEffect(() => {
-    let cancelled = false
-    const timer = window.setTimeout(() => {
-      if (!cancelled) setStartupError('app.startupSlow')
-    }, 8000)
-
-    const initializeStartup = async () => {
-      try {
-        const status = await invoke<{ completed: boolean } | null>('get_onboarding_status')
-        if (cancelled) return
-        const isComplete = status?.completed ?? false
-        window.clearTimeout(timer)
-        setStartupError(null)
-        setStartupResolved(true)
-        setOnboardingCompleted(isComplete)
-        setShowOnboarding(!isComplete)
-
-        if (isComplete) {
-          try {
-            const report = await getPendingCrashReport()
-            if (!cancelled) setPendingCrashReport(report)
-          } catch (error) {
-            console.warn('[Layout] Crash report check failed:', error)
-          }
-        }
-      } catch (error) {
-        console.warn('[Layout] Could not resolve Tauri startup state:', error)
-        if (cancelled) return
-        window.clearTimeout(timer)
-        setStartupError('app.startupError')
-      }
-    }
-
-    void initializeStartup()
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
-  }, [startupAttempt])
-
   // Disable context menu in production
   useEffect(() => {
     let disposed = false;
     let stop: UnlistenFn | undefined;
     void listen<string>('live-diarization-error', event => {
-      toast.error('Live speaker labeling unavailable', { description: event.payload, duration: 10000 });
+      toast.error(tNow('app.liveSpeakerLabelingUnavailable'), { description: event.payload, duration: 10000 });
     }).then(unlisten => { if (disposed) unlisten(); else stop = unlisten; });
     return () => { disposed = true; stop?.(); };
   }, []);
@@ -294,99 +259,11 @@ export default function RootLayout({
     };
   }, [startupResolved, startupError, pendingCrashReport]);
 
-  // Meeting Detection: prompt to start recording when a meeting app is detected.
-  // With Labs meeting automation on, a call that is using the microphone or
-  // camera starts a recording instead, and that recording stops when the call
-  // ends. The compact bar's window never starts or stops recordings.
+  // Recorder busy/idle transitions must not interrupt an existing call.
   useEffect(() => {
-    if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
-    let pendingCall: { process: string; controller: AbortController } | null = null;
-    const unlisten = listen<{ app: string; process: string; notify: boolean; active_media: boolean }>(
-      'meeting-detected',
-      (event) => {
-        const { app, notify, active_media, process } = event.payload;
-        console.log('[Layout] meeting-detected:', event.payload);
-
-        const startRecording = () => {
-          if (showOnboarding) {
-            toast.error('Please complete setup first', {
-              description: 'Finish onboarding before you can start recording.',
-            });
-            return;
-          }
-          startRecordingAnywhere.current();
-        };
-
-        if (loadLabsPreferences().meetingAutomation && active_media && !showOnboarding) {
-          pendingCall?.controller.abort();
-          const controller = new AbortController();
-          pendingCall = { process, controller };
-          const start = prepareRecordingLaunch(href => router.push(href), { call: { app, process }, signal: controller.signal });
-          void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
-            if (!state.is_recording) start();
-          }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
-          return;
-        }
-
-        // OS toast with a Start recording button (Windows native path).
-        if (notify) {
-          invoke('show_simple_notification', {
-            notificationType: 'MeetingDetected',
-            title: `${app} meeting detected`,
-            body: 'Start recording this meeting now?',
-          }).catch(() => {});
-        }
-
-        // In-app prompt with a one-click start action.
-        toast(`${app} meeting detected`, {
-          description: 'Capture mic + system audio in Meetily.',
-          duration: 20000,
-          action: {
-            label: 'Start recording',
-            onClick: startRecording,
-          },
-        });
-      }
-    );
-
-    // OS notification button → same start path as sidebar / in-app toast.
-    const unlistenStart = listen('start-recording-from-notification', () => {
-      if (showOnboarding) {
-        toast.error('Please complete setup first', {
-          description: 'Finish onboarding before you can start recording.',
-        });
-        return;
-      }
-      startRecordingAnywhere.current();
-    });
-
-    // Only a recording that automation started for this same call is stopped.
-    const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
-      if (pendingCall?.process === event.payload.process) {
-        pendingCall.controller.abort();
-        pendingCall = null;
-      }
-      const call = automatedRecording();
-      if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutomation) return;
-      void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
-        // Stop or a manual retry can release the call while this check runs.
-        if (automatedRecording()?.process !== call.process) return;
-        if (!state.is_recording) {
-          endAutomatedRecording();
-          return;
-        }
-        toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
-        requestRecordingStop((href) => router.push(href));
-      }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
-    });
-
-    return () => {
-      pendingCall?.controller.abort();
-      unlisten.then((fn) => fn());
-      unlistenStart.then((fn) => fn());
-      unlistenEnd.then((fn) => fn());
-    };
-  }, [showOnboarding, startupResolved, startupError, pendingCrashReport, isMinibar, router, recordingNoticeAcknowledged]);
+    if (!startAllowed) return
+    return listenForMeetings(navigateToRecorder)
+  }, [startAllowed, navigateToRecorder]);
 
   // Handle file drop for audio import
   const handleFileDrop = useCallback((paths: string[]) => {
@@ -401,8 +278,8 @@ export default function RootLayout({
       setImportFilePath(audioFile);
       setShowImportDialog(true);
     } else if (paths.length > 0) {
-      toast.error('Please drop an audio file', {
-        description: `Supported formats: ${getAudioFormatsDisplayList()}`
+      toast.error(tNow('app.dropAudioFile'), {
+        description: tNow('app.dropAudioFileDescription', { formats: getAudioFormatsDisplayList() })
       });
     }
   }, []);
@@ -472,10 +349,7 @@ export default function RootLayout({
   }, []);
 
   const handleOnboardingComplete = () => {
-    console.log('[Layout] Onboarding completed, reloading app')
-    setShowOnboarding(false)
-    setOnboardingCompleted(true)
-    // Optionally reload the window to ensure all state is fresh
+    // Only the new document can finish the post-setup crash and notice checks.
     window.location.reload()
   }
 
@@ -505,20 +379,20 @@ export default function RootLayout({
       <body className="font-sans antialiased">
         <I18nProvider>
         {!startupResolved || startupError ? (
-          <StartupStatus error={startupError} retry={() => { setStartupError(null); setStartupAttempt(value => value + 1); }} />
+          <StartupStatus error={startupError} retry={retryStartup} />
         ) : pendingCrashReport ? (
           <>
             <div className="h-screen bg-[var(--af-bg)]" />
             <CrashReportDialog
               report={pendingCrashReport}
-              onResolved={() => setPendingCrashReport(null)}
+              onResolved={dismissReport}
             />
           </>
         ) : (
           <AnalyticsProvider>
-            <RecordingStateProvider>
+            <RecordingStateProvider startAllowed={startAllowed} recoveryAllowed={recoveryAllowed}>
               <TranscriptProvider>
-                <ConfigProvider>
+                <ConfigProvider savedDevices={savedDevices}>
                   <OllamaDownloadProvider>
                     <OnboardingProvider>
                       <WorkspaceProvider>
@@ -529,8 +403,9 @@ export default function RootLayout({
                           <RecordingPostProcessingProvider>
                             <UpdateCheckProvider onboardingCompleted={onboardingCompleted}>
                               <ImportDialogProvider onOpen={handleOpenImportDialog}>
-                                {onboardingCompleted && !showOnboarding && <GlobalSearchDialog />}
-                                {onboardingCompleted && !showOnboarding && <RouteWarmup />}
+                                {onboardingCompleted && <GlobalSearchDialog />}
+                                {onboardingCompleted && <RouteWarmup />}
+                                {onboardingCompleted && <AutoExportWorker />}
                                 {/* Download progress toast provider - listens for background downloads */}
                                 <DownloadProgressToastProvider />
 
@@ -544,7 +419,8 @@ export default function RootLayout({
                                     <RecordingPill />
                                     <GroupEditorHost />
                                     <RecordingNotice onAcknowledged={acknowledgeRecordingNotice} />
-                                    {recordingNoticeAcknowledged && <TrayRecordingStart />}
+                                    {startAllowed && <TrayRecordingStart navigate={navigateToRecorder} />}
+                                    {retryDevices && <DeviceRetry retry={retryDevices} />}
                                   </div>
                                 )}
                                 {/* Import audio overlay and dialog */}
@@ -554,13 +430,6 @@ export default function RootLayout({
                                   handleImportDialogClose={handleImportDialogClose}
                                   importFilePath={importFilePath}
                                 />
-                                {/* Non-blocking crash report overlay */}
-                                {pendingCrashReport && (
-                                  <CrashReportDialog
-                                    report={pendingCrashReport}
-                                    onResolved={() => setPendingCrashReport(null)}
-                                  />
-                                )}
                               </ImportDialogProvider>
                             </UpdateCheckProvider>
                           </RecordingPostProcessingProvider>

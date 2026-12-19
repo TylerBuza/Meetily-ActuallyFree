@@ -13,7 +13,7 @@ import Analytics from '@/lib/analytics';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
-import { TemplateEditorModal } from '@/components/MeetingDetails/TemplateEditorModal';
+import { MeetingTemplateManager } from '@/components/SummaryTemplateSettings';
 import { MeetingExportDialog } from '@/components/MeetingDetails/MeetingExportDialog';
 import { PostCallProcessingDialog } from '@/components/MeetingDetails/PostCallProcessingDialog';
 import { ModelConfig } from '@/components/ModelSettingsModal';
@@ -90,24 +90,24 @@ export default function PageContent({
   const { modelConfig, setModelConfig } = useConfig();
   const { people } = useWorkspace();
 
-  const [templateEditorOpen, setTemplateEditorOpen] = useState(false);
+  const [templateManagerOpener, setTemplateManagerOpener] = useState<HTMLButtonElement | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [postCallDoneFor, setPostCallDoneFor] = useState<string | null>(null);
   const [documentWidth, setDocumentWidth] = useState(520);
   const [stacked, setStacked] = useState(false);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const frameRef = useRef<HTMLDivElement>(null);
-  const [title, setTitle] = useState<string>(displayTitle(meeting.title, meeting.created_at));
+  const [title, setTitle] = useState(() => displayTitle(meeting.title, meeting.created_at));
   const [groupId, setGroupId] = useState<string | null>(null);
   const [follow, setFollow] = useState(true);
   const [cardTarget, setCardTarget] = useState<PersonCardTarget | null>(null);
   const [review, setReview] = useState<{ speaker: string; previousLabel?: string; initialSpeaker: string; meetingId: string; anchor: HTMLElement } | null>(null);
   const cardAnchor = useRef<HTMLElement | null>(null);
   const transcriptPane = useRef<HTMLElement>(null);
-  const openSpeaker = (speaker: string, segmentId: string, anchor: HTMLElement) => {
+  const openSpeaker = useCallback((speaker: string, segmentId: string, anchor: HTMLElement) => {
     cardAnchor.current = anchor;
     setCardTarget({ speaker, segmentId, rect: anchor.getBoundingClientRect() });
-  };
+  }, []);
   const clearReview = () => {
     setReview(null);
     requestAnimationFrame(() => {
@@ -120,9 +120,11 @@ export default function PageContent({
   const [regenerateRequest, setRegenerateRequest] = useState<{ open: boolean; context: string; reason?: string } | null>(null);
 
   const meetingData = useMeetingData({ meeting, summaryData });
-  const templates = useTemplates();
+  const templates = useTemplates(meeting.id);
   const meetingOperations = useMeetingOperations({ meeting });
   const audio = useMeetingAudio(meeting.id);
+  const { seek } = audio;
+  const playFrom = useCallback((seconds: number) => seek(seconds, true), [seek]);
   // Labs: waveform and slower speeds in the player, Clean/Verbatim transcript.
   const { labs, ready: labsReady } = useLabs();
   const waveform = useWaveform(audio.path, labs.transcriptScrubbing);
@@ -214,7 +216,7 @@ export default function PageContent({
     transcripts: meetingData.transcripts,
     modelConfig,
     isModelConfigLoading: false,
-    selectedTemplate: templates.selectedTemplate,
+    templateOverride: templates.templateOverride,
     onMeetingUpdated,
     setAiSummary,
     onOpenModelSettings: () => openModelSettingsRef.current?.(),
@@ -308,6 +310,10 @@ export default function PageContent({
   );
 
   const speakers = useMemo(() => meetingSpeakerRoster(meeting.speaker_label_counts), [meeting.speaker_label_counts]);
+  const durationSeconds = useMemo(
+    () => transcriptSegments.reduce((max, segment) => Math.max(max, segment.endTime ?? segment.timestamp ?? 0), 0) || undefined,
+    [transcriptSegments],
+  );
 
   // One colour per speaker, in the order they first spoke, shared by the
   // transcript, the person card and the identify dialog.
@@ -318,36 +324,44 @@ export default function PageContent({
   const colorIndexOf = useCallback((label: string) => colorIndices.get(speakerKey(label)), [colorIndices]);
 
 
+  // A summary refresh replaces the pages without changing the navigation.
+  // Keep its identity even while the target is temporarily unavailable.
+  const focusRequestKey = useMemo(() => {
+    if (!focusTranscriptId && focusTime == null) return null;
+    return JSON.stringify([meeting.id, focusTranscriptId, focusTime]);
+  }, [meeting.id, focusTranscriptId, focusTime]);
+
   // Deep link from search or an action item: the line itself, or the line
   // spoken at the linked time. Load pages until it is present, then show it.
-  const focusLineId = useMemo(() => {
-    if (focusTranscriptId) return focusTranscriptId;
-    if (focusTime == null) return null;
+  const focus = useMemo(() => {
+    if (focusTranscriptId) {
+      const found = transcriptSegments.some(segment => segment.id === focusTranscriptId);
+      return { lineId: found ? focusTranscriptId : null, needsMore: !found };
+    }
+    if (focusTime == null) return { lineId: null, needsMore: false };
+    const last = transcriptSegments[transcriptSegments.length - 1];
+    const cutoff = focusTime + 0.5;
+    // Pages are sorted by start time. A long or overlapping last line can
+    // end after a better match on the next page; equal starts can straddle it.
+    if (hasMore && (!last || last.timestamp <= cutoff)) {
+      return { lineId: null, needsMore: true };
+    }
     let match: string | null = null;
     for (const segment of transcriptSegments) {
-      if (segment.timestamp <= focusTime + 0.5) match = segment.id;
+      if (segment.timestamp <= cutoff) match = segment.id;
       else break;
     }
-    return match;
-  }, [focusTranscriptId, focusTime, transcriptSegments]);
-  const focusAttempts = useRef(0);
+    return { lineId: match, needsMore: false };
+  }, [focusTranscriptId, focusTime, transcriptSegments, hasMore]);
   useEffect(() => {
-    if (review || !onLoadMore || (!focusTranscriptId && focusTime == null)) return;
-    const last = transcriptSegments[transcriptSegments.length - 1];
-    const present = focusTranscriptId
-      ? transcriptSegments.some((segment) => segment.id === focusTranscriptId)
-      : !!last && (last.endTime ?? last.timestamp) >= (focusTime ?? 0);
-    if (present || !hasMore || isLoadingMore || focusAttempts.current > 40) return;
-    focusAttempts.current += 1;
-    onLoadMore();
-  }, [review, focusTranscriptId, focusTime, transcriptSegments, hasMore, isLoadingMore, onLoadMore]);
+    // The hook bounds progress by the native row count and stops on an empty,
+    // repeated or failed page. A valid hit can be well past 40 pages.
+    if (!review && focus.needsMore && hasMore && !isLoadingMore) onLoadMore?.();
+  }, [review, focus, hasMore, isLoadingMore, onLoadMore]);
 
-  const focusedAudio = useRef(false);
   useEffect(() => {
-    if (focusedAudio.current || focusTime == null || audio.status !== 'ready') return;
-    focusedAudio.current = true;
-    audio.seek(focusTime);
-  }, [focusTime, audio]);
+    if (focusTime != null && audio.status === 'ready') seek(focusTime);
+  }, [focusTranscriptId, focusTime, audio.status, seek]);
 
   const refreshAfterSpeakerChange = useCallback(
     async (rename?: { from: string; to: string; removedName: boolean; scope?: 'all' | 'line' }) => {
@@ -404,7 +418,7 @@ export default function PageContent({
         meetingId={meeting.id}
         title={title}
         createdAt={meeting.created_at}
-        durationSeconds={transcriptSegments.reduce((max, segment) => Math.max(max, segment.endTime ?? segment.timestamp ?? 0), 0) || undefined}
+        durationSeconds={durationSeconds}
         folderPath={meeting.folder_path}
         groupId={groupId}
         onGroupChange={async (next) => {
@@ -454,10 +468,11 @@ export default function PageContent({
               onLoadMore={review ? undefined : onLoadMore}
               playbackTime={audio.status === 'ready' && (audio.playing || audio.currentTime > 0) ? audio.currentTime : null}
               followPlayback={!review && follow && audio.playing}
-              onSeek={audio.status === 'ready' ? (seconds) => audio.seek(seconds, true) : undefined}
-              highlightSegmentId={focusLineId}
+              onSeek={audio.status === 'ready' ? playFrom : undefined}
+              highlightSegmentId={focus.lineId}
+              highlightRequestKey={focusRequestKey}
               onSpeakerClick={openSpeaker}
-              emptyState={<p className="mt-16 text-center text-sm text-af-text-3">This meeting has no transcript.</p>}
+              emptyState={transcriptSegments.length === 0 && <p className="mt-16 text-center text-sm text-af-text-3">This meeting has no transcript.</p>}
               textMode={labs.cleanTranscript ? textMode : 'tidy'}
               colorIndices={colorIndices}
             />
@@ -470,7 +485,7 @@ export default function PageContent({
                 speaker={review.speaker}
                 previousLabel={review.previousLabel}
                 onShowRemaining={speaker => setReview({ ...review, initialSpeaker: speaker, speaker, previousLabel: undefined })}
-                onPlay={audio.status === 'ready' ? seconds => audio.seek(seconds, true) : undefined}
+                onPlay={audio.status === 'ready' ? playFrom : undefined}
                 onIdentify={speaker => setIdentity({ speaker, transcriptId: null })}
                 onClear={clearReview}
                 onSpeakerClick={openSpeaker}
@@ -547,14 +562,15 @@ export default function PageContent({
             }}
             hasTranscript={hasTranscript}
             transcript={transcriptSegments}
-            onSeek={(seconds) => audio.seek(seconds, true)}
+            onSeek={playFrom}
             modelConfig={modelConfig}
             setModelConfig={setModelConfig}
             onSaveModelConfig={handleSaveModelConfig}
             templates={templates.availableTemplates}
             selectedTemplate={templates.selectedTemplate}
             onTemplateSelect={templates.handleTemplateSelection}
-            onManageTemplates={() => setTemplateEditorOpen(true)}
+            onRetryTemplates={templates.loadError ? templates.refreshTemplates : undefined}
+            onManageTemplates={setTemplateManagerOpener}
             regenerateRequest={regenerateRequest}
             onRegenerateRequestHandled={() => setRegenerateRequest(null)}
           />
@@ -588,13 +604,13 @@ export default function PageContent({
         onMerge={mergeSpeakers}
         colorIndexOf={colorIndexOf}
       />
-      <TemplateEditorModal
-        open={templateEditorOpen}
-        onClose={() => setTemplateEditorOpen(false)}
-        availableTemplates={templates.availableTemplates}
-        onSave={templates.saveCustomTemplate}
-        onDelete={templates.deleteCustomTemplate}
-      />
+      {templateManagerOpener && (
+        <MeetingTemplateManager
+          templates={templates}
+          opener={templateManagerOpener}
+          onClose={() => setTemplateManagerOpener(null)}
+        />
+      )}
       <MeetingExportDialog
         open={exportOpen}
         onOpenChange={setExportOpen}

@@ -172,7 +172,7 @@ export function useRecordingStart(
     if (!attempt) return false;
     const source: StartSource = !request ? 'home_page' : 'tray' in request ? 'tray'
       : request.token ? 'sidebar_auto' : 'sidebar_direct';
-    const call = request && 'call' in request ? request.call : null;
+    const automation = request && 'call' in request ? request : null;
     const preparing = () => {
       if (!attempt.isCurrent()) return false;
       if (!request || launchIsCurrent(request)) return true;
@@ -211,7 +211,8 @@ export function useRecordingStart(
         setIsMeetingActive(true);
         markRecordingStarted(startedAt);
         Analytics.trackButtonClick('start_recording', source);
-        if (call) {
+        if (automation && !automation.signal.aborted) {
+          const { call } = automation;
           beginAutomatedRecording(call);
           toast(`Recording your ${call.app} call`, {
             description: 'Meeting automation started it, and stops and saves it when the call ends.',
@@ -219,8 +220,15 @@ export function useRecordingStart(
             action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
           });
         } else {
-          // An interrupted previous session may still have an active owner.
+          // After native dispatch we can no longer withdraw Start. A late
+          // success must not re-arm automatic Stop after the user opted out.
           endAutomatedRecording();
+          if (automation) {
+            toast('Recording started after meeting automation was cancelled', {
+              description: 'Use Stop to finish this recording manually.',
+              duration: Infinity,
+            });
+          }
         }
         void showRecordingNotification();
       };

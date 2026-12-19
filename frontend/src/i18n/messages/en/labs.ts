@@ -90,13 +90,13 @@ const labs = {
   claudeTestCallTitle: 'Ask the CLI for a one-word response. This uses your subscription or incurs API charges.',
 
   // About
-  aboutVersionLine: 'Version {version} · Privacy-first, on-device meeting assistant',
+  aboutVersionLine: 'Version {version} · Local-first meeting assistant',
   aboutParagraph:
-    'A free, open fork of Meetily that unlocks every feature for everyone. Record and transcribe locally with GPU acceleration where supported. Choose a local or cloud model for summaries.',
+    'This free, open fork of Meetily can record, transcribe and summarize meetings on your device. Optional cloud providers receive audio or text. Even with local models, assistants can send approved content to other services.',
   aboutOnDevice: 'On-device',
   aboutOnDeviceDescription: 'Local transcription & summaries',
-  aboutPrivate: 'Private',
-  aboutPrivateDescription: 'No telemetry. Cloud providers you choose and assistant clients you approve can receive meeting content.',
+  aboutSharing: 'Sharing controls',
+  aboutSharingDescription: 'You choose which meetings and fields assistants can read.',
   aboutActuallyFree: 'Actually free',
   aboutActuallyFreeDescription: 'Every feature, no paywall',
   aboutLinks: 'Links',

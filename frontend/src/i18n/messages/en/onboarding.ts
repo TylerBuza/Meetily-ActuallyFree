@@ -17,8 +17,8 @@ const onboarding = {
 
   // Welcome step
   welcomeTitle: 'Welcome to Meetily',
-  welcomeDescription: 'Record, transcribe and summarize meetings with local models or choose a cloud provider for summaries.',
-  welcomeFeaturePrivacy: 'Local models run on your device. Cloud providers you choose and assistant clients you approve can receive meeting content.',
+  welcomeDescription: 'Record, transcribe and summarize locally. Cloud providers are optional.',
+  welcomeFeaturePrivacy: 'Even with local models, assistants can send approved content to other services.',
   welcomeFeatureInsights: 'Intelligent summaries & insights',
   welcomeFeatureOffline: 'Works offline, no cloud required',
   updatesTitle: 'Check for updates when Meetily starts?',
