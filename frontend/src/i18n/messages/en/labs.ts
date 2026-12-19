@@ -96,7 +96,7 @@ const labs = {
   aboutOnDevice: 'On-device',
   aboutOnDeviceDescription: 'Local transcription & summaries',
   aboutPrivate: 'Private',
-  aboutPrivateDescription: 'No telemetry, nothing leaves your PC',
+  aboutPrivateDescription: 'No telemetry. Optional cloud providers receive meeting content to process your requests.',
   aboutActuallyFree: 'Actually free',
   aboutActuallyFreeDescription: 'Every feature, no paywall',
   aboutLinks: 'Links',

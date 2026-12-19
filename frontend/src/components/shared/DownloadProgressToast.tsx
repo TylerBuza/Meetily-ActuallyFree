@@ -7,43 +7,44 @@ import { X, Check, ArrowBigDownDash } from 'lucide-react';
 import { getDownloadTotalMb } from '@/lib/onboarding-summary-model';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { useOptionalModelDownloads } from '@/contexts/OptionalModelDownloadsContext';
+import { useI18n, type I18nContextValue, type MessageKey } from '@/i18n';
 
 interface DownloadProgress {
   modelName: string;
-  displayName: string;
+  displayNameKey?: MessageKey;
   progress: number;
   downloadedMb?: number;
   totalMb?: number;
   speedMbps?: number;
   status: 'downloading' | 'activating' | 'completed' | 'error' | 'cancelled';
-  detail?: string;
+  verifying?: boolean;
   unitLabel?: string;
   error?: string;
 }
 
 // Categorize error messages for better user experience
-function categorizeError(error: string): string {
+function categorizeError(error: string, t: I18nContextValue['t']): string {
   const lowerError = error.toLowerCase();
 
   if (lowerError.includes('network') ||
     lowerError.includes('connection') ||
     lowerError.includes('timeout') ||
     lowerError.includes('failed to start download')) {
-    return 'Network error - Check your internet connection';
+    return t('shell.networkError');
   }
 
   if (lowerError.includes('status:') || lowerError.includes('http')) {
-    return 'Server error - Download temporarily unavailable';
+    return t('shell.serverError');
   }
 
   if (lowerError.includes('disk') ||
     lowerError.includes('write') ||
     lowerError.includes('file')) {
-    return 'Storage error - Check available disk space';
+    return t('shell.storageError');
   }
 
   if (lowerError.includes('invalid') || lowerError.includes('validation')) {
-    return 'File validation failed - Please retry download';
+    return t('shell.validationError');
   }
 
   // Fallback to original error
@@ -58,16 +59,22 @@ function DownloadToastContent({
   download: DownloadProgress;
   collapsible?: boolean;
 }) {
+  const { t } = useI18n();
   const isComplete = download.status === 'completed';
   const hasError = download.status === 'error';
   const isCancelled = download.status === 'cancelled';
   const unitLabel = download.unitLabel ?? 'MB';
-  const detail = download.status === 'activating' ? 'Enabling model…' : download.detail ?? 'Downloading…';
+  // Redraw even a stalled transfer in the new language. Listener ownership,
+  // toast IDs and progress are independent of the text shown here.
+  const displayName = download.displayNameKey
+    ? t(download.displayNameKey, { model: download.modelName }) : download.modelName;
+  const detail = download.status === 'activating' ? t('shell.enablingModel')
+    : download.verifying ? t('feedback.verifyingDownload') : t('common.downloading');
 
   return (
     <div
       tabIndex={collapsible ? 0 : undefined}
-      aria-label={collapsible ? `${download.displayName}: ${detail} ${Math.round(download.progress)}%` : undefined}
+      aria-label={collapsible ? t('shell.downloadAriaLabel', { name: displayName, detail, progress: Math.round(download.progress) }) : undefined}
       className={collapsible
         ? 'group pointer-events-auto ml-auto flex max-h-14 w-14 items-center gap-3 overflow-hidden rounded-lg border border-af-border bg-af-panel p-3 shadow-lg transition-[width,max-height] duration-200 hover:max-h-24 hover:w-full focus:max-h-24 focus:w-full focus:outline-none'
         : 'relative flex w-full max-w-sm items-center gap-3 rounded-lg border border-af-border bg-af-panel p-3 shadow-lg'
@@ -94,26 +101,26 @@ function DownloadToastContent({
       }>
         <div className="flex items-center justify-between gap-2 mb-1">
           <p className="text-sm font-medium text-af-text truncate">
-            {download.displayName}
+            {displayName}
           </p>
         </div>
 
         {hasError ? (
-          <p className="text-xs text-af-danger">{download.error || 'Download failed'}</p>
+          <p className="text-xs text-af-danger">{download.error ? categorizeError(download.error, t) : t('shell.downloadFailed')}</p>
         ) : isComplete ? (
-          <p className="text-xs text-af-success">Download complete</p>
+          <p className="text-xs text-af-success">{t('shell.downloadComplete')}</p>
         ) : isCancelled ? (
-          <p className="text-xs text-af-text-2">Download cancelled</p>
+          <p className="text-xs text-af-text-2">{t('shell.downloadCancelled')}</p>
         ) : (
           <>
             {/* Progress bar */}
             <div
               role="progressbar"
-              aria-label={download.displayName}
+              aria-label={displayName}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={download.progress}
-              aria-valuetext={`${detail} ${Math.round(download.progress)}%`}
+              aria-valuetext={t('shell.progressAriaText', { detail, progress: Math.round(download.progress) })}
               className="w-full h-1.5 bg-af-hover rounded-full overflow-hidden mb-1.5"
             >
               <div
@@ -154,7 +161,6 @@ export function useDownloadProgressToast() {
       const updated = new Map(prev);
       const existing = updated.get(modelName) || {
         modelName,
-        displayName: modelName,
         progress: 0,
         downloadedMb: 0,
         totalMb: 0,
@@ -232,7 +238,7 @@ export function useDownloadProgressToast() {
 
       const downloadData: DownloadProgress = {
         modelName,
-        displayName: `Transcription Model (${modelName})`,
+        displayNameKey: 'shell.transcriptionModel',
         progress,
         downloadedMb: downloaded_mb ?? 0,
         totalMb: total_mb ?? 670,
@@ -259,7 +265,7 @@ export function useDownloadProgressToast() {
         const { modelName } = event.payload;
         const downloadData: DownloadProgress = {
           modelName,
-          displayName: `Transcription Model (${modelName})`,
+          displayNameKey: 'shell.transcriptionModel',
           progress: 100,
           downloadedMb: 670,
           totalMb: 670,
@@ -278,13 +284,13 @@ export function useDownloadProgressToast() {
         const { modelName, error } = event.payload;
         const downloadData: DownloadProgress = {
           modelName,
-          displayName: `Transcription Model (${modelName})`,
+          displayNameKey: 'shell.transcriptionModel',
           progress: 0,
           downloadedMb: 0,
           totalMb: 670,
           speedMbps: 0,
           status: 'error',
-          error: categorizeError(error),
+          error,
         };
         updateDownload(modelName, downloadData);
         // Clean up after 11 seconds (error toast duration is 10s + 1s buffer)
@@ -314,7 +320,7 @@ export function useDownloadProgressToast() {
 
       const downloadData: DownloadProgress = {
         modelName: model,
-        displayName: `Summary Model (${model})`,
+        displayNameKey: 'shell.summaryModel',
         progress: progress ?? 0,
         downloadedMb: downloaded_mb ?? 0,
         totalMb: getDownloadTotalMb(total_mb, model),
@@ -327,7 +333,7 @@ export function useDownloadProgressToast() {
             : status === 'error'
               ? 'error'
               : 'downloading',
-        error: status === 'error' ? categorizeError(error || 'Download failed') : undefined,
+        error: status === 'error' ? error : undefined,
       };
 
       updateDownload(model, downloadData);
@@ -363,10 +369,10 @@ export function DownloadProgressToastProvider() {
     if (job.status !== 'downloading' && job.status !== 'activating') return [];
     return [{
       modelName: `optional-${model}`,
-      displayName: model === 'whisper' ? 'Whisper · Post-call transcription' : 'Nemotron · Speaker identification',
+      displayNameKey: model === 'whisper' ? 'shell.whisperDescription' : 'shell.nemotronDescription',
       progress: job.progress,
       status: job.status,
-      detail: job.detail,
+      verifying: job.verifying,
     }];
   });
   const activeDownloads = [

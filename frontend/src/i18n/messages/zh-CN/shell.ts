@@ -97,7 +97,7 @@ const shell: Messages['shell'] = {
 
   // 关于
   meetilyLogo: 'Meetily 标志',
-  aboutTagline: '实时笔记与摘要，始终留在你的设备上。',
+  aboutTagline: '实时笔记与摘要，支持在本机处理。',
   viewMacosReleases: '查看 macOS 版本',
   checkForUpdates: '检查更新',
   checkingForUpdates: '检查中...',
@@ -108,7 +108,7 @@ const shell: Messages['shell'] = {
   updateAvailableInline: '有可用更新：v{version}',
   whatMakesDifferent: 'Meetily 的不同之处',
   privacyFirst: '隐私优先',
-  privacyFirstBody: '你的数据和 AI 处理流程都可以留在本地环境。不上云，不泄露。',
+  privacyFirstBody: '本地模型在你的设备上处理会议内容。如果选择云服务商，处理请求所需的内容会发送给该服务商。',
   useAnyModel: '任意模型',
   useAnyModelBody: '喜欢本地开源模型？很好。想接入外部 API？也可以。不被锁定。',
   costSmart: '成本更省',
@@ -143,7 +143,7 @@ const shell: Messages['shell'] = {
   crashIncludedCrash:
     '崩溃时间与类型、Meetily 版本、粗略的操作系统信息、分桶统计的 CPU 核心数、取整后的内存大小、加速后端，以及尽可能提供的、相对于源码路径的 panic 文件/行号信息与位置指纹。',
   crashIncludedTimeline:
-    '在可用时，会附上一段简短的诊断时间线，显示模型加载、录制启动与停止阶段、耗时，以及失败或仍在运行的操作。',
+    '如有可用的时间线，其中会显示模型加载、录制的开始与停止、耗时，以及失败或未完成的操作。还可能包含实时转写引擎、最后观测到的步骤、操作成功和出错的时间，以及错误类别。',
   crashIncludedExcluded:
     '不包含音频、录制文件、转写内容、摘要、会议名称、数据库、设置、凭据、用户名、主机名或设备名。',
   crashSendExplainer:

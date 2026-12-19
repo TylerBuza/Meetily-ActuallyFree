@@ -8,6 +8,7 @@ const onboarding: Messages['onboarding'] = {
   statusFailed: '失败',
   recommended: '推荐',
   installedEnableIt: '· 已安装，可启用',
+  progressStep: '第 {number} 步，共 {total} 步',
 
   // 权限行共用
   permissionChecking: '检查中…',
@@ -19,7 +20,7 @@ const onboarding: Messages['onboarding'] = {
   // 欢迎步骤
   welcomeTitle: '欢迎使用 Meetily',
   welcomeDescription: '录制、转写、生成摘要，全部在你的设备上完成。',
-  welcomeFeaturePrivacy: '你的数据始终留在自己的设备上',
+  welcomeFeaturePrivacy: '使用本地模型时，会议内容留在你的设备上。如果选择云服务商，相关内容会发送给该服务商处理。',
   welcomeFeatureInsights: '智能摘要与洞察',
   welcomeFeatureOffline: '离线可用，无需云端',
   updatesTitle: 'Meetily 启动时检查更新？',

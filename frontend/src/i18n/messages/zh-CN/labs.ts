@@ -97,7 +97,7 @@ const labs: Messages['labs'] = {
   aboutOnDevice: '本地运行',
   aboutOnDeviceDescription: '本地转写与摘要',
   aboutPrivate: '隐私',
-  aboutPrivateDescription: '无遥测，数据不会离开你的电脑',
+  aboutPrivateDescription: '无遥测。选择云服务后，处理请求所需的会议内容会发送给服务商。',
   aboutActuallyFree: '真正免费',
   aboutActuallyFreeDescription: '全部功能，无付费墙',
   aboutLinks: '链接',

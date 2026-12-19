@@ -96,7 +96,7 @@ const shell = {
 
   // About
   meetilyLogo: 'Meetily Logo',
-  aboutTagline: 'Real-time notes and summaries that never leave your machine.',
+  aboutTagline: 'Real-time notes and summaries with on-device processing available.',
   viewMacosReleases: 'View macOS Releases',
   checkForUpdates: 'Check for Updates',
   checkingForUpdates: 'Checking...',
@@ -108,7 +108,7 @@ const shell = {
   whatMakesDifferent: 'What makes Meetily different',
   privacyFirst: 'Privacy-first',
   privacyFirstBody:
-    'Your data & AI processing workflow can now stay within your premise. No cloud, no leaks.',
+    'Local models process meeting content on your device. If you choose a cloud provider, it receives the content needed for your request.',
   useAnyModel: 'Use Any Model',
   useAnyModelBody:
     'Prefer local open-source model? Great. Want to plug in an external API? Also fine. No lock-in.',
@@ -147,7 +147,7 @@ const shell = {
   crashIncludedCrash:
     'Crash time and type, Meetily version, coarse operating-system details, bucketed CPU core count, rounded memory size, acceleration backend, and source-relative panic file/line details with a location fingerprint when available.',
   crashIncludedTimeline:
-    'When available, a short diagnostic timeline shows model loading, recording startup and Stop stages, elapsed times, and operations that failed or were still running.',
+    'When available, the timeline shows model loading, recording start and stop, elapsed times, and failed or unfinished operations. It can include the live transcription engine, last observed step, success and error times, and error category.',
   crashIncludedExcluded:
     'No audio, recordings, transcripts, summaries, meeting names, database, settings, credentials, usernames, hostnames, or device names.',
   crashSendExplainer:

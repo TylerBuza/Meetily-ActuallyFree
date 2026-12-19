@@ -6,6 +6,7 @@ const onboarding = {
   statusFailed: 'Failed',
   recommended: 'Recommended',
   installedEnableIt: '· Installed; enable it',
+  progressStep: 'Step {number} of {total}',
 
   // Shared permission row
   permissionChecking: 'Checking...',
@@ -17,7 +18,7 @@ const onboarding = {
   // Welcome step
   welcomeTitle: 'Welcome to Meetily',
   welcomeDescription: 'Record. Transcribe. Summarize. All on your device.',
-  welcomeFeaturePrivacy: 'Your data never leaves your device',
+  welcomeFeaturePrivacy: 'Local models keep meeting content on your device. If you choose a cloud provider, it receives content for processing.',
   welcomeFeatureInsights: 'Intelligent summaries & insights',
   welcomeFeatureOffline: 'Works offline, no cloud required',
   updatesTitle: 'Check for updates when Meetily starts?',
