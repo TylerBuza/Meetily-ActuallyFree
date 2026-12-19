@@ -9,22 +9,27 @@ each of eight fixed formats. No meeting, formatted string or date is retained.
 the year. The meeting header includes it for older years. Invalid dates keep
 the former `Date.toLocale*` result; `parseDate` still gives the library a
 separate **Undated** section. The fixed formats contain no time-zone names.
-Each formats local clock fields in UTC using the current zone's offset at
+They format local clock fields in UTC using the current zone's offset at
 the meeting instant. This keeps separately cached days and times consistent
-across zone changes and daylight saving boundaries. Locale changes still
-require a reload; a zone change alone does not force mounted rows to render.
+across zone changes and daylight saving boundaries. JavaScriptCore can
+retain old local fields on a reused `Date`, so year and relative-day labels
+also read a fresh copy of its timestamp. Locale changes still require a reload.
 
 `tests/lib/meeting-titles.test.ts` warms the clock in UTC before switching
 to Los Angeles, Kathmandu and back. It checks automatic, group and legacy
 titles, calendar boundaries, both US daylight saving transitions and invalid
 dates against native locale output. In Chrome 159, switching to Pacific time
 after warming the clock used to yield “Wed, Dec 31 · 2:30 AM” for
-`2026-01-01T02:30:00Z`; the title now reads “Wed, Dec 31 · 6:30 PM”.
+`2026-01-01T02:30:00Z`. The automatic title read back from session storage
+now ends in “6:30 PM”, and `finalLiveTitle` completed it as “6:30–6:45 PM”.
 
 `app/meetings/page.tsx` appends rows to each section in order and gives
 `LibraryRow` stable callbacks. A filter can retain an unchanged row, including
-its menu. Shift-selection reads the current filtered order. New matches still
-mount; the library is not virtualized.
+its menu. The row's memo comparison includes the offset at the meeting time.
+After a zone change the next library render refreshes affected rows, so a
+retained result agrees with one newly mounted by clearing the filter. There
+is no background zone watcher. Shift-selection reads the current filtered
+order. New matches still mount; the library is not virtualized.
 
 From `frontend/`, run `bun test tests/meeting/library-dates.test.tsx` with Bun
 1.3.10. `MEETILY_MEASURE_UI=1` also prints timings. The React test renderer
@@ -174,8 +179,8 @@ turn, late scroll events and the transition to virtualization.
 
 ### Browser checks
 
-A temporary offline fixture bundled the production `LiveSession` and
-meeting page with Bun 1.3.10, React 18.3.1, TanStack, Framer Motion, the
+A temporary offline fixture bundled the production `LiveSession`, library
+and meeting page with Bun 1.3.10, React 18.3.1, TanStack, Framer Motion, the
 app's Tailwind CSS and local Inter font. It used synthetic IPC, navigation,
 recording state and audio time. Headless Chrome 159 on Windows ran the
 actual observers, layout, animations and wheel, mouse and keyboard events

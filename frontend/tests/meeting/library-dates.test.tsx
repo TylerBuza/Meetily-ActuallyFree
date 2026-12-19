@@ -82,6 +82,37 @@ test('library dates omit the year in both row layouts even for prior years; inva
   expect(JSON.stringify(root.toJSON())).not.toContain('Invalid Date');
 });
 
+test('filtering after a zone change keeps retained and remounted library dates consistent', () => {
+  const original = process.env.TZ;
+  const systemZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const created_at = '2022-07-14T02:30:00Z';
+  const filter = (value: string) => act(() => {
+    root.root.findByProps({ 'aria-label': 'Filter meetings' }).props.onChange({ target: { value } });
+  });
+  try {
+    process.env.TZ = 'UTC';
+    meetings.push({ id: 'a', title: 'Keep', created_at }, { id: 'b', title: 'Other', created_at });
+    mount();
+    filter('keep');
+    process.env.TZ = 'America/Los_Angeles';
+    filter('');
+    expect(root.root.findAllByType('li')).toHaveLength(2);
+    const date = new Date(created_at);
+    const day = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const time = date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    for (const row of root.root.findAllByType('li')) {
+      expect(row.findAllByType('p')[1].children).toEqual([day]);
+      expect(row.findAllByType('span').some(span => span.children[0] === `${day}, ${time}`)).toBe(true);
+    }
+  } finally {
+    process.env.TZ = original ?? systemZone;
+    if (original === undefined) {
+      new Date().getTimezoneOffset();
+      delete process.env.TZ;
+    }
+  }
+});
+
 test('filtering 500 dated meetings has bounded formatter construction', () => {
   for (let i = 0; i < 500; i++) {
     meetings.push({ id: String(i), title: `Planning ${i}`, created_at: new Date(2022, 0, i + 1, 11).toISOString() });

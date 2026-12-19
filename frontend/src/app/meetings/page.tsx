@@ -401,6 +401,7 @@ export default function MeetingsPage() {
                       <LibraryRow
                         key={meeting.id}
                         meeting={meeting}
+                        timeZoneOffset={parseDate(meeting.created_at)?.getTimezoneOffset()}
                         selected={selected.has(meeting.id)}
                         selecting={selecting}
                         renaming={renaming === meeting.id}
@@ -492,6 +493,9 @@ const LibraryRow = memo(function LibraryRow({
   onDelete,
 }: {
   meeting: CurrentMeeting;
+  // Part of memo's comparison. Use the offset at this meeting: two zones
+  // with the same offset today may have differed when it was recorded.
+  timeZoneOffset: number | undefined;
   selected: boolean;
   selecting: boolean;
   renaming: boolean;

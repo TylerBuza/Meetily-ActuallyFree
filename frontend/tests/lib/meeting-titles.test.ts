@@ -24,6 +24,10 @@ test('cached dates and automatic titles use the local day and time after zone ch
     process.env.TZ = 'UTC';
     // A library row can warm the time formatter before a title needs a weekday.
     assert.equal(formatTime(early), time(early));
+    // The same Date object can have been used for relative labels before the switch.
+    const later = new Date('2026-01-01T09:30:00Z');
+    assert.equal(early.getTimezoneOffset(), 0);
+    assert.equal(dateSection(early, later), 'Today');
     for (const zone of ['America/Los_Angeles', 'Asia/Kathmandu', 'UTC']) {
       process.env.TZ = zone;
       const local = new Date(early.getTime());
@@ -31,6 +35,10 @@ test('cached dates and automatic titles use the local day and time after zone ch
       assert.equal(defaultMeetingTitle(early), expected);
       assert.equal(defaultMeetingTitle(local), expected);
       assert.equal(displayTitle('New Meeting', local.toISOString()), expected);
+      const end = new Date(early.getTime() + 15 * 60_000);
+      const from = time(local).replace(/\u202f/g, ' ').replace(/\s?(AM|PM)$/i, '');
+      const to = time(end).replace(/\u202f/g, ' ');
+      assert.equal(finalizeDefaultTitle(expected, early, end), `${DEFAULT_PREFIX}${day(local)} · ${from}–${to}`);
       const short = local.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
       assert.equal(formatMonthDay(local), short);
       assert.equal(groupMeetingTitle('Plan', local, [`Plan — ${short}`]), `Plan — ${short}, ${time(local).replace(/\u202f/g, ' ')}`);
@@ -39,6 +47,20 @@ test('cached dates and automatic titles use the local day and time after zone ch
       assert.equal(formatShortDate(local, now), local.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year }));
       assert.equal(dateSection(local, now), local.toLocaleDateString(undefined, { month: 'long', year }));
       assert.equal(formatWhen(local, local), `Today, ${time(local)}`);
+      const relative = zone === 'America/Los_Angeles' ? 'Yesterday' : 'Today';
+      assert.equal(formatWhen(early, later), `${relative}, ${time(local)}`);
+      assert.equal(dateSection(early, later), relative);
+      assert.equal(formatShortDate(early, now), formatShortDate(local, now));
+      assert.equal(dateSection(early, now), dateSection(local, now));
+      if (zone === 'America/Los_Angeles') {
+        // Successive local midnights can be 23 or 25 hours apart.
+        for (const [month, day] of [[2, 8], [10, 1]]) {
+          const date = new Date(2026, month, day, 12);
+          const tomorrow = new Date(2026, month, day + 1, 12);
+          assert.equal(dateSection(date, tomorrow), 'Yesterday');
+          assert.equal(formatWhen(date, tomorrow), `Yesterday, ${time(date)}`);
+        }
+      }
       const limit = new Date((zone === 'America/Los_Angeles' ? -1 : 1) * 8_640_000_000_000_000);
       assert.equal(formatTime(limit), time(limit));
       assert.equal(formatWeekdayDate(limit), day(limit));
