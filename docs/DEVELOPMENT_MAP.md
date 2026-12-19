@@ -544,6 +544,22 @@ depends on a recognizable Key Topics heading or legacy section. Verification
 covers frontend/native builds and the Windows installer payload; a local installer
 is not a published release.
 
+### Local meeting access over MCP
+
+See [LOCAL_MEETING_MCP.md](LOCAL_MEETING_MCP.md) for setup, field permissions,
+trust assumptions, protocol limits and qualification. Settings → Assistant
+access uses `MeetingAccessSettings.tsx` and the main-window commands in
+`frontend/src-tauri/src/mcp_access.rs`. `mcp_access_review` returns an
+opaque revision of the chosen fields and selected transcript identities;
+approval rechecks it. Only the desktop issues or revokes the time-limited
+permission. `frontend/src-tauri/src/main.rs` dispatches
+`--mcp-stdio` before desktop initialization; the `meetily-mcp` crate owns
+the read-only projections, per-request checks and stdio lifecycle. Keep
+the normal startup, migration, global summary search and model paths out
+of the client process. Tests: `cargo test -p meetily-mcp`, its opt-in
+`official_sdk_stdio` test, native `mcp_access::tests` and isolated
+`frontend/tests/settings/{meeting-access,sharing-copy}.test.tsx` groups.
+
 ### Speaker colors in transcripts
 
 `speakerUtils.ts` supplies the shared dot/text palette for the live and post-call

@@ -35,6 +35,8 @@ With local models installed, **recording, transcription, speaker labeling, and s
 
 For summaries, use the built-in local model runner or a local Ollama server. You can instead configure a cloud provider with your own key or use an installed, signed-in Claude Code CLI. Cloud transcription sends audio to the provider; cloud summaries send meeting text. External services have their own privacy terms and may charge. See the [privacy policy](PRIVACY_POLICY.md).
 
+In builds with **Settings → Assistant access**, you can [share selected meetings with a local MCP client](docs/LOCAL_MEETING_MCP.md). Access is off by default and expires automatically. The client may retain results or send them to a cloud model.
+
 Change where audio is saved under **Settings → Recording → Save Location**. The mixed recording (`audio.mp4`) and separate source tracks (`mic.mp4`, `system.mp4`) are distinct from the database that holds your meeting notes and transcripts.
 
 ## What changed over time?

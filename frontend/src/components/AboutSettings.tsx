@@ -40,14 +40,13 @@ export function AboutSettings() {
           <div>
             <h3 className="text-lg font-semibold text-af-text">Meetily · Actually Free</h3>
             <p className="text-sm text-af-text-2">
-              Version {version} · Privacy-first, on-device meeting assistant
+              Version {version} · Local-first meeting assistant
             </p>
           </div>
         </div>
         <p className="mt-4 text-sm text-af-text-2 leading-relaxed">
-          A free, open fork of Meetily that unlocks every feature for everyone. It captures,
-          transcribes and summarizes your meetings entirely on your own machine — with GPU
-          acceleration, bring-your-own-key cloud models, and local-first data ownership.
+          This free, open fork of Meetily can record, transcribe and summarize meetings on your device.
+          Optional cloud providers receive audio or text. Even with local models, assistants can send approved content to other services.
         </p>
       </div>
 
@@ -60,8 +59,8 @@ export function AboutSettings() {
         </div>
         <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-4">
           <Shield className="w-5 h-5 text-af-success mb-2" />
-          <div className="text-sm font-medium text-af-text">Private</div>
-          <div className="text-xs text-af-text-3">No telemetry, nothing leaves your PC</div>
+          <div className="text-sm font-medium text-af-text">Sharing controls</div>
+          <div className="text-xs text-af-text-3">You choose which meetings and fields assistants can read.</div>
         </div>
         <div className="rounded-2xl border border-af-border bg-af-panel-2/40 p-4">
           <Heart className="w-5 h-5 text-pink-500 mb-2" />

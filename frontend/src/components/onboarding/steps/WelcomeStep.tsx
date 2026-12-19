@@ -16,7 +16,7 @@ export function WelcomeStep() {
   const features = [
     {
       icon: Lock,
-      title: 'Your data never leaves your device',
+      title: 'Even with local models, assistants can send approved content to other services.',
     },
     {
       icon: Sparkles,
@@ -47,7 +47,7 @@ export function WelcomeStep() {
   return (
     <OnboardingContainer
       title="Welcome to Meetily"
-      description="Record. Transcribe. Summarize. All on your device."
+      description="Record, transcribe and summarize locally. Cloud providers are optional."
       step={1}
       hideProgress={true}
     >
