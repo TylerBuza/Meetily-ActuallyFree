@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import autoExport from '@/i18n/messages/en/autoExport';
 import type { ExportFormat } from './exportSummary';
 import type { ExportableMeeting } from './meeting-export';
 import type { ExportTurn } from './meeting-export-content';
@@ -30,19 +31,25 @@ export type RenderResult = { bytes: Uint8Array } | { error: 'unsupported' | 'ren
 type Outcome = { state: 'saved' | 'superseded' } | { state: 'failed'; reason: string };
 type Next = { state: 'idle' } | { state: 'ready'; job: AutoExportJob } | Outcome;
 
-export function exportFailure(reason: unknown): string {
+// Share the allowlist with the Settings view; native errors can carry private
+// paths, so the view only retains a safe message key.
+export function exportFailureKey(reason: unknown) {
   switch (reason) {
-    case 'folder': return 'The folder is unavailable or has changed. Reconnect it or choose it again.';
-    case 'selection': return 'Choose the destination folder again.';
-    case 'pattern': return 'Check the filename pattern.';
-    case 'conflict': return 'The file changed outside Meetily. Move it aside before retrying. Your copy was left intact.';
-    case 'write': return 'Check write access, free space and whether the file is open in another app.';
-    case 'too_large': return 'This meeting exceeds the automatic export size limit. Use Export from the meeting.';
-    case 'unsupported': return 'This format cannot display every character. Choose Markdown or text.';
-    case 'render': return 'Could not create the document. Retry or choose a different format.';
-    case 'read': return 'Could not read the saved meeting. Check the transcript and summary before retrying.';
-    default: return 'Could not complete automatic export. Check Settings → General and retry.';
+    case 'folder': return 'failureFolder';
+    case 'selection': return 'failureSelection';
+    case 'pattern': return 'failurePattern';
+    case 'conflict': return 'failureConflict';
+    case 'write': return 'failureWrite';
+    case 'too_large': return 'failureTooLarge';
+    case 'unsupported': return 'failureUnsupported';
+    case 'render': return 'failureRender';
+    case 'read': return 'failureRead';
+    default: return 'failureDefault';
   }
+}
+
+export function exportFailure(reason: unknown): string {
+  return autoExport[exportFailureKey(reason)];
 }
 
 function renderInWorker(job: AutoExportJob, signal: AbortSignal): Promise<RenderResult> {

@@ -9,6 +9,8 @@
  * occurrence. One-off or irregular meetings never produce a schedule.
  */
 
+import type { I18nContextValue } from '@/i18n';
+
 export type Cadence = 'weekly' | 'biweekly';
 
 export interface GroupSchedule {
@@ -38,7 +40,7 @@ const MIN_COVERAGE = 0.6;
 const STALE_AFTER_DAYS: Record<Cadence, number> = { weekly: 17, biweekly: 31 };
 const DAY_MS = 86_400_000;
 
-export const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+export const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
 export const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 /** Days since the epoch for the local calendar date: immune to DST shifts. */
@@ -289,13 +291,21 @@ export function nextOccurrence(
 }
 
 /** "Every Thursday at 12:00", "Every other Mon and Wed at 09:30". */
-export function describeSchedule(schedule: GroupSchedule): string {
-  const days = schedule.weekdays.length === 5 && [1, 2, 3, 4, 5].every((d) => schedule.weekdays.includes(d))
-    ? 'weekday'
-    : schedule.weekdays.length === 1
-      ? WEEKDAY_NAMES[schedule.weekdays[0]]
-      : schedule.weekdays.map((day) => WEEKDAY_SHORT[day]).join(', ');
+export function describeSchedule(schedule: GroupSchedule, t?: I18nContextValue['t']): string {
+  const isWorkweek = schedule.weekdays.length === 5 && [1, 2, 3, 4, 5].every((d) => schedule.weekdays.includes(d));
+  // Keep the same system clock as the time picker, including its 12/24-hour interpretation.
   const time = displayTime(parseTime(schedule.time) ?? 0);
+  if (isWorkweek && t && schedule.cadence === 'weekly') return t('dates.scheduleWeeklyWeekday', { time });
+  const single = schedule.weekdays.length === 1;
+  const days = isWorkweek
+    ? t?.('dates.scheduleWeekday') ?? 'weekday'
+    : schedule.weekdays.map((day) => {
+        const name = WEEKDAY_NAMES[day];
+        if (!name) return '';
+        if (!t) return single ? name : WEEKDAY_SHORT[day];
+        return t(single ? `dates.weekdayLong${name}` : `dates.weekdayShort${name}`);
+      }).join(t?.('dates.weekdayListSeparator') ?? ', ');
+  if (t) return t(schedule.cadence === 'biweekly' ? 'dates.scheduleBiweekly' : 'dates.scheduleWeekly', { days, time });
   return `${schedule.cadence === 'biweekly' ? 'Every other' : 'Every'} ${days} at ${time}`;
 }
 

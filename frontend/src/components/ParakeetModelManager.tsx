@@ -11,6 +11,8 @@ import {
   getModelDisplayName,
   isVisibleParakeetModel
 } from '../lib/parakeet';
+import { tNow, useI18n } from '@/i18n';
+import { modelDownloadPercent, modelErrorDetail } from '@/lib/model-display';
 
 interface ParakeetModelManagerProps {
   selectedModel?: string;
@@ -27,6 +29,7 @@ export function ParakeetModelManager({
   className = '',
   autoSave = false
 }: ParakeetModelManagerProps) {
+  const { t } = useI18n();
   const [models, setModels] = useState<ParakeetModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -45,7 +48,8 @@ export function ParakeetModelManager({
     autoSaveRef.current = autoSave;
   }, [onModelSelect, autoSave]);
 
-  // Initialize and load models
+  // A translating parent can recreate its callback while discovery is pending.
+  // The selection ref above already follows that callback.
   useEffect(() => {
     let disposed = false;
     const initializeModels = async () => {
@@ -57,9 +61,10 @@ export function ParakeetModelManager({
       } catch (err) {
         if (disposed) return;
         console.error('Failed to initialize Parakeet:', err);
-        setError(err instanceof Error ? err.message : 'Failed to load models');
-        toast.error('Failed to load transcription models', {
-          description: err instanceof Error ? err.message : 'Unknown error',
+        const detail = modelErrorDetail(err);
+        setError(detail);
+        toast.error(tNow('modelManagers.failedToLoadTranscriptionModels'), {
+          description: detail || tNow('modelManagers.unknownError'),
           duration: 5000
         });
       } finally {
@@ -156,8 +161,6 @@ export function ParakeetModelManager({
         (event) => {
           if (disposed) return;
           const { modelName, error } = event.payload;
-          const displayInfo = getModelDisplayInfo(modelName);
-          const displayName = displayInfo?.friendlyName || modelName;
 
           setModels(prevModels =>
             prevModels.map(model =>
@@ -176,12 +179,12 @@ export function ParakeetModelManager({
           // Clean up throttle data
           progressThrottleRef.current.delete(modelName);
 
-          toast.error(`Failed to download ${displayName}`, {
+      toast.error(tNow('modelManagers.failedToDownload', { model: getModelDisplayName(modelName) }), {
             id: `download-${modelName}`,
             description: error,
             duration: 6000,
             action: {
-              label: 'Retry',
+              label: tNow('modelManagers.retry'),
               onClick: () => downloadModel(modelName)
             }
           });
@@ -233,8 +236,8 @@ export function ParakeetModelManager({
 
     } catch (err) {
       console.error('Failed to cancel download:', err);
-      toast.error('Failed to cancel download', {
-        description: err instanceof Error ? err.message : 'Unknown error',
+      toast.error(tNow('modelManagers.failedToCancelDownload'), {
+        description: modelErrorDetail(err) || tNow('modelManagers.unknownError'),
         duration: 4000
       });
     }
@@ -242,9 +245,6 @@ export function ParakeetModelManager({
 
   const downloadModel = async (modelName: string) => {
     if (downloadingModels.has(modelName)) return;
-
-    const displayInfo = getModelDisplayInfo(modelName);
-    const displayName = displayInfo?.friendlyName || modelName;
 
     try {
       setDownloadingModels(prev => new Set([...prev, modelName]));
@@ -257,7 +257,7 @@ export function ParakeetModelManager({
         )
       );
 
-      toast.info(`Downloading ${displayName}...`, {
+      toast.info(tNow('modelManagers.downloadingModel', { model: getModelDisplayName(modelName) }), {
         id: `download-${modelName}`,
         description: 'This may take a few minutes',
         duration: 5000  // Auto-dismiss after 5 seconds
@@ -292,17 +292,12 @@ export function ParakeetModelManager({
       if (!saved) return;
     }
 
-    const displayInfo = getModelDisplayInfo(modelName);
-    const displayName = displayInfo?.friendlyName || modelName;
-    toast.success(`Switched to ${displayName}`, {
+    toast.success(tNow('modelManagers.switchedTo', { model: getModelDisplayName(modelName) }), {
       duration: 3000
     });
   };
 
   const deleteModel = async (modelName: string) => {
-    const displayInfo = getModelDisplayInfo(modelName);
-    const displayName = displayInfo?.friendlyName || modelName;
-
     try {
       await ParakeetAPI.deleteCorruptedModel(modelName);
 
@@ -310,8 +305,8 @@ export function ParakeetModelManager({
       const modelList = await ParakeetAPI.getAvailableModels();
       setModels(modelList);
 
-      toast.success(`${displayName} deleted`, {
-        description: 'Model removed to free up space',
+      toast.success(tNow('modelManagers.modelDeleted', { model: getModelDisplayName(modelName) }), {
+        description: tNow('modelManagers.modelRemovedToFreeSpace'),
         duration: 3000
       });
 
@@ -321,8 +316,8 @@ export function ParakeetModelManager({
       }
     } catch (err) {
       console.error('Failed to delete model:', err);
-      toast.error(`Failed to delete ${displayName}`, {
-        description: err instanceof Error ? err.message : 'Delete failed',
+      toast.error(tNow('modelManagers.failedToDelete', { model: getModelDisplayName(modelName) }), {
+        description: modelErrorDetail(err) || tNow('modelManagers.deleteFailed'),
         duration: 4000
       });
     }
@@ -339,10 +334,10 @@ export function ParakeetModelManager({
     );
   }
 
-  if (error) {
+  if (error !== null) {
     return (
       <div className={`bg-af-danger/10 border border-af-danger/35 rounded-lg p-4 ${className}`}>
-        <p className="text-sm text-af-danger">Failed to load models</p>
+        <p className="text-sm text-af-danger">{t('modelManagers.failedToLoadModels')}</p>
         <p className="mt-1 text-xs text-af-danger [overflow-wrap:anywhere]">{error}</p>
       </div>
     );
@@ -358,8 +353,8 @@ export function ParakeetModelManager({
         <TranscriptionModelCard
           key={model.name}
           model={model}
-          displayName={getModelDisplayName(model.name)}
-          tagline={getModelDisplayInfo(model.name)?.tagline ?? model.description}
+          displayName={getModelDisplayName(model.name, t)}
+          tagline={getModelDisplayInfo(model.name, t)?.tagline ?? model.description}
           selected={selectedModel === model.name}
           saving={saving}
           recommended={recommended(model)}

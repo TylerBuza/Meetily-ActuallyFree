@@ -10,6 +10,7 @@ import { OptionalModelDownloads } from '@/components/OptionalModelDownloads';
 import { toast } from 'sonner';
 import { Progress } from '@/components/ui/progress';
 import { getSummaryModelSizeLabel, getSummaryModelSizeMb } from '@/lib/onboarding-summary-model';
+import { tNow, useI18n, type MessageKey } from '@/i18n';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 
@@ -21,10 +22,11 @@ interface DownloadState {
   downloadedMb: number;
   totalMb: number;
   speedMbps: number;
-  error?: string;
+  error?: string | { key: MessageKey };
 }
 
 export function DownloadProgressStep() {
+  const { t } = useI18n();
   const {
     goNext,
     selectedSummaryModel,
@@ -90,7 +92,7 @@ export function DownloadProgressStep() {
         error: message,
       }));
 
-      toast.error('Download retry failed', {
+      toast.error(tNow('onboarding.downloadRetryFailed'), {
         description: message,
       });
     } finally {
@@ -135,11 +137,13 @@ export function DownloadProgressStep() {
       setSummaryState((prev) => ({
         ...prev,
         status: 'error',
-        error: error instanceof Error ? error.message : 'Retry failed',
+        error: !selectedSummaryModel
+          ? { key: 'onboarding.summaryRecommendationNotReady' }
+          : error instanceof Error ? error.message : { key: 'onboarding.retryFailed' },
       }));
 
-      toast.error('Summary model download retry failed', {
-        description: 'Please check your connection and try again.',
+      toast.error(tNow('onboarding.summaryDownloadRetryFailed'), {
+        description: tNow('onboarding.checkConnectionTryAgain'),
       });
     } finally {
       // Allow retry again after 2 seconds
@@ -321,7 +325,8 @@ export function DownloadProgressStep() {
   };
 
   const renderDownloadCard = (
-    title: string,
+    step: number,
+    titleKey: MessageKey,
     modelName: string,
     icon: React.ReactNode,
     state: DownloadState,
@@ -336,7 +341,7 @@ export function DownloadProgressStep() {
             {icon}
           </div>
           <div className="min-w-0">
-            <h3 className="font-medium text-af-text">{title}</h3>
+            <h3 className="font-medium text-af-text">{t('onboarding.downloadStepHeading', { step, title: t(titleKey) })}</h3>
             <p className="mt-1 text-xs font-medium text-af-accent [overflow-wrap:anywhere]">
               {modelName} <span className="whitespace-nowrap text-af-text-3">· {modelSize}</span>
             </p>
@@ -345,7 +350,7 @@ export function DownloadProgressStep() {
         <div className="flex min-h-8 shrink-0 items-center">
           {state.status === 'waiting' && (
             <span className="text-xs text-af-text-3">
-              Waiting…
+              {t('onboarding.waiting')}
             </span>
           )}
           {state.status === 'downloading' && (
@@ -359,7 +364,7 @@ export function DownloadProgressStep() {
             </div>
           )}
           {state.status === 'error' && (
-            <span className="text-sm text-af-danger">Failed</span>
+            <span className="text-sm text-af-danger">{t('onboarding.statusFailed')}</span>
           )}
         </div>
       </div>
@@ -367,7 +372,7 @@ export function DownloadProgressStep() {
       {/* Progress Bar */}
       {state.status === 'downloading' && (
         <div className="space-y-2">
-          <Progress aria-label={`Downloading ${title}`} value={state.progress} className="h-2" />
+          <Progress aria-label={`${t('common.downloading')} ${t(titleKey)}`} value={state.progress} className="h-2" />
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
             <span className="text-af-text-2">
               {state.downloadedMb.toFixed(1)} {sizeUnit} / {state.totalMb.toFixed(1)} {sizeUnit}
@@ -388,10 +393,12 @@ export function DownloadProgressStep() {
 
       {state.status === 'error' && state.error && (
         <div className="mt-2 p-3 bg-af-danger/10 border border-af-danger/35 rounded-md">
-          <p className="text-sm text-af-danger font-medium">Download Error</p>
-          <p className="mt-1 text-xs text-af-danger [overflow-wrap:anywhere]">{state.error}</p>
-          <Button onClick={retry} className="mt-3 w-full" aria-label={`Retry ${title} download`}>
-            Try again
+          <p className="text-sm text-af-danger font-medium">{t('onboarding.downloadError')}</p>
+          <p className="mt-1 text-xs text-af-danger [overflow-wrap:anywhere]">
+            {typeof state.error === 'string' ? state.error : t(state.error.key)}
+          </p>
+          <Button onClick={retry} className="mt-3 w-full" aria-label={`${t('onboarding.downloadTryAgain')}: ${t(titleKey)}`}>
+             {t('onboarding.downloadTryAgain')}
           </Button>
         </div>
       )}
@@ -400,15 +407,16 @@ export function DownloadProgressStep() {
 
   return (
     <OnboardingContainer
-      title="Getting things ready"
-      description="Finish setup while models download in the background. Recording becomes available when the transcription engine is ready."
+      title={t('onboarding.gettingThingsReady')}
+      description={t('onboarding.gettingThingsReadyDescription')}
       step={3}
     >
       <div className="flex flex-col items-center space-y-4">
         {/* Download Cards */}
         <div className="w-full max-w-lg space-y-4">
           {renderDownloadCard(
-            'Transcription model',
+            1,
+            'onboarding.transcriptionEngine',
             PARAKEET_MODEL,
             <Mic className="w-5 h-5 text-af-text-2" />,
             parakeetState,
@@ -417,7 +425,8 @@ export function DownloadProgressStep() {
           )}
 
           {renderDownloadCard(
-            'Summary model',
+            2,
+            'onboarding.summaryEngine',
             selectedSummaryModel || recommendedSummaryModel || 'Selecting recommended model...',
             <Sparkles className="w-5 h-5 text-af-text-2" />,
             summaryState,
@@ -442,7 +451,7 @@ export function DownloadProgressStep() {
             onClick={goNext}
             className="h-11 w-full"
           >
-            Continue
+            {t('onboarding.continue')}
           </Button>
         </div>
       </div>

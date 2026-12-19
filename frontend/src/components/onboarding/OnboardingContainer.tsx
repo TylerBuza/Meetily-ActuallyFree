@@ -4,6 +4,8 @@ import { cn } from '@/lib/utils';
 import { ProgressIndicator } from './shared/ProgressIndicator';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import type { OnboardingContainerProps } from '@/types/onboarding';
+import { useI18n } from '@/i18n';
+import { UiLanguagePicker } from '@/components/settings/UiLanguagePicker';
 
 export function OnboardingContainer({
   title,
@@ -21,6 +23,7 @@ export function OnboardingContainer({
   canGoPrevious = true,
 }: OnboardingContainerProps) {
   const { goToStep, goPrevious, goNext } = useOnboarding();
+  const { t } = useI18n();
 
   const handlePrevious = () => {
     if (onPrevious) {
@@ -50,6 +53,9 @@ export function OnboardingContainer({
         'w-full max-w-2xl h-full max-h-screen flex flex-col px-6 pb-5 pt-[calc(var(--af-chrome-h)+1.25rem)]',
         className,
       )}>
+        <div className="mb-3 flex shrink-0 justify-center">
+          <UiLanguagePicker compact />
+        </div>
         {/* Progress Indicator with Navigation - Fixed */}
         {step && !hideProgress && (
           <div className="relative mb-5 shrink-0">
@@ -58,7 +64,7 @@ export function OnboardingContainer({
               <div className="absolute top-1/2 -translate-y-1/2 left-0 right-0 flex justify-between pointer-events-none">
                 <button
                   onClick={handlePrevious}
-                  aria-label="Previous step"
+                  aria-label={t('common.previous')}
                   disabled={!canGoPrevious || step === 1}
                   className={cn(
                     'pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full border border-af-border-strong bg-af-panel shadow-sm',
@@ -73,7 +79,7 @@ export function OnboardingContainer({
                 <button
                   onClick={handleNext}
                   disabled={!canGoNext}
-                  aria-label={step === totalSteps ? 'Finish' : 'Next'}
+                  aria-label={step === totalSteps ? t('common.finish') : t('common.next')}
                   className={cn(
                     'pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full border border-af-border-strong bg-af-panel shadow-sm',
                     canGoNext

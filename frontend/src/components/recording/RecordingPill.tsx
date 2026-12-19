@@ -13,6 +13,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { Hint } from '@/components/ui/tooltip';
 import { formatClock } from '@/lib/dates';
 import { requestRecordingStop } from '@/lib/recording-launch';
+import { tNow, useI18n } from '@/i18n';
 
 /** Elapsed recording time, excluding pauses (matches the floating bar). */
 export function useRecordingClock(): number {
@@ -21,6 +22,7 @@ export function useRecordingClock(): number {
 }
 
 export function RecordingPill() {
+  const { t } = useI18n();
   const pathname = usePathname();
   const router = useRouter();
   const { isRecording, isPaused, isStopping } = useRecordingState();
@@ -34,7 +36,7 @@ export function RecordingPill() {
     try {
       await invoke(isPaused ? 'resume_recording' : 'pause_recording');
     } catch (error) {
-      toast.error(isPaused ? 'Could not resume the recording' : 'Could not pause the recording', {
+      toast.error(tNow(isPaused ? 'recording.couldNotResume' : 'recording.couldNotPause'), {
         description: error instanceof Error ? error.message : String(error),
       });
     } finally {
@@ -52,31 +54,31 @@ export function RecordingPill() {
           type="button"
           onClick={() => router.push('/')}
           className="group flex h-8 items-center gap-2 rounded-full pl-2 pr-2.5 text-sm transition-colors hover:bg-af-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/60"
-          aria-label="Back to the live recording"
+          aria-label={t('recording.backToLiveRecording')}
         >
           <span className={cn('h-2.5 w-2.5 rounded-full', isPaused ? 'bg-af-warning' : 'bg-af-record')} />
-          <span className={cn('font-semibold', isPaused ? 'text-af-warning' : 'text-af-record')}>{isStopping ? 'Stopping' : isPaused ? 'Paused' : 'Recording'}</span>
+          <span className={cn('font-semibold', isPaused ? 'text-af-warning' : 'text-af-record')}>{t(isStopping ? 'recording.statusStopping' : isPaused ? 'recording.statusPaused' : 'recording.statusRecording')}</span>
           <span className="tabular-nums text-af-text-2">{formatClock(elapsed)}</span>
           <ArrowUpRight className="h-3.5 w-3.5 text-af-text-3 transition-transform duration-150 group-hover:-translate-y-px group-hover:translate-x-px group-hover:text-af-text" />
         </button>
         <span className="mx-0.5 h-5 w-px bg-af-border" />
-        <Hint label={isPaused ? 'Resume' : 'Pause'} side="bottom">
+        <Hint label={t(isPaused ? 'recording.resume' : 'recording.pause')} side="bottom">
           <button
             type="button"
             onClick={togglePause}
             disabled={busy || isStopping}
-            aria-label={isPaused ? 'Resume recording' : 'Pause recording'}
+            aria-label={t(isPaused ? 'recording.resumeRecording' : 'recording.pauseRecording')}
             className="flex h-8 w-8 items-center justify-center rounded-full text-af-text-2 transition-colors hover:bg-af-hover hover:text-af-text disabled:opacity-40"
           >
             {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
           </button>
         </Hint>
-        <Hint label="Stop and save" side="bottom">
+        <Hint label={t('recording.stopAndSave')} side="bottom">
           <button
             type="button"
             onClick={stop}
             disabled={isStopping}
-            aria-label="Stop recording"
+            aria-label={t('recording.stopRecording')}
             className="af-record-button flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-40"
           >
             <Square className="h-3 w-3" fill="currentColor" />

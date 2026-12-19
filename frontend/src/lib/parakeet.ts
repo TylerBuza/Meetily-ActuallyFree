@@ -1,3 +1,6 @@
+import type { MessageKey } from '@/i18n';
+import { tNow } from '@/i18n/translate';
+
 // Types for Parakeet (NVIDIA NeMo) integration
 export interface ParakeetModelInfo {
   name: string;
@@ -37,9 +40,13 @@ export interface ModelDisplayInfo {
   tier: 'fastest' | 'balanced' | 'precise';
 }
 
-export const MODEL_DISPLAY_CONFIG: Record<string, ModelDisplayInfo> = {
+// The catalogue remains static; only the display helpers resolve these keys.
+type DisplayEntry = ModelDisplayInfo & { nameKey: MessageKey; taglineKey: MessageKey };
+export const MODEL_DISPLAY_CONFIG: Record<string, DisplayEntry> = {
   'parakeet-tdt-0.6b-v3-int8': {
     friendlyName: 'Lightning',
+    nameKey: 'modelCatalog.parakeetLightning',
+    taglineKey: 'modelCatalog.parakeetLightningTagline',
     icon: '⚡',
     tagline: 'Real time • Best for speed, great accuracy',
     recommended: true,
@@ -47,12 +54,16 @@ export const MODEL_DISPLAY_CONFIG: Record<string, ModelDisplayInfo> = {
   },
   'parakeet-tdt-0.6b-v2-int8': {
     friendlyName: 'Compact',
+    nameKey: 'modelCatalog.parakeetCompact',
+    taglineKey: 'modelCatalog.parakeetCompactTagline',
     icon: '📦',
     tagline: 'Real time • Smaller size',
     tier: 'balanced'
   },
   'parakeet-tdt-0.6b-v3-fp32': {
     friendlyName: 'Precise',
+    nameKey: 'modelCatalog.parakeetPrecise',
+    taglineKey: 'modelCatalog.parakeetPreciseTagline',
     icon: '🎯',
     tagline: '20x real-time • Higher accuracy',
     tier: 'precise'
@@ -103,14 +114,15 @@ export function getModelIcon(accuracy: ModelAccuracy): string {
 }
 
 // Get user-friendly display name for a model
-export function getModelDisplayName(modelName: string): string {
-  const displayInfo = MODEL_DISPLAY_CONFIG[modelName];
-  return displayInfo?.friendlyName || modelName;
+export function getModelDisplayName(modelName: string, t = tNow): string {
+  return Object.hasOwn(MODEL_DISPLAY_CONFIG, modelName) ? t(MODEL_DISPLAY_CONFIG[modelName].nameKey) : modelName;
 }
 
 // Get model display info (icon, tagline, etc.)
-export function getModelDisplayInfo(modelName: string): ModelDisplayInfo | null {
-  return MODEL_DISPLAY_CONFIG[modelName] || null;
+export function getModelDisplayInfo(modelName: string, t = tNow): ModelDisplayInfo | null {
+  if (!Object.hasOwn(MODEL_DISPLAY_CONFIG, modelName)) return null;
+  const { nameKey, taglineKey, ...display } = MODEL_DISPLAY_CONFIG[modelName];
+  return { ...display, friendlyName: t(nameKey), tagline: t(taglineKey) };
 }
 
 export function getStatusColor(status: ModelStatus): string {
@@ -134,14 +146,14 @@ export function isQuantizedModel(modelName: string): boolean {
 }
 
 // Helper function to get model performance badge
-export function getModelPerformanceBadge(quantization: QuantizationType): { label: string; color: string } {
+export function getModelPerformanceBadge(quantization: QuantizationType, t = tNow): { label: string; color: string } {
   switch (quantization) {
     case 'FP32':
-      return { label: 'Full Precision', color: 'blue' };
+      return { label: t('modelCatalog.badgeFullPrecision'), color: 'blue' };
     case 'Int8':
-      return { label: 'Int8 Quantized', color: 'green' };
+      return { label: t('modelCatalog.badgeInt8Quantized'), color: 'green' };
     default:
-      return { label: 'Standard', color: 'gray' };
+      return { label: t('modelCatalog.badgeStandard'), color: 'gray' };
   }
 }
 

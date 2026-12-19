@@ -321,7 +321,7 @@ fn copy_import_source(
     let meeting_folder = create_meeting_folder(&base_folder, title, false).map_err(|error| {
         anyhow!(
             "Could not create an import folder in '{}': {error}. \
-             Check write access or choose another folder in Settings > Recording.",
+             Check write access or choose another folder in Settings > General.",
             base_folder.display()
         )
     })?;

@@ -1,5 +1,6 @@
 import React from 'react';
 import { Check, Lock, Download, Mic, User, BrainCircuit } from 'lucide-react';
+import { useI18n } from '@/i18n';
 
 interface ProgressIndicatorProps {
   current: number;
@@ -16,6 +17,7 @@ const steps = [
 ];
 
 export function ProgressIndicator({ current, total, onStepClick }: ProgressIndicatorProps) {
+  const { t } = useI18n();
   const visibleSteps = Array.from({ length: total }, (_, i) => i + 1);
 
   return (
@@ -32,11 +34,11 @@ export function ProgressIndicator({ current, total, onStepClick }: ProgressIndic
             <React.Fragment key={step}>
               {/* Step Circle */}
               <button
+                aria-label={t('onboarding.progressStep', { number: step, total })}
+                aria-current={isActive ? 'step' : undefined}
                 onClick={() => isClickable && onStepClick(step)}
                 disabled={!isClickable}
-                aria-label={`${name}, step ${step} of ${total}${isCompleted ? ', complete' : ''}`}
                 title={name}
-                aria-current={isActive ? 'step' : undefined}
                 className={`flex h-8 w-8 items-center justify-center rounded-full ${
                   isCompleted
                     ? 'bg-af-success/10 text-af-success'

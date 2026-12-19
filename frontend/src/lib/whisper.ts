@@ -1,3 +1,5 @@
+import { tNow } from '@/i18n/translate';
+
 // Types for whisper-rs integration
 export interface ModelInfo {
   name: string;
@@ -174,24 +176,24 @@ export function isQuantizedModel(modelName: string): boolean {
 }
 
 // Helper function to get model performance badge
-export function getModelPerformanceBadge(modelName: string): { label: string; color: string } {
+export function getModelPerformanceBadge(modelName: string, t = tNow): { label: string; color: string } {
   const type = getModelType(modelName);
   switch (type) {
     case 'f16':
-      return { label: 'Full Precision', color: 'blue' };
+      return { label: t('modelCatalog.badgeFullPrecision'), color: 'blue' };
     case 'q5_1':
-      return { label: 'Balanced+', color: 'green' };
+      return { label: t('modelCatalog.badgeBalancedPlus'), color: 'green' };
     case 'q5_0':
-      return { label: 'Balanced', color: 'green' };
+      return { label: t('modelCatalog.badgeBalanced'), color: 'green' };
     case 'q4_0':
-      return { label: 'Fast', color: 'orange' };
+      return { label: t('modelCatalog.badgeFast'), color: 'orange' };
     default:
-      return { label: 'Standard', color: 'gray' };
+      return { label: t('modelCatalog.badgeStandard'), color: 'gray' };
   }
 }
 
 // Helper function to get concise tagline for model (similar to Parakeet style)
-export function getModelTagline(modelName: string, speed: ProcessingSpeed, accuracy: ModelAccuracy): string {
+export function getModelTagline(modelName: string, speed: ProcessingSpeed, accuracy: ModelAccuracy, t = tNow): string {
   const isQuantized = isQuantizedModel(modelName);
   const baseName = getModelBaseName(modelName);
 
@@ -199,46 +201,46 @@ export function getModelTagline(modelName: string, speed: ProcessingSpeed, accur
   let speedText = '';
   switch (speed) {
     case 'Very Fast':
-      speedText = 'Real time';
+      speedText = t('modelCatalog.speedRealTime');
       break;
     case 'Fast':
-      speedText = 'Fast processing';
+      speedText = t('modelCatalog.speedFastProcessing');
       break;
     case 'Medium':
-      speedText = 'Moderate speed';
+      speedText = t('modelCatalog.speedModerate');
       break;
     case 'Slow':
-      speedText = 'Slower processing';
+      speedText = t('modelCatalog.speedSlower');
       break;
   }
 
   // Key feature based on model and accuracy
   let featureText = '';
   if (baseName === 'large-v3') {
-    featureText = 'Most accurate';
+    featureText = t('modelCatalog.featureMostAccurate');
   } else if (baseName === 'large-v3-turbo') {
-    featureText = 'Best accuracy with speed';
+    featureText = t('modelCatalog.featureBestAccuracyWithSpeed');
   } else if (baseName === 'medium') {
-    featureText = accuracy === 'High' ? 'Professional quality' : 'Balanced quality';
+    featureText = t(accuracy === 'High' ? 'modelCatalog.featureProfessionalQuality' : 'modelCatalog.featureBalancedQuality');
   } else if (baseName === 'small') {
-    featureText = 'Good accuracy';
+    featureText = t('modelCatalog.featureGoodAccuracy');
   } else if (baseName === 'base') {
-    featureText = 'Balanced quality';
+    featureText = t('modelCatalog.featureBalancedQuality');
   } else if (baseName === 'tiny') {
-    featureText = 'Fastest option';
+    featureText = t('modelCatalog.featureFastestOption');
   }
 
   // Add quantization note if applicable
   if (isQuantized) {
     const quantType = getModelType(modelName);
     if (quantType === 'q5_0') {
-      featureText += ', optimized';
+      featureText = t('modelCatalog.featureOptimized', { feature: featureText });
     } else if (quantType === 'q4_0') {
-      featureText += ', ultra fast';
+      featureText = t('modelCatalog.featureUltraFast', { feature: featureText });
     }
   }
 
-  return `${speedText} • ${featureText}`;
+  return t('modelCatalog.tagline', { speed: speedText, feature: featureText });
 }
 
 // Group models by their base name for better UI organization

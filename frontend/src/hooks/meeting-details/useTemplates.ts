@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { tNow } from '@/i18n/translate';
 import { listTemplates, onTemplatesChanged, waitForTemplateChange, type TemplateInfo } from '@/lib/summary-templates';
 
 export function useTemplates(meetingId?: string) {
@@ -50,7 +51,7 @@ export function useTemplates(meetingId?: string) {
     const chosen = availableTemplates.find(template => template.id === id);
     if (!meetingId || !chosen) return;
     setSelection(chosen.isDefault ? null : { meetingId, id });
-    toast.success(`Using “${name}” for this meeting`);
+    toast.success(tNow('feedback.usingTemplateForSummary', { template: name }));
   }, [availableTemplates, meetingId]);
 
   // The picker shows the current default; only an explicit choice belongs in

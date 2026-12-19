@@ -8,43 +8,44 @@ import { getDownloadTotalMb } from '@/lib/onboarding-summary-model';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { useOptionalModelDownloads } from '@/contexts/OptionalModelDownloadsContext';
 import { Progress } from '@/components/ui/progress';
+import { tNow, useI18n, type I18nContextValue, type MessageKey } from '@/i18n';
 
 interface DownloadProgress {
   modelName: string;
-  displayName: string;
+  displayNameKey?: MessageKey;
   progress: number;
   downloadedMb?: number;
   totalMb?: number;
   speedMbps?: number;
   status: 'downloading' | 'activating' | 'completed' | 'error' | 'cancelled';
-  detail?: string;
+  verifying?: boolean;
   unitLabel?: string;
   error?: string;
 }
 
 // Categorize error messages for better user experience
-function categorizeError(error: string): string {
+function categorizeError(error: string, t: I18nContextValue['t']): string {
   const lowerError = error.toLowerCase();
 
   if (lowerError.includes('network') ||
     lowerError.includes('connection') ||
     lowerError.includes('timeout') ||
     lowerError.includes('failed to start download')) {
-    return 'Network error - Check your internet connection';
+    return t('shell.networkError');
   }
 
   if (lowerError.includes('status:') || lowerError.includes('http')) {
-    return 'Server error - Download temporarily unavailable';
+    return t('shell.serverError');
   }
 
   if (lowerError.includes('disk') ||
     lowerError.includes('write') ||
     lowerError.includes('file')) {
-    return 'Storage error - Check available disk space';
+    return t('shell.storageError');
   }
 
   if (lowerError.includes('invalid') || lowerError.includes('validation')) {
-    return 'File validation failed - Please retry download';
+    return t('shell.validationError');
   }
 
   // Fallback to original error
@@ -52,8 +53,14 @@ function categorizeError(error: string): string {
 }
 
 function DownloadProgressRow({ download }: { download: DownloadProgress }) {
+  const { t } = useI18n();
   const unitLabel = download.unitLabel ?? 'MB';
-  const detail = download.status === 'activating' ? 'Enabling model…' : download.detail ?? 'Downloading…';
+  // Redraw even a stalled transfer in the new language. Listener ownership,
+  // toast IDs and progress are independent of the text shown here.
+  const displayName = download.displayNameKey
+    ? t(download.displayNameKey, { model: download.modelName }) : download.modelName;
+  const detail = download.status === 'activating' ? t('shell.enablingModel')
+    : download.verifying ? t('feedback.verifyingDownload') : t('common.downloading');
 
   return (
     <div className="flex w-full min-w-0 items-center gap-3 p-3">
@@ -62,10 +69,10 @@ function DownloadProgressRow({ download }: { download: DownloadProgress }) {
       </div>
       <div className="min-w-0 flex-1">
         <p className="mb-1.5 text-[13px] font-semibold text-af-text [overflow-wrap:anywhere]">
-          {download.displayName}
+          {displayName}
         </p>
         <Progress
-          aria-label={download.displayName}
+          aria-label={displayName}
           value={download.progress}
           aria-valuetext={`${detail} ${Math.round(download.progress)}%`}
           className="mb-1.5"
@@ -129,15 +136,18 @@ export function useDownloadProgressToast() {
   // Retain the previous snapshot only; a retry can then emit the same result.
   const previous = useRef(new Map<string, DownloadProgress>());
   useEffect(() => {
-    downloads.forEach(({ modelName, status, displayName, error }) => {
+    downloads.forEach(({ modelName, status, displayNameKey, error }) => {
       if (previous.current.get(modelName)?.status === status) return;
       const id = `download-${modelName}`;
+      const displayName = displayNameKey ? tNow(displayNameKey, { model: modelName }) : modelName;
       if (status === 'completed') {
-        toast.success('Download complete', { id, description: displayName, duration: 3000 });
+        toast.success(tNow('shell.downloadComplete'), { id, description: displayName, duration: 3000 });
       } else if (status === 'cancelled') {
-        toast.info('Download cancelled', { id, description: displayName, duration: 5000 });
+        toast.info(tNow('shell.downloadCancelled'), { id, description: displayName, duration: 5000 });
       } else if (status === 'error') {
-        toast.error(`Download failed: ${displayName}`, { id, description: error, duration: 10000 });
+        toast.error(`${tNow('shell.downloadFailed')}: ${displayName}`, {
+          id, description: error ? categorizeError(error, tNow) : undefined, duration: 10000,
+        });
       }
     });
     previous.current = downloads;
@@ -157,7 +167,7 @@ export function useDownloadProgressToast() {
 
       const downloadData: DownloadProgress = {
         modelName,
-        displayName: `Transcription Model (${modelName})`,
+        displayNameKey: 'shell.transcriptionModel',
         progress,
         downloadedMb: downloaded_mb,
         totalMb: total_mb,
@@ -185,7 +195,7 @@ export function useDownloadProgressToast() {
         const { modelName } = event.payload;
         const downloadData: DownloadProgress = {
           modelName,
-          displayName: `Transcription Model (${modelName})`,
+          displayNameKey: 'shell.transcriptionModel',
           progress: 100,
           status: 'completed',
         };
@@ -201,10 +211,10 @@ export function useDownloadProgressToast() {
         const { modelName, error } = event.payload;
         const downloadData: DownloadProgress = {
           modelName,
-          displayName: `Transcription Model (${modelName})`,
+          displayNameKey: 'shell.transcriptionModel',
           progress: 0,
           status: 'error',
-          error: categorizeError(error),
+          error,
         };
         updateDownload(modelName, downloadData);
         // Clean up after 11 seconds (error toast duration is 10s + 1s buffer)
@@ -234,7 +244,7 @@ export function useDownloadProgressToast() {
 
       const downloadData: DownloadProgress = {
         modelName: model,
-        displayName: `Summary Model (${model})`,
+        displayNameKey: 'shell.summaryModel',
         progress: progress ?? 0,
         downloadedMb: downloaded_mb ?? 0,
         totalMb: getDownloadTotalMb(total_mb, model),
@@ -247,7 +257,7 @@ export function useDownloadProgressToast() {
             : status === 'error'
               ? 'error'
               : 'downloading',
-        error: status === 'error' ? categorizeError(error || 'Download failed') : undefined,
+        error: status === 'error' ? error : undefined,
       };
 
       updateDownload(model, downloadData);
@@ -333,10 +343,10 @@ export function DownloadProgressToastProvider() {
     if (job.status !== 'downloading' && job.status !== 'activating') return [];
     return [{
       modelName: `optional-${model}`,
-      displayName: model === 'whisper' ? 'Whisper · Post-call transcription' : 'Nemotron · Speaker identification',
+      displayNameKey: model === 'whisper' ? 'shell.whisperDescription' : 'shell.nemotronDescription',
       progress: job.progress,
       status: job.status,
-      detail: job.detail,
+      verifying: job.verifying,
     }];
   });
   const activeDownloads = [

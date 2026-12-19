@@ -56,9 +56,9 @@ transcript words to represent overlap. The original times remain intact.
 
 ## Native queue integration (#80)
 
-Keep #80's `diarization::rerun_meeting(pool, meeting_id, audio_path,
+The queue and the manual command share `diarization::rerun_meeting(pool, meeting_id, audio_path,
 num_speakers, threshold, engine, optional_pass)` as the shared command and queue
-entry point. Reconcile these overlap points:
+entry point:
 
 1. **`diarization/mod.rs`: selection and inference.** Resolve
    `RecordingAudio::resolve(folder.as_deref(), audio_path.as_deref().map(Path::new))`
@@ -67,14 +67,12 @@ entry point. Reconcile these overlap points:
    Profile keys are raw system channels; do not offset them by microphone
    channels. Propagate the checked `clustering::agglomerative` result at
    both offline clustering calls and the microphone enrollment check.
-2. **`diarization/mod.rs`: write boundary.** The direct command here calls
-   `attribution::apply_labels`, which owns its transaction. For a queued pass,
-   use `attribution::apply_labels_in_transaction(&mut tx, meeting_id,
-   timeline, profiles, solo)` at #80's `persist_speaker_labels` boundary.
-   Both return `Result<Vec<(String, String)>>` (row ID, display label).
-   Keep #80's verified transaction and commit/rollback ownership. Read and
-   update labels and links within that same transaction; call
-   `mirror_transcripts` and enroll `mic_embeddings` only after commit.
+2. **`diarization/mod.rs`: write boundary.** Both use
+   `attribution::apply_labels_in_transaction`. The queued pass checks its
+   transcript revision while holding the writer transaction, then claims
+   publication. Labels and links are written together; JSON mirroring and
+   voiceprint enrollment follow a successful commit. The SQLite hooks own
+   automatic export notification.
 3. **`audio/retranscription.rs`, `audio/import.rs`, and `audio/common.rs`:**
    Supply #80's checkpoint to `split_segment_at_silence` and propagate its
    `Result` before mapping each retained fragment to its input track.

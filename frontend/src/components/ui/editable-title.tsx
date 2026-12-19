@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Pencil } from 'lucide-react';
+import { useI18n } from '@/i18n';
+import { isComposing } from '@/lib/keyboard';
 import { cn } from '@/lib/utils';
 
 /**
@@ -12,7 +14,7 @@ import { cn } from '@/lib/utils';
 export function EditableTitle({
   value,
   onCommit,
-  label = 'Title',
+  label,
   className,
 }: {
   value: string;
@@ -20,6 +22,8 @@ export function EditableTitle({
   label?: string;
   className?: string;
 }) {
+  const { t } = useI18n();
+  const fieldLabel = label ?? t('ui.title');
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
   const ref = useRef<HTMLInputElement>(null);
@@ -61,7 +65,7 @@ export function EditableTitle({
           void commit();
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+          if (isComposing(event) || (event.key !== 'Enter' && event.key !== 'Escape')) return;
           event.preventDefault();
           returnFocus.current = true;
           if (event.key === 'Enter') void commit();
@@ -70,7 +74,7 @@ export function EditableTitle({
             setEditing(false);
           }
         }}
-        aria-label={label}
+        aria-label={fieldLabel}
         className={cn(
           '-ml-1.5 h-8 w-full min-w-0 rounded-md border border-af-accent bg-af-panel-2 px-1.5 text-lg font-semibold tracking-tight text-af-text outline-none',
           className,
@@ -84,7 +88,7 @@ export function EditableTitle({
       type="button"
       onClick={() => setEditing(true)}
       className="group/title -ml-1.5 flex min-w-0 max-w-full items-center gap-2 justify-self-start rounded-md px-1.5 py-0.5 text-left hover:bg-af-hover"
-      aria-label={`${label}: ${value}. Click to rename`}
+      aria-label={t('ui.clickToRename', { label: fieldLabel, value })}
       title={value}
     >
       <h1 className={cn('truncate text-lg font-semibold tracking-tight text-af-text', className)}>{value}</h1>

@@ -10,6 +10,8 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { fieldClass } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { displayTime, formatTime, parseTime, parseTypedTime, usesTwelveHourClock } from '@/lib/schedule';
+import { useI18n } from '@/i18n';
+import { isComposing, preventImeDismiss } from '@/lib/keyboard';
 
 const STEP = 15;
 const ROW_HEIGHT = 32;
@@ -23,6 +25,7 @@ export interface TimePickerProps {
 }
 
 export function TimePicker({ value, onChange, disabled, className, 'aria-label': ariaLabel }: TimePickerProps) {
+  const { t } = useI18n();
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState('');
   const [active, setActive] = React.useState(0);
@@ -102,6 +105,7 @@ export function TimePicker({ value, onChange, disabled, className, 'aria-label':
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isComposing(event)) return;
     const steps: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: 4, PageUp: -4 };
     if (event.key in steps) {
       event.preventDefault();
@@ -123,13 +127,14 @@ export function TimePicker({ value, onChange, disabled, className, 'aria-label':
           className={cn(fieldClass, 'inline-flex w-36 items-center gap-2 px-2.5 text-left', open && 'border-af-accent ring-[3px] ring-af-accent/15', className)}
         >
           <Clock className="h-4 w-4 shrink-0 text-af-text-3" />
-          <span className="flex-1 truncate tabular-nums">{current === null ? 'Pick a time' : displayTime(current)}</span>
+          <span className="flex-1 truncate tabular-nums">{current === null ? t('ui.pickATime') : displayTime(current)}</span>
           <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 text-af-text-4 transition-transform duration-150', open && 'rotate-180')} />
         </button>
       </PopoverTrigger>
       <PopoverContent
         align="start"
         className="w-48 p-1"
+        onEscapeKeyDown={preventImeDismiss}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           inputRef.current?.focus();
@@ -143,16 +148,17 @@ export function TimePicker({ value, onChange, disabled, className, 'aria-label':
             aria-controls={listId}
             aria-activedescendant={`${listId}-${active}`}
             aria-invalid={invalid}
-            aria-label="Type a time"
+            aria-describedby={invalid ? `${listId}-error` : undefined}
+            aria-label={t('ui.typeATime')}
             value={query}
             onChange={(event) => onQueryChange(event.target.value)}
             onKeyDown={onKeyDown}
-            placeholder="Type a time"
+            placeholder={t('ui.typeATime')}
             className="h-8 min-w-0 flex-1 bg-transparent text-[13px] text-af-text outline-none placeholder:text-af-text-4"
           />
           {query.trim() && (
-            <span className={cn('shrink-0 text-[11px] tabular-nums', invalid ? 'text-af-danger' : 'text-af-text-3')}>
-              {invalid ? 'Not a time' : displayTime(typed!)}
+            <span id={invalid ? `${listId}-error` : undefined} className={cn('shrink-0 text-[11px] tabular-nums', invalid ? 'text-af-danger' : 'text-af-text-3')}>
+              {invalid ? t('ui.notATime') : displayTime(typed!)}
             </span>
           )}
         </div>
@@ -161,7 +167,7 @@ export function TimePicker({ value, onChange, disabled, className, 'aria-label':
           ref={attachList}
           id={listId}
           role="listbox"
-          aria-label="Times"
+          aria-label={t('ui.timeSuggestions')}
           className="relative max-h-56 overflow-y-auto overscroll-contain"
         >
           {slots.map((minutes, index) => {

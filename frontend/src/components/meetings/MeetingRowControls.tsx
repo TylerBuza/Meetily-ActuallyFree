@@ -19,6 +19,8 @@ import { useWorkspace } from '@/contexts/WorkspaceContext';
 import type { MeetingListActions } from '@/hooks/useMeetingList';
 import { moveMeetingsToGroup } from '@/lib/meeting-actions';
 import { cn } from '@/lib/utils';
+import { isComposing } from '@/lib/keyboard';
+import { useI18n } from '@/i18n';
 
 type RowControls = {
   meeting: CurrentMeeting;
@@ -30,6 +32,7 @@ type RowControls = {
 export function MeetingRowTitle({
   meeting, title, actions, sidebar, renaming, active,
 }: RowControls & { renaming: boolean; active?: boolean }) {
+  const { t } = useI18n();
   const button = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   useLayoutEffect(() => {
@@ -47,7 +50,7 @@ export function MeetingRowTitle({
         onFocus={(event) => event.currentTarget.select()}
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+          if (isComposing(event) || (event.key !== 'Enter' && event.key !== 'Escape')) return;
           event.preventDefault();
           event.stopPropagation();
           returnFocus.current = true;
@@ -56,7 +59,7 @@ export function MeetingRowTitle({
         onBlur={(event) => {
           if (!returnFocus.current) void actions.finishRename(meeting, event.currentTarget.value);
         }}
-        aria-label="Meeting title"
+        aria-label={t('meeting.meetingTitle')}
         className={cn(
           'rounded-md border border-af-accent bg-af-panel-2 text-af-text outline-none',
           sidebar ? '-mx-1 h-6 w-[calc(100%+0.5rem)] px-1 text-[13px]' : 'h-7 w-full px-2 text-sm',
@@ -73,7 +76,7 @@ export function MeetingRowTitle({
       title={title}
       onDoubleClick={() => actions.startRename(meeting.id)}
       onKeyDown={(event) => {
-        if (event.key !== 'F2') return;
+        if (event.key !== 'F2' || isComposing(event)) return;
         event.preventDefault();
         actions.startRename(meeting.id);
       }}
@@ -119,6 +122,7 @@ function GroupChoices({ meeting }: { meeting: CurrentMeeting }) {
 export function MeetingRowMenu({
   meeting, title, actions, sidebar, onExport,
 }: RowControls & { onExport?: (ids: string[]) => void }) {
+  const { t } = useI18n();
   const [mounted, setMounted] = useState(false);
   const renaming = useRef(false);
   const focusFirst = useRef(false);
@@ -130,7 +134,7 @@ export function MeetingRowMenu({
   const trigger = (
     <button
       type="button"
-      aria-label={`Actions for ${title}`}
+      aria-label={t('home.actionsFor', { title })}
       aria-haspopup="menu"
       {...(!mounted && { 'aria-expanded': false })}
       onClick={(event) => {
@@ -187,7 +191,7 @@ export function MeetingRowMenu({
           actions.startRename(meeting.id);
         }}>
           <Pencil />
-          Rename
+          {t('common.rename')}
         </DropdownMenuItem>
         <DropdownMenuSub>
           <DropdownMenuSubTrigger>

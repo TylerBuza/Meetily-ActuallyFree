@@ -35,11 +35,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { createGroupFromPicker, GroupChip, GroupDot, groupOptions } from '@/components/groups/GroupBits';
 import { ExportMeetingsDialog } from '@/components/meetings/ExportMeetingsDialog';
 import { MeetingRowMenu, MeetingRowTitle } from '@/components/meetings/MeetingRowControls';
-import { dateSection, formatDuration, formatMonthDay, formatTime, parseDate } from '@/lib/dates';
+import { dateSection, dateSectionKey, formatDuration, formatMonthDay, formatTime, parseDate } from '@/lib/dates';
 import { displayTitle } from '@/lib/meeting-titles';
 import { deleteMeetings, moveMeetingsToGroup } from '@/lib/meeting-actions';
 import { onWorkspaceChange, type GroupSummary } from '@/lib/workspace-api';
 import type { PersonProfile } from '@/types';
+import { useI18n, type I18nContextValue } from '@/i18n';
 
 type Sort = 'newest' | 'oldest' | 'longest';
 type Range = 'any' | 'week' | 'month' | 'year';
@@ -48,15 +49,16 @@ const RANGE_DAYS: Record<Range, number | null> = { any: null, week: 7, month: 31
 const ALL_GROUPS = '__all__';
 const NO_GROUP = '__none__';
 
-function totalDuration(meetings: CurrentMeeting[]): string {
+function totalDuration(meetings: CurrentMeeting[], t: I18nContextValue['t']): string {
   const seconds = meetings.reduce((sum, meeting) => sum + (meeting.duration_seconds ?? 0), 0);
   const hours = Math.floor(seconds / 3600);
-  if (hours >= 1) return `${hours} hour${hours === 1 ? '' : 's'} recorded`;
+  if (hours >= 1) return t(hours === 1 ? 'home.hoursRecordedOne' : 'home.hoursRecordedMany', { count: hours });
   const minutes = Math.round(seconds / 60);
-  return minutes > 0 ? `${minutes} min recorded` : '';
+  return minutes > 0 ? t('home.minutesRecorded', { count: minutes }) : '';
 }
 
 export default function MeetingsPage() {
+  const { locale, t } = useI18n();
   const router = useRouter();
   const { meetings, meetingsStatus, refetchMeetings } = useSidebar();
   const { groups, groupById, people } = useWorkspace();
@@ -112,13 +114,17 @@ export default function MeetingsPage() {
         .map((person) => ({
           value: person.id,
           label: person.displayName,
-          description: [person.role, person.company, `${person.meetingCount} meeting${person.meetingCount === 1 ? '' : 's'}`]
+          description: [
+            person.role,
+            person.company,
+            t(person.meetingCount === 1 ? 'home.meetingCountOne' : 'home.meetingCountMany', { count: person.meetingCount }),
+          ]
             .filter(Boolean)
             .join(' · '),
           keywords: [person.company ?? '', person.role ?? '', person.email ?? ''].filter(Boolean),
           icon: <Avatar name={person.displayName} size="xs" />,
         })),
-    [people, personFilter],
+    [people, personFilter, t],
   );
 
   const personLoading = personFilter !== null && personMeetings === null;
@@ -149,18 +155,20 @@ export default function MeetingsPage() {
     });
   }, [meetings, query, groupFilter, personFilter, personMeetings, range, sort, groupById]);
 
+  // Translate the heading at render time. Regrouping on a language change
+  // (especially over midnight) would unmount an inline rename and lose its draft.
   const sections = useMemo(() => {
-    if (sort === 'longest') return [{ title: 'Longest first', meetings: filtered }];
     const now = new Date();
-    const map = new Map<string, CurrentMeeting[]>();
+    if (sort === 'longest') return [{ key: 'longest', date: null, now, meetings: filtered }];
+    const map = new Map<string, { key: string; date: Date | null; now: Date; meetings: CurrentMeeting[] }>();
     for (const meeting of filtered) {
       const date = parseDate(meeting.created_at);
-      const title = date ? dateSection(date, now) : 'Undated';
-      const entries = map.get(title);
-      if (entries) entries.push(meeting);
-      else map.set(title, [meeting]);
+      const key = date ? dateSectionKey(date, now) : 'undated';
+      const section = map.get(key);
+      if (section) section.meetings.push(meeting);
+      else map.set(key, { key, date, now, meetings: [meeting] });
     }
-    return [...map.entries()].map(([title, items]) => ({ title, meetings: items }));
+    return [...map.values()];
   }, [filtered, sort]);
 
   const orderedIds = useMemo(() => filtered.map((meeting) => meeting.id), [filtered]);
@@ -183,9 +191,9 @@ export default function MeetingsPage() {
   }, [meetings, exportIds, groupById]);
 
   const summaryLine = [
-    `${meetings.length} meeting${meetings.length === 1 ? '' : 's'}`,
-    totalDuration(meetings),
-    groups.length > 0 ? `${groups.length} group${groups.length === 1 ? '' : 's'}` : null,
+    t(meetings.length === 1 ? 'home.meetingCountOne' : 'home.meetingCountMany', { count: meetings.length }),
+    totalDuration(meetings, t),
+    groups.length > 0 ? t(groups.length === 1 ? 'home.groupCountOne' : 'home.groupCountMany', { count: groups.length }) : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -194,12 +202,12 @@ export default function MeetingsPage() {
     <div className="h-full overflow-y-auto scroll-pb-24 bg-af-panel">
       <div className="mx-auto w-full max-w-5xl px-5 pb-32 pt-5 pane-md:px-8 pane-md:pt-7">
         <PageHeader
-          title="All meetings"
+            title={t('home.allMeetings')}
           description={meetingsStatus === 'ready' ? summaryLine : '\u00a0'}
           actions={
             <Button variant="secondary" size="sm" onClick={() => openImportDialog()}>
               <FileAudio />
-              Import a recording
+              {t('home.importRecording')}
             </Button>
           }
         />
@@ -210,9 +218,9 @@ export default function MeetingsPage() {
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Filter by title or group"
+              placeholder={t('home.filterByTitleOrGroup')}
               className="pl-9"
-              aria-label="Filter meetings"
+              aria-label={t('home.filterMeetings')}
             />
           </div>
           <Select value={groupFilter} onValueChange={setGroupFilter}>
@@ -220,8 +228,8 @@ export default function MeetingsPage() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ALL_GROUPS}>All groups</SelectItem>
-              <SelectItem value={NO_GROUP}>Not in a group</SelectItem>
+              <SelectItem value={ALL_GROUPS}>{t('home.allGroups')}</SelectItem>
+              <SelectItem value={NO_GROUP}>{t('home.notInAGroup')}</SelectItem>
               {groups.map((group) => (
                 <SelectItem key={group.id} value={group.id}>
                   <span className="flex items-center gap-2">
@@ -248,10 +256,10 @@ export default function MeetingsPage() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="any">Any time</SelectItem>
-              <SelectItem value="week">Past week</SelectItem>
-              <SelectItem value="month">Past month</SelectItem>
-              <SelectItem value="year">Past year</SelectItem>
+              <SelectItem value="any">{t('home.anyTime')}</SelectItem>
+              <SelectItem value="week">{t('home.pastWeek')}</SelectItem>
+              <SelectItem value="month">{t('home.pastMonth')}</SelectItem>
+              <SelectItem value="year">{t('home.pastYear')}</SelectItem>
             </SelectContent>
           </Select>
           <Select value={sort} onValueChange={(value) => setSort(value as Sort)}>
@@ -259,9 +267,9 @@ export default function MeetingsPage() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="newest">Newest first</SelectItem>
-              <SelectItem value="oldest">Oldest first</SelectItem>
-              <SelectItem value="longest">Longest first</SelectItem>
+              <SelectItem value="newest">{t('home.newestFirst')}</SelectItem>
+              <SelectItem value="oldest">{t('home.oldestFirst')}</SelectItem>
+              <SelectItem value="longest">{t('home.longestFirst')}</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -282,13 +290,13 @@ export default function MeetingsPage() {
           ) : meetings.length === 0 ? (
             <EmptyState
               icon={<Library />}
-              title="No meetings yet"
-              description="Recordings and imported audio show up here, ready to sort into groups."
+              title={t('home.noMeetingsYet')}
+              description={t('home.noMeetingsYetDescription')}
               action={
                 <div className="flex gap-2">
-                  <Button onClick={() => router.push('/')}>Start recording</Button>
+                  <Button onClick={() => router.push('/')}>{t('home.startRecording')}</Button>
                   <Button variant="secondary" onClick={() => openImportDialog()}>
-                    Import a recording
+                    {t('home.importRecording')}
                   </Button>
                 </div>
               }
@@ -296,11 +304,11 @@ export default function MeetingsPage() {
           ) : filtered.length === 0 ? (
             <EmptyState
               icon={<Search />}
-              title="No meetings match"
-              description="Try a different word, group, contact or time range."
+              title={t('home.noMeetingsMatch')}
+              description={t('home.noMeetingsMatchDescription')}
               action={
                 <Button variant="secondary" onClick={clearFilters}>
-                  Clear filters
+                  {t('home.clearFilters')}
                 </Button>
               }
             />
@@ -310,21 +318,23 @@ export default function MeetingsPage() {
                 <Checkbox
                   checked={selected.size > 0 && orderedIds.every((id) => selected.has(id)) ? true : selected.size > 0 ? 'indeterminate' : false}
                   onCheckedChange={(checked) => setSelected(checked === true ? new Set(orderedIds) : new Set())}
-                  aria-label="Select all shown"
+                  aria-label={t('home.selectAllShown')}
                 />
                 <span className="flex-1">
-                  {filtersActive ? `${filtered.length} of ${meetings.length} shown` : `${filtered.length} meetings`}
+                  {filtersActive
+                    ? t('home.shownOfTotal', { shown: filtered.length, total: meetings.length })
+                    : t(filtered.length === 1 ? 'home.meetingCountOne' : 'home.meetingCountMany', { count: filtered.length })}
                 </span>
                 {filtersActive && (
                   <button type="button" onClick={clearFilters} className="rounded px-1.5 py-0.5 transition-colors hover:bg-af-hover hover:text-af-text-2">
-                    Clear filters
+                    {t('home.clearFilters')}
                   </button>
                 )}
               </div>
               {sections.map((section) => (
-                <section key={section.title} className="mt-3 first:mt-1">
+                 <section key={section.key} className="mt-3 first:mt-1">
                   <h2 className="px-3 pb-1.5 text-xs font-semibold text-af-text-2">
-                    {section.title}
+                     {sort === 'longest' ? t('home.longestFirst') : section.date ? dateSection(section.date, section.now, locale) : t('home.undated')}
                     <span className="ml-2 font-normal tabular-nums text-af-text-4">{section.meetings.length}</span>
                   </h2>
                   <ul className="overflow-hidden rounded-xl border border-af-border bg-af-panel-2/50">
@@ -351,7 +361,7 @@ export default function MeetingsPage() {
       {selecting && (
         <div className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center" style={{ paddingLeft: 'var(--af-sidebar-width, 16rem)' }}>
           <div className="pointer-events-auto flex animate-af-rise items-center gap-1.5 rounded-2xl border border-af-border-strong bg-af-elevated p-1.5 pl-4 shadow-lg">
-            <span className="mr-2 text-[13px] font-medium tabular-nums text-af-text">{selected.size} selected</span>
+            <span className="mr-2 text-[13px] font-medium tabular-nums text-af-text">{t('home.selectedCount', { count: selected.size })}</span>
             <Combobox
               value={null}
               open={moveOpen}
@@ -360,28 +370,28 @@ export default function MeetingsPage() {
                 const ok = await moveMeetingsToGroup([...selected], groupId, option?.label);
                 if (ok) setSelected(new Set());
               }}
-              options={groupOptions(groups)}
-              clearLabel="Remove from group"
-              searchPlaceholder="Move to group…"
+              options={groupOptions(groups, t)}
+              clearLabel={t('home.removeFromGroup')}
+              searchPlaceholder={t('home.moveToGroupEllipsis')}
               onCreate={createGroupFromPicker}
-              createLabel={(name) => `Create group “${name}”`}
+              createLabel={(name) => t('home.createGroupNamed', { name })}
               side="top"
               trigger={
                 <Button variant="secondary" size="sm" aria-label="Move to group">
                   <FolderInput />
-                  <span className="hidden pane-md:inline">Move to group</span>
+                  {t('home.moveToGroup')}
                 </Button>
               }
             />
             <Button variant="secondary" size="sm" onClick={() => setExportIds([...selected])}>
               <Download />
-              Export
+              {t('home.export')}
             </Button>
             <Button variant="danger-ghost" size="sm" onClick={() => setPendingDelete([...selected])}>
               <Trash2 />
-              Delete
+              {t('common.delete')}
             </Button>
-            <Button variant="ghost" size="icon-sm" onClick={() => setSelected(new Set())} aria-label="Clear selection">
+            <Button variant="ghost" size="icon-sm" onClick={() => setSelected(new Set())} aria-label={t('home.clearSelection')}>
               <X />
             </Button>
           </div>
@@ -394,9 +404,9 @@ export default function MeetingsPage() {
         open={pendingDelete !== null}
         onOpenChange={(next) => !next && setPendingDelete(null)}
         variant="danger"
-        title={pendingDelete && pendingDelete.length > 1 ? `Delete ${pendingDelete.length} meetings?` : 'Delete this meeting?'}
-        description="The transcript, summary, notes, and action items are removed. Audio files stay in your recordings folder."
-        confirmLabel="Delete"
+        title={pendingDelete && pendingDelete.length > 1 ? t('home.deleteMeetingsTitle', { count: pendingDelete.length }) : t('home.deleteMeetingTitle')}
+        description={t('home.deleteMeetingDescription')}
+        confirmLabel={t('common.delete')}
         onConfirm={async () => {
           if (!pendingDelete) return;
           const deleted = await deleteMeetings(pendingDelete);
@@ -424,10 +434,11 @@ const LibraryRow = memo(function LibraryRow({
   actions: MeetingListActions;
   onExport: (ids: string[]) => void;
 }) {
+  const { locale, t } = useI18n();
   const date = parseDate(meeting.created_at);
-  const when = date ? `${formatMonthDay(date)}, ${formatTime(date)}` : '';
-  const duration = formatDuration(meeting.duration_seconds);
-  const title = displayTitle(meeting.title, meeting.created_at);
+  const when = date ? t('dates.dateWithTime', { day: formatMonthDay(date, locale), time: formatTime(date, locale) }) : '';
+  const duration = formatDuration(meeting.duration_seconds, locale);
+  const title = displayTitle(meeting.title, meeting.created_at, t('common.untitledMeeting'));
 
   return (
     <li
@@ -448,7 +459,7 @@ const LibraryRow = memo(function LibraryRow({
             event.stopPropagation();
             actions.toggle(meeting.id, event.shiftKey);
           }}
-          aria-label={selected ? `Deselect ${title}` : `Select ${title}`}
+        aria-label={t(selected ? 'home.deselectNamed' : 'home.selectNamed', { title })}
         />
       </span>
 

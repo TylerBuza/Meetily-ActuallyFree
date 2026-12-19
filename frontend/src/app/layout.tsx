@@ -10,6 +10,8 @@ import { X } from 'lucide-react'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
+import { I18nProvider, tNow, useI18n } from '@/i18n'
+import { UiLanguagePicker } from '@/components/settings/UiLanguagePicker'
 import { listenForMeetings } from '@/lib/meeting-detection'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
@@ -134,7 +136,30 @@ function ConditionalImportDialog({
   );
 }
 
-// export { metadata } from './metadata'
+// Keep language subscriptions outside the startup and recording effects.
+function StartupStatus({ error, retry }: {
+  error: ReturnType<typeof useRecordingStartup>['startupError']
+  retry: () => void
+}) {
+  const { t } = useI18n()
+  return (
+    <main className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--af-bg)] text-af-text">
+      {error && <UiLanguagePicker compact />}
+      <p role="status">{t(error === 'slow' ? 'app.startupSlow' : error === 'failed' ? 'app.startupError' : 'app.checkingSetup')}</p>
+      {error && <button onClick={retry}>{t('common.retry')}</button>}
+    </main>
+  )
+}
+
+function DeviceRetry({ retry }: { retry: () => void }) {
+  const { t } = useI18n()
+  return (
+    <div role="alert" className="fixed inset-x-4 top-12 z-50 mx-auto w-fit rounded-xl border border-af-border bg-af-elevated px-4 py-3 text-sm text-af-text shadow-lg">
+      {t('app.audioSettingsUnavailable')}{' '}
+      <button className="font-semibold underline" onClick={retry}>{t('common.retry')}</button>
+    </div>
+  )
+}
 
 export default function RootLayout({
   children,
@@ -197,7 +222,7 @@ export default function RootLayout({
     let disposed = false;
     let stop: UnlistenFn | undefined;
     void listen<string>('live-diarization-error', event => {
-      toast.error('Live speaker labeling unavailable', { description: event.payload, duration: 10000 });
+      toast.error(tNow('app.liveSpeakerLabelingUnavailable'), { description: event.payload, duration: 10000 });
     }).then(unlisten => { if (disposed) unlisten(); else stop = unlisten; });
     return () => { disposed = true; stop?.(); };
   }, []);
@@ -251,8 +276,8 @@ export default function RootLayout({
       setImportFilePath(audioFile);
       setShowImportDialog(true);
     } else if (paths.length > 0) {
-      toast.error('Please drop an audio file', {
-        description: `Supported formats: ${getAudioFormatsDisplayList()}`
+      toast.error(tNow('app.dropAudioFile'), {
+        description: tNow('app.dropAudioFileDescription', { formats: getAudioFormatsDisplayList() })
       });
     }
   }, []);
@@ -336,7 +361,7 @@ export default function RootLayout({
           <script dangerouslySetInnerHTML={{ __html: inlineChunkErrorHandler }} />
         </head>
         <body className="font-sans antialiased bg-transparent">
-          {children}
+          <I18nProvider>{children}</I18nProvider>
         </body>
       </html>
     )
@@ -350,12 +375,9 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: inlineChunkErrorHandler }} />
       </head>
       <body className="font-sans antialiased">
+        <I18nProvider>
         {!startupResolved || startupError ? (
-          <main className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--af-bg)] text-af-text">
-            <p role="status">{startupError === 'slow' ? 'Setup status is taking longer than expected.'
-              : startupError ? 'Unable to check setup status. Please retry.' : 'Checking setup…'}</p>
-            {startupError && <button onClick={retryStartup}>Retry</button>}
-          </main>
+          <StartupStatus error={startupError} retry={retryStartup} />
         ) : pendingCrashReport ? (
           <>
             <div className="h-screen bg-[var(--af-bg)]" />
@@ -395,12 +417,7 @@ export default function RootLayout({
                                     <GroupEditorHost />
                                     <RecordingNotice onAcknowledged={acknowledgeRecordingNotice} />
                                     {startAllowed && <TrayRecordingStart navigate={navigateToRecorder} />}
-                                    {retryDevices && (
-                                      <div role="alert" className="fixed inset-x-4 top-12 z-50 mx-auto w-fit rounded-xl border border-af-border bg-af-elevated px-4 py-3 text-sm text-af-text shadow-lg">
-                                        Audio settings are unavailable. Retry to enable recording and meeting detection.{' '}
-                                        <button className="font-semibold underline" onClick={retryDevices}>Retry</button>
-                                      </div>
-                                    )}
+                                    {retryDevices && <DeviceRetry retry={retryDevices} />}
                                   </div>
                                 )}
                                 {/* Import audio overlay and dialog */}
@@ -442,6 +459,7 @@ export default function RootLayout({
             },
           }}
         />
+        </I18nProvider>
       </body>
     </html>
   )

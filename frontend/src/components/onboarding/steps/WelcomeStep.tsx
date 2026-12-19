@@ -1,30 +1,32 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Lock, Sparkles, Cpu, RefreshCw } from 'lucide-react';
+import { Lock, Sparkles, Cpu, RefreshCw, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { usePlatform } from '@/hooks/usePlatform';
+import { useI18n, type MessageKey } from '@/i18n';
 
 export function WelcomeStep() {
   const { goNext } = useOnboarding();
   const platform = usePlatform();
+  const { t } = useI18n();
   const updatesSupported = platform !== 'macos';
   const [checkUpdates, setCheckUpdates] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const features = [
+  const features: Array<{ icon: LucideIcon; titleKey: MessageKey }> = [
     {
       icon: Lock,
-      title: 'Even with local models, assistants can send approved content to other services.',
+      titleKey: 'onboarding.welcomeFeaturePrivacy',
     },
     {
       icon: Sparkles,
-      title: 'Intelligent summaries & insights',
+      titleKey: 'onboarding.welcomeFeatureInsights',
     },
     {
       icon: Cpu,
-      title: 'Works offline, no cloud required',
+      titleKey: 'onboarding.welcomeFeatureOffline',
     },
   ];
 
@@ -46,8 +48,8 @@ export function WelcomeStep() {
 
   return (
     <OnboardingContainer
-      title="Welcome to Meetily"
-      description="Record, transcribe and summarize locally. Cloud providers are optional."
+      title={t('onboarding.welcomeTitle')}
+      description={t('onboarding.welcomeDescription')}
       step={1}
       hideProgress={true}
     >
@@ -63,7 +65,7 @@ export function WelcomeStep() {
                     <Icon className="h-4 w-4" />
                   </div>
                 </div>
-                <p className="text-sm text-af-text-2 leading-relaxed">{feature.title}</p>
+                <p className="text-sm text-af-text-2 leading-relaxed">{t(feature.titleKey)}</p>
               </div>
             );
           })}
@@ -75,9 +77,9 @@ export function WelcomeStep() {
               <RefreshCw className="h-3.5 w-3.5 text-af-text-2" />
             </div>
             <div>
-              <h2 className="text-sm font-medium text-af-text">Check for updates when Meetily starts?</h2>
+              <h2 className="text-sm font-medium text-af-text">{t('onboarding.updatesTitle')}</h2>
               <p className="mt-1 text-xs leading-relaxed text-af-text-3">
-                This checks this fork&apos;s GitHub releases. No analytics or usage data is sent.
+                {t('onboarding.updatesDescription')}
               </p>
             </div>
           </div>
@@ -92,7 +94,7 @@ export function WelcomeStep() {
                   : 'border-af-border text-af-text-2 hover:border-af-border-strong'
               }`}
             >
-              Yes, check on launch
+              {t('onboarding.updatesYes')}
             </button>
             <button
               type="button"
@@ -104,7 +106,7 @@ export function WelcomeStep() {
                   : 'border-af-border text-af-text-2 hover:border-af-border-strong'
               }`}
             >
-              No, I&apos;ll check manually
+              {t('onboarding.updatesNo')}
             </button>
           </div>
         </div>}

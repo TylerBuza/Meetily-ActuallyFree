@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useSidebar, type CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { renameMeeting } from '@/lib/meeting-actions';
+import { isComposing } from '@/lib/keyboard';
 
 type Modifiers = Pick<React.MouseEvent, 'shiftKey' | 'metaKey' | 'ctrlKey'>;
 
@@ -30,7 +31,7 @@ export function useMeetingList(orderedIds: string[]) {
   useEffect(() => {
     if (!selecting) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) setSelected(new Set());
+      if (event.key === 'Escape' && !event.defaultPrevented && !isComposing(event)) setSelected(new Set());
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

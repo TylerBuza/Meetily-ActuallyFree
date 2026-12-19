@@ -2,6 +2,7 @@ import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, setSystemTime, test } from 'bun:test';
 import type { MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
+import { LOCALE_STORAGE_KEY, type Locale } from '@/i18n/locales';
 
 // Keep the actual layout, home page, crash/notice/recovery dialogs, providers,
 // Start and meeting listeners. Replace desktop IPC, storage and unrelated UI.
@@ -183,6 +184,12 @@ const mount = () => act(async () => { root = create(app()); });
 const unmount = () => act(async () => { root.unmount(); });
 const button = (text: string) => root.root.findAllByType('button').find(b => b.children.includes(text))?.props;
 const click = (text: string) => act(async () => { void button(text)!.onClick(); });
+const switchWindow = (locale: Locale) => act(async () => {
+  localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+  window.dispatchEvent(Object.assign(new Event('storage'), {
+    key: LOCALE_STORAGE_KEY, newValue: locale, storageArea: localStorage,
+  }));
+});
 const count = (command: string) => commands.filter(name => name === command).length;
 const enableAutomation = () => saveLabsPreferences({ ...defaultLabsPreferences, meetingAutomation: true });
 const expire = () => act(async () => {
@@ -295,10 +302,65 @@ test('a slow report leaves Retry available; an obsolete result cannot replace th
   expect(listeners.get('meeting-detected')?.size).toBe(1);
 });
 
+test('switching at startup, consent and device retry preserves the recovery gate and each native owner', async () => {
+  interruptMeeting();
+  const stale = Promise.withResolvers<unknown>();
+  const notice = Promise.withResolvers<boolean>();
+  checkReport = () => stale.promise;
+  readNotice = () => notice.promise;
+  readDevices = async () => { throw new Error('fixture'); };
+  await mount();
+  await expire();
+  await click('简体中文');
+  expect(JSON.stringify(root.toJSON())).toContain('检查初始设置的时间比预期更长');
+  expect(commands).toEqual(['get_onboarding_status', 'get_pending_crash_report']);
+  checkReport = async () => report;
+  await click('重试');
+  await act(async () => stale.resolve(null));
+  expect(button('忽略')).toBeDefined();
+  await click('English');
+  expect(count('get_recording_preferences')).toBe(0);
+  expect(count('api_next_auto_export')).toBe(0);
+  await click('Ignore');
+  await expire();
+  await click('简体中文');
+  await act(async () => notice.resolve(true));
+  expect(button('我已知晓')).toBeDefined();
+  expect(listMeetings).not.toHaveBeenCalled();
+  expect(count('get_recording_preferences')).toBe(1);
+  expect(count('take_tray_recording_start')).toBe(0);
+  expect(count('start_meeting_detection')).toBe(0);
+  await click('我已知晓');
+  expect(button('恢复')?.disabled).toBe(false);
+  expect(button('Manual')?.disabled).toBe(true);
+  expect(JSON.stringify(root.toJSON())).toContain('音频设置不可用');
+  const before = commands.slice();
+  await switchWindow('en');
+  expect(button('Recover')?.disabled).toBe(false);
+  await switchWindow('zh-CN');
+  expect(commands).toEqual(before);
+  await click('恢复');
+  expect(recovered).toMatchObject([{ meetingTitle: 'Interrupted fixture', transcripts: [{ text: 'Fixture preview', speaker: 'You' }] }]);
+  readDevices = async () => devices;
+  await click('重试');
+  expect(button('Manual')?.disabled).toBe(false);
+  await switchWindow('en');
+  await switchWindow('zh-CN');
+  expect(listMeetings).toHaveBeenCalledTimes(1);
+  expect(count('get_recording_preferences')).toBe(2);
+  expect(count('take_tray_recording_start')).toBe(1);
+  expect(count('start_meeting_detection')).toBe(1);
+  expect(count('stop_meeting_detection')).toBe(0);
+  expect(count('api_next_auto_export')).toBe(1);
+  expect(listeners.get('meeting-detected')?.size).toBe(1);
+  expect(starts).toEqual([]);
+});
+
 test('setup completion leaves startup to the reloaded document and the minibar never subscribes', async () => {
   setup = async () => ({ completed: false });
   await mount();
   await click('Finish setup');
+  expect(count('api_next_auto_export')).toBe(0);
   expect(reload).toHaveBeenCalledTimes(1);
   expect(count('get_pending_crash_report')).toBe(0);
   expect(count('start_meeting_detection')).toBe(0);
@@ -306,6 +368,7 @@ test('setup completion leaves startup to the reloaded document and the minibar n
   setup = async () => ({ completed: true });
   window.location.pathname = '/minibar';
   await act(async () => { root = create(<Layout>Compact bar</Layout>); });
+  expect(count('api_next_auto_export')).toBe(0);
   expect(count('start_meeting_detection')).toBe(0);
   expect(count('api_next_auto_export')).toBe(0);
   await unmount();

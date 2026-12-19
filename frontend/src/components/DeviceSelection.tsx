@@ -3,6 +3,8 @@ import { ChevronRight, Mic, Volume2 } from 'lucide-react';
 import { LiveAudioVisualizer } from './LiveAudioVisualizer';
 import { Popover, PopoverAnchor, PopoverContent } from './ui/popover';
 import { toDeviceOptionValue } from '@/lib/audio-devices';
+import { isComposing, preventImeDismiss } from '@/lib/keyboard';
+import { useI18n } from '@/i18n';
 
 export interface AudioDevice {
   name: string;
@@ -77,6 +79,7 @@ export function AudioDeviceCard({
   /** The device is not used, e.g. while only chosen apps are recorded. */
   hideDevice?: boolean;
 }) {
+  const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const choices = useRef<HTMLDivElement>(null);
   const focusOnOpen = useRef(false);
@@ -170,7 +173,7 @@ export function AudioDeviceCard({
               side="right"
               align="start"
               collisionPadding={12}
-              aria-label={`${label} devices`}
+               aria-label={t('recording.devicesAria', { label })}
               className="max-h-[min(18rem,var(--radix-popover-content-available-height))] w-[280px] max-w-[var(--radix-popover-content-available-width)] overflow-y-auto overscroll-contain p-1"
               onMouseEnter={cancelClose}
               onMouseLeave={scheduleClose}
@@ -179,13 +182,16 @@ export function AudioDeviceCard({
                 if (focusOnOpen.current) focusChoice();
               }}
               onCloseAutoFocus={(event) => event.preventDefault()}
-              onEscapeKeyDown={() => trigger.current?.focus()}
+               onEscapeKeyDown={(event) => {
+                 preventImeDismiss(event);
+                 if (!event.defaultPrevented) trigger.current?.focus();
+               }}
               onInteractOutside={(event) => {
                 if (trigger.current?.contains(event.target as Node)) event.preventDefault();
               }}
             >
               <div ref={choices} role="radiogroup" aria-label={label}>
-                {devices.length === 0 && <p className="px-3 py-3 text-[13px] text-af-text-3">No devices found</p>}
+                 {devices.length === 0 && <p className="px-3 py-3 text-[13px] text-af-text-3">{t('recording.noDevicesFound')}</p>}
                 {devices.map((device) => {
                   const value = toDeviceOptionValue(device);
                   const selected = selectedValue === value;
@@ -224,7 +230,7 @@ export function AudioDeviceCard({
 
       {source && (
         <div className={`px-3.5 py-3${hideDevice ? '' : ' border-t border-[var(--af-border)]'}`}>
-          <div className="mb-2 text-[12px] font-medium text-[var(--af-text-3)]">{hideDevice ? label : 'Record'}</div>
+          <div className="mb-2 text-[12px] font-medium text-[var(--af-text-3)]">{hideDevice ? label : t('recording.recordSection')}</div>
           {source}
         </div>
       )}
@@ -269,7 +275,7 @@ export function AudioDeviceCard({
           />
         )}
         {unavailable && (
-          <p className="mt-2 text-[11px] text-[var(--af-text-3)]">{unavailable} is not connected.</p>
+          <p className="mt-2 text-[11px] text-[var(--af-text-3)]">{t('recording.deviceNotConnected', { device: unavailable })}</p>
         )}
         {note && <p className="mt-2 text-[11px] text-[var(--af-text-3)]">{note}</p>}
       </div>
@@ -319,7 +325,7 @@ function GainSlider({
       aria-valuenow={value}
       aria-valuetext={`${value.toFixed(1)}×`}
       onKeyDown={(event) => {
-        if (disabled) return;
+        if (disabled || isComposing(event)) return;
         if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
           event.preventDefault();
           nudge(1);

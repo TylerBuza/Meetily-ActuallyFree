@@ -2,6 +2,7 @@ import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, expect, mock, test } from 'bun:test';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
+import { I18nProvider, LOCALE_STORAGE_KEY, type Locale } from '@/i18n';
 import { dateSection, formatShortDate, formatTime, formatWeekdayDate, formatWhen, parseDate } from '@/lib/dates';
 
 const empty = () => null;
@@ -11,7 +12,7 @@ const workspace = { groups: [], people: [], groupById: empty };
 const sidebar = { meetings, meetingsStatus: 'ready', setCurrentMeeting: mock((_meeting: CurrentMeeting) => {}) };
 let rowRenders = 0;
 function Checkbox(props: { 'aria-label': string }) {
-  if (props['aria-label'] !== 'Select all shown') rowRenders++;
+  if (!['Select all shown', '全选当前结果'].includes(props['aria-label'])) rowRenders++;
   return null;
 }
 mock.module('next/navigation', () => ({ useRouter: () => router }));
@@ -41,7 +42,10 @@ function mount() {
   Object.defineProperty(globalThis, 'window', {
     configurable: true, value: Object.assign(new EventTarget(), { location: { search: '' } }),
   });
-  act(() => { root = create(<MeetingsPage />); });
+  act(() => { root = create(<I18nProvider><MeetingsPage /></I18nProvider>); });
+}
+function switchWindow(locale: Locale) {
+  act(() => { window.dispatchEvent(Object.assign(new Event('storage'), { key: LOCALE_STORAGE_KEY, newValue: locale })); });
 }
 afterEach(() => {
   act(() => root?.unmount());
@@ -143,6 +147,20 @@ test('filtering 500 dated meetings has bounded formatter construction', () => {
     expect(root.root.findAllByType('li')).toHaveLength(500);
     expect(constructions).toBeLessThanOrEqual(4);
     expect(rowRenders).toBe(0);
+    const english = constructions;
+    switchWindow('zh-CN');
+    expect(constructions - english).toBeLessThanOrEqual(4);
+    const warmed = constructions;
+    const first = root.root.findAllByType('li')[0];
+    expect(JSON.stringify(root.toJSON())).toContain('2023年');
+    switchWindow('en');
+    switchWindow('zh-CN');
+    expect(root.root.findAllByType('li')[0]).toBe(first);
+    rowRenders = 0;
+    act(() => input.props.onChange({ target: { value: 'Planning' } }));
+    expect(rowRenders).toBe(0);
+    expect(constructions).toBe(warmed);
+    switchWindow('en');
   } finally {
     Intl.DateTimeFormat = DateTimeFormat;
     Date.prototype.toLocaleDateString = toLocaleDateString;

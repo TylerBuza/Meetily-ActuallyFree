@@ -13,10 +13,11 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { PermissionWarning } from '@/components/PermissionWarning';
 import { listActionItems, onWorkspaceChange, type ActionItem } from '@/lib/workspace-api';
 import { upcomingGroupMeetings } from '@/lib/schedule';
-import { formatRelativeFuture, formatWhen, parseDate } from '@/lib/dates';
+import { formatLongDate, formatRelativeFuture, formatWhen, parseDate } from '@/lib/dates';
 import { displayTitle } from '@/lib/meeting-titles';
 import { groupColorVar } from '@/lib/group-colors';
 import { launchRecording } from '@/lib/recording-launch';
+import { useI18n } from '@/i18n';
 
 const LIST_LENGTH = 3;
 
@@ -75,6 +76,7 @@ function useOpenItems() {
 }
 
 export function HomeDashboard() {
+  const { locale, t } = useI18n();
   const now = useNow();
   const { groups } = useWorkspace();
   const { meetings, meetingsStatus, refetchMeetings } = useSidebar();
@@ -95,8 +97,10 @@ export function HomeDashboard() {
     [meetings],
   );
 
-  const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).formatToParts(now);
-  const date = now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  const time = new Intl.DateTimeFormat(locale === 'zh-CN' ? locale : undefined, {
+    hour: 'numeric', minute: '2-digit',
+  }).formatToParts(now);
+  const date = formatLongDate(now, locale);
   const hasHistory = meetings.length > 0;
 
   return (
@@ -132,7 +136,7 @@ export function HomeDashboard() {
         ) : hasHistory ? (
           <div className="mt-5 grid divide-y divide-af-border rounded-2xl border border-af-border bg-af-panel-2/50 pane-md:mt-10 pane-md:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] pane-md:divide-x pane-md:divide-y-0">
             {upcoming.length > 0 ? (
-              <Column title="Up next" icon={CalendarClock}>
+              <Column title={t('home.upNext')} icon={CalendarClock}>
                 {upcoming.map(({ group, at }) => {
                   const soon = at.getTime() - now.getTime() <= 10 * 60_000;
                   const scheduled = at.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
@@ -142,14 +146,14 @@ export function HomeDashboard() {
                         type="button"
                         onClick={() => launchRecording(() => undefined, { group: { id: group.id, name: group.name } })}
                         className={`${rowClass} w-full text-left`}
-                        title={`Record a ${group.name} meeting`}
+                    title={t('home.recordGroupMeeting', { group: group.name })}
                         aria-label={`Record a ${group.name} meeting, ${scheduled}`}
                       >
                         <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: groupColorVar(group.color) }} />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm font-medium text-af-text">{group.name}</span>
                           <span className="mt-0.5 block text-xs leading-relaxed text-af-text-3">
-                            {scheduled} · <span className={soon ? 'font-medium text-af-accent' : undefined}>{soon ? 'Now' : formatRelativeFuture(at, now)}</span>
+                          {scheduled} · <span className={soon ? 'font-medium text-af-accent' : undefined}>{soon ? t('home.now') : formatRelativeFuture(at, now, locale)}</span>
                           </span>
                         </span>
                         <span className="grid h-7 w-7 shrink-0 place-items-center self-center rounded-full bg-af-record/10 text-af-record group-hover/row:bg-af-record-fill group-hover/row:text-white">
@@ -161,14 +165,14 @@ export function HomeDashboard() {
                 })}
               </Column>
             ) : (
-              <Column title="Recent" icon={History}>
+              <Column title={t('home.recent')} icon={History}>
                 {recent.map((meeting) => {
                   const started = parseDate(meeting.created_at);
                   return (
                     <li key={meeting.id}>
                       <Link href={`/meeting-details?id=${encodeURIComponent(meeting.id)}`} className={rowClass} title={displayTitle(meeting.title, meeting.created_at)}>
                         <span className="min-w-0 flex-1 truncate font-medium">{displayTitle(meeting.title, meeting.created_at)}</span>
-                        <span className="shrink-0 text-xs leading-5 text-af-text-3">{started ? formatWhen(started, now) : ''}</span>
+                        <span className="shrink-0 text-xs leading-5 text-af-text-3">{started ? formatWhen(started, now, locale) : ''}</span>
                       </Link>
                     </li>
                   );
@@ -176,7 +180,7 @@ export function HomeDashboard() {
               </Column>
             )}
 
-            <Column title="Open action items" icon={ListChecks} count={openItems?.length}>
+              <Column title={t('home.openActionItems')} icon={ListChecks} count={openItems?.length}>
               {openItems === null ? null : openItems.length === 0 ? (
                 <li className="px-2 py-2 text-[13px] text-af-text-3">Nothing open</li>
               ) : (
@@ -184,13 +188,15 @@ export function HomeDashboard() {
                   const params = new URLSearchParams({ id: item.meetingId });
                   if (item.transcriptId) params.set('t', item.transcriptId);
                   if (item.audioTime != null) params.set('ts', String(Math.floor(item.audioTime)));
-                  const owner = item.personName ?? item.ownerLabel;
+                  // Like OwnerChip, preserve literal names (including contacts named "You").
+                  const self = !item.personId && item.personName == null && item.ownerLabel === 'You';
+                  const owner = self ? t('home.you') : item.personName ?? item.ownerLabel;
                   return (
                     <li key={item.id}>
                       <Link href={`/meeting-details?${params.toString()}`} className={rowClass} title={`${item.text} · ${displayTitle(item.meetingTitle, item.meetingCreatedAt)}`}>
                         <Circle aria-hidden className="mt-1 h-3 w-3 shrink-0 text-af-text-4 group-hover/row:text-af-accent" />
                         <span className="line-clamp-2 min-w-0 flex-1 break-words">{item.text}</span>
-                        {owner && <span className="max-w-[26%] truncate text-xs leading-5 text-af-text-3">{/^you$/i.test(owner) ? 'You' : owner}</span>}
+                        {owner && <span className="max-w-[26%] truncate text-xs leading-5 text-af-text-3">{owner}</span>}
                       </Link>
                     </li>
                   );
@@ -200,7 +206,7 @@ export function HomeDashboard() {
           </div>
         ) : (
           <p className="af-appear mx-auto mt-14 max-w-sm text-center text-[13px] leading-relaxed text-af-text-3">
-            Press the red button to record your first meeting. Meetily transcribes it on this computer and writes a summary when you stop.
+            {t('home.emptyDashboard')}
           </p>
         )}
       </div>

@@ -2,6 +2,8 @@ import React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import type { TemplateDefinition } from '../../src/lib/summary-templates';
+import { I18nProvider, LOCALE_STORAGE_KEY, type Locale } from '../../src/i18n';
+import { installWindow } from '../i18n/window';
 
 // Keep the real Radix root and Close button. Render the DOM-dependent portal
 // and layer in place; Escape and outside presses reach the same onOpenChange.
@@ -302,6 +304,57 @@ test('an edit compares the complete draft to the loaded template, including reve
   expect(buttons('Save template')).toHaveLength(0);
   expect(saves()).toHaveLength(0);
   expect(custom.get('review')).toEqual(fixture);
+});
+
+test('repeated switches preserve a failed edit, keep-editing focus choice and the exact default ID', async () => {
+  const browser = installWindow();
+  const change = (locale: Locale) => act(() => {
+    browser.values.set(LOCALE_STORAGE_KEY, locale);
+    browser.notify(locale);
+  });
+  preferred = 'Legacy file';
+  custom.set(preferred, fixture);
+  await act(async () => {
+    view.update(<I18nProvider><TooltipProvider><SummaryTemplateSettings /></TooltipProvider></I18nProvider>);
+  });
+  await click('Edit Review');
+  type('template-name', '回顾');
+  const instruction = '保留 You {name} $&';
+  type('Section instruction', instruction);
+  failing = 'api_save_custom_template';
+  const release = delayNext(failing);
+  await act(async () => { void buttons('Save template')[0].props.onClick(); });
+  change('zh-CN');
+  expect(buttons('取消')[0].props.disabled).toBe(true);
+  await dismissTop();
+  expect(buttons('放弃更改')).toHaveLength(0);
+  await act(async () => release());
+  expect(alert()).toContain('无法保存模板');
+  await dismissTop();
+  expect(buttons('放弃更改')[0].props.autoFocus).toBeFalsy();
+  change('en');
+  expect(buttons('Keep editing')).toHaveLength(1);
+  expect(buttons('Discard changes')[0].props.autoFocus).toBeFalsy();
+  change('zh-CN');
+  await click('继续编辑');
+  expect(alert()).toContain('无法保存模板');
+  expect(field('部分写作说明').props.value).toBe(instruction);
+  expect(field('条目格式').props.value).toBe(fixture.sections[0].item_format);
+  expect(calls.map(([name]) => name)).toEqual(['api_list_templates', 'api_get_template_details', 'api_save_custom_template']);
+  failing = '';
+  await click('保存模板');
+  expect(saves()[0]).toEqual(saves()[1]);
+  expect(saves()[1][1]).toMatchObject({ templateId: 'Legacy file', editing: true });
+  expect(custom.get('Legacy file')).toEqual({
+    ...fixture, name: '回顾', sections: [{ ...fixture.sections[0], instruction }],
+  });
+  await click('删除“回顾”');
+  expect(text(view.root)).toContain('“Standard Meeting Notes”将成为默认模板。现有摘要将保持不变。');
+  change('en');
+  expect(text(view.root)).toContain('Standard Meeting Notes will become the default.');
+  await click('Cancel');
+  expect(preferred).toBe('Legacy file');
+  expect(custom.size).toBe(1);
 });
 
 test('an outside press after a failed create preserves focus and leaves dismissal to Radix', async () => {

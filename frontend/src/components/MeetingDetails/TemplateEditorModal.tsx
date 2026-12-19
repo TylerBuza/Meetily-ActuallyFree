@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Plus, X } from 'lucide-react';
+import { tNow, useI18n, type MessageKey } from '@/i18n';
 import {
   getTemplateDefinition, saveCustomTemplate, type TemplateDefinition, type TemplateInfo, type TemplateSection,
 } from '@/lib/summary-templates';
@@ -16,11 +17,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 
 type Format = TemplateSection['format'];
 
-const FORMATS: Array<{ value: Format; label: string }> = [
-  { value: 'list', label: 'List' },
-  { value: 'paragraph', label: 'Paragraph' },
-  { value: 'table', label: 'Table' },
-  { value: 'string', label: 'Single line' },
+const FORMATS: Array<{ value: Format; label: MessageKey }> = [
+  { value: 'list', label: 'summaries.formatList' },
+  { value: 'paragraph', label: 'summaries.formatParagraph' },
+  { value: 'table', label: 'summaries.formatTable' },
+  { value: 'string', label: 'summaries.formatSingleLine' },
 ];
 
 interface TemplateEditorModalProps {
@@ -38,6 +39,7 @@ export function TemplateEditorModal({
   onClose,
   availableTemplates,
 }: TemplateEditorModalProps) {
+  const { t } = useI18n();
   const [draft, setDraft] = useState<TemplateDefinition>({ name: '', description: '', sections: [emptySection()] });
   const original = useRef(draft);
   const nameInput = useRef<HTMLInputElement>(null);
@@ -45,21 +47,21 @@ export function TemplateEditorModal({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [loading, setLoading] = useState(!!editId);
   const [reload, setReload] = useState(0);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<MessageKey | { detail: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const { name, description, sections } = draft;
 
   useEffect(() => {
     if (!editId) return;
     let disposed = false;
-    setError('');
+    setError(null);
     void getTemplateDefinition(editId).then((definition) => {
       if (disposed) return;
       original.current = definition;
       setDraft(definition);
       setLoading(false);
     }).catch(() => {
-      if (!disposed) setError('Could not load this template. Try again before editing.');
+      if (!disposed) setError('summaries.templateLoadFailed');
     });
     return () => { disposed = true; };
   }, [editId, reload]);
@@ -81,22 +83,22 @@ export function TemplateEditorModal({
 
   const save = async () => {
     if (loading || saving || confirmDiscard) return;
-    if (!name.trim()) return setError('Enter a template name.');
-    if (!description.trim()) return setError('Enter a description.');
+    if (!name.trim()) return setError('summaries.templateNameRequired');
+    if (!description.trim()) return setError('summaries.templateDescriptionRequired');
     if (!sections.length || sections.some(s => !s.title.trim() || !s.instruction.trim())) {
-      return setError('Give every section a title and instructions, or remove the unfinished section.');
+      return setError('summaries.templateSectionRequired');
     }
     if (availableTemplates.some(t => t.id !== editId && t.name.trim().toLowerCase() === name.trim().toLowerCase())) {
-      return setError('That template name is already in use. Choose another name.');
+      return setError('summaries.templateNameTaken');
     }
-    setError('');
+    setError(null);
     setSaving(true);
     try {
       await saveCustomTemplate(editId, { ...draft, name: name.trim(), description: description.trim() });
-      toast.success('Template saved');
+      toast.success(tNow('summaries.templateSaved'));
       onClose();
     } catch (e) {
-      setError(typeof e === 'string' ? e : 'Could not save the template. Try again.');
+      setError(typeof e === 'string' && e ? { detail: e } : 'summaries.failedToSaveTemplate');
     } finally {
       setSaving(false);
     }
@@ -121,73 +123,73 @@ export function TemplateEditorModal({
         }}
       >
         <DialogHeader>
-          <DialogTitle>{editId ? 'Edit summary template' : 'New summary template'}</DialogTitle>
+          <DialogTitle>{t(editId ? 'summaries.editTitle' : 'summaries.newTitle')}</DialogTitle>
           <DialogDescription>
-            Choose what to include. Your summary model receives the section titles, instructions and formats.
+            {t('summaries.editorDescription')}
           </DialogDescription>
         </DialogHeader>
 
         {loading ? (
           error ? (
-            <Button variant="secondary" onClick={() => setReload(n => n + 1)}>Retry</Button>
+            <Button variant="secondary" onClick={() => setReload(n => n + 1)}>{t('common.retry')}</Button>
           ) : (
-            <p role="status" className="text-sm text-af-text-3">Loading template…</p>
+            <p role="status" className="text-sm text-af-text-3">{t('summaries.loadingTemplate')}</p>
           )
         ) : (
           <fieldset className="min-w-0 space-y-4" disabled={saving}>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <label htmlFor="template-name" className="text-xs font-medium text-af-text-2">Template name</label>
+                <label htmlFor="template-name" className="text-xs font-medium text-af-text-2">{t('summaries.templateName')}</label>
                 <Input
                   ref={nameInput}
                   id="template-name"
                   value={name}
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                  placeholder="e.g. Client discovery call"
+                  placeholder={t('summaries.templateNamePlaceholder')}
                 />
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="template-description" className="text-xs font-medium text-af-text-2">Description</label>
+                <label htmlFor="template-description" className="text-xs font-medium text-af-text-2">{t('summaries.description')}</label>
                 <Input
                   id="template-description"
                   value={description}
                   onChange={(e) => setDraft({ ...draft, description: e.target.value })}
-                  placeholder="What is this template for?"
+                  placeholder={t('summaries.descriptionPlaceholder')}
                 />
               </div>
             </div>
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-af-text-2">Sections</span>
+                <span className="text-xs font-medium text-af-text-2">{t('summaries.sections')}</span>
                 <Button variant="ghost" size="xs" onClick={() => setSections(p => [...p, emptySection()])}>
                   <Plus />
-                  Add section
+                  {t('summaries.addSection')}
                 </Button>
               </div>
               {sections.map((section, i) => (
                 <fieldset key={i} className="min-w-0 space-y-2 rounded-xl border border-af-border p-3">
-                  <legend className="sr-only">Section {i + 1}</legend>
+                  <legend className="sr-only">{t('summaries.sectionNumber', { number: i + 1 })}</legend>
                   <div className="flex flex-wrap items-center gap-2">
                     <Input
                       value={section.title}
                       onChange={(e) => updateSection(i, { title: e.target.value })}
-                      placeholder="Section title, e.g. Action items"
-                      aria-label="Section title"
+                      placeholder={t('summaries.sectionTitlePlaceholder')}
+                      aria-label={t('summaries.sectionTitle')}
                       className="min-w-0 flex-[1_1_10rem]"
                     />
                     <Select value={section.format} disabled={saving} onValueChange={(value) => updateSection(i, { format: value as Format })}>
-                      <SelectTrigger className="w-36 shrink-0" aria-label="Section format">
+                      <SelectTrigger className="w-36 shrink-0" aria-label={t('summaries.sectionFormat')}>
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         {FORMATS.map((format) => (
-                          <SelectItem key={format.value} value={format.value}>{format.label}</SelectItem>
+                          <SelectItem key={format.value} value={format.value}>{t(format.label)}</SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
                     {sections.length > 1 && (
                       <IconButton
-                        label="Remove section"
+                        label={t('summaries.removeSection')}
                         icon={<X />}
                         tooltip={false}
                         className="shrink-0 text-af-text-3"
@@ -199,16 +201,16 @@ export function TemplateEditorModal({
                     value={section.instruction}
                     onChange={(e) => updateSection(i, { instruction: e.target.value })}
                     rows={2}
-                    placeholder="What should the model write here? e.g. List each action item with its owner."
-                    aria-label="Section instruction"
+                    placeholder={t('summaries.sectionInstructionPlaceholder')}
+                    aria-label={t('summaries.sectionInstruction')}
                     className="resize-y"
                   />
                   <details className="text-xs text-af-text-3">
-                    <summary className="cursor-pointer">Item format (optional)</summary>
+                    <summary className="cursor-pointer">{t('summaries.itemFormatOptional')}</summary>
                     <Textarea
                       className="mt-2 resize-y"
-                      aria-label="Item format"
-                      placeholder="Example item or Markdown table header"
+                      aria-label={t('summaries.itemFormat')}
+                      placeholder={t('summaries.itemFormatPlaceholder')}
                       value={section.item_format ?? section.example_item_format ?? ''}
                       onChange={(event) => {
                         const key = section.item_format == null && section.example_item_format != null ? 'example_item_format' : 'item_format';
@@ -222,23 +224,23 @@ export function TemplateEditorModal({
           </fieldset>
         )}
 
-        {error && <p role="alert" className="text-sm text-af-danger">{error}</p>}
+        {error && <p role="alert" className="text-sm text-af-danger">{typeof error === 'string' ? t(error) : error.detail}</p>}
         <DialogFooter>
           <DialogClose asChild>
-            <Button variant="ghost" disabled={saving}>Cancel</Button>
+            <Button variant="ghost" disabled={saving}>{t('common.cancel')}</Button>
           </DialogClose>
           <Button onClick={save} loading={saving} disabled={loading}>
-            Save template
+            {t('summaries.saveTemplate')}
           </Button>
         </DialogFooter>
       </DialogContent>
       {confirmDiscard && (
         <ConfirmDialog
           open
-          title="Discard template changes?"
-          description="Your unsaved changes to this template will be lost."
-          cancelLabel="Keep editing"
-          confirmLabel="Discard changes"
+          title={t('summaries.discardTitle')}
+          description={t('summaries.discardBody')}
+          cancelLabel={t('summaries.keepEditing')}
+          confirmLabel={t('summaries.discardChanges')}
           variant="danger"
           initialFocus="cancel"
           onOpenChange={setConfirmDiscard}

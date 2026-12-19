@@ -2,6 +2,14 @@
 
 import { Check } from 'lucide-react';
 import { THEME_OPTIONS, useThemePreference, type AppTheme } from '@/lib/app-theme';
+import { useI18n } from '@/i18n';
+
+const themeText = {
+  midnight: ['settings.themeMidnight', 'settings.themeMidnightDescription'],
+  vanilla: ['settings.themeVanilla', 'settings.themeVanillaDescription'],
+  charcoal: ['settings.themeCharcoal', 'settings.themeCharcoalDescription'],
+  system: ['settings.themeSystem', 'settings.themeSystemDescription'],
+} as const;
 
 /** A tiny rendition of the app in the theme's own colors. */
 function ThemePreview({ theme }: { theme: AppTheme }) {
@@ -24,12 +32,13 @@ function ThemePreview({ theme }: { theme: AppTheme }) {
 }
 
 export function ThemePicker() {
+  const { t } = useI18n();
   const [current, setTheme] = useThemePreference();
 
   return (
     <div
       role="radiogroup"
-      aria-label="Theme"
+      aria-label={t('settings.themeTitle')}
       className="af-theme-options grid grid-cols-4 gap-3"
     >
       {THEME_OPTIONS.map((theme) => (
@@ -58,8 +67,8 @@ export function ThemePicker() {
           </span>
           <span className="flex w-full min-w-0 flex-1 items-start gap-1 px-1 pb-0.5">
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold text-af-text">{theme.label}</span>
-              <span className="mt-0.5 block text-xs text-af-text-3">{theme.description}</span>
+              <span className="block text-sm font-semibold text-af-text">{t(themeText[theme.id][0])}</span>
+              <span className="mt-0.5 block text-xs text-af-text-3">{t(themeText[theme.id][1])}</span>
             </span>
             <span
               aria-hidden

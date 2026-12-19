@@ -21,6 +21,7 @@ import { useAppTheme } from '@/lib/app-theme';
 import { LiveAudioVisualizer } from '@/components/LiveAudioVisualizer';
 import { formatClock } from '@/lib/dates';
 import { recordingService } from '@/services/recordingService';
+import { useI18n } from '@/i18n';
 
 const sideButton =
   'flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-af-panel text-af-text ring-1 ring-inset ring-af-border-strong hover:bg-af-active disabled:opacity-40';
@@ -34,6 +35,7 @@ const laneButton = (muted: boolean) =>
   );
 
 export default function MiniBarPage() {
+  const { t } = useI18n();
   // Follow theme changes made in the main window.
   useAppTheme();
   const [elapsed, setElapsed] = useState(0);
@@ -170,7 +172,7 @@ export default function MiniBarPage() {
         type="button"
         onClick={() => void stop()}
         disabled={busy}
-        aria-label="Stop recording"
+        aria-label={t('home.stopRecording')}
         className="af-record-button relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full shadow-sm transition-[background-color,transform] duration-150 motion-safe:enabled:active:scale-95 disabled:opacity-40"
       >
         {!isPaused && !isStopping && (
@@ -182,7 +184,7 @@ export default function MiniBarPage() {
       <div className="w-[5.25rem] shrink-0 text-left leading-tight">
         <div className="text-base font-semibold tabular-nums tracking-tight">{formatClock(elapsed)}</div>
         <div className={cn('text-xs font-semibold', isStopping ? 'text-af-text-3' : isPaused ? 'text-af-warning' : 'text-af-record')}>
-          {isStopping ? 'Finishing…' : isPaused ? 'Paused' : 'Recording'}
+          {t(isStopping ? 'home.finishing' : isPaused ? 'home.paused' : 'home.recording')}
         </div>
       </div>
 
@@ -190,13 +192,13 @@ export default function MiniBarPage() {
         type="button"
         onClick={() => void togglePause()}
         disabled={busy}
-        aria-label={isPaused ? 'Resume recording' : 'Pause recording'}
+        aria-label={t(isPaused ? 'home.resumeRecording' : 'home.pauseRecording')}
         className={cn(sideButton, isPaused && 'bg-af-warning/15 text-af-warning ring-af-warning/60')}
       >
         {isPaused ? <Play size={15} fill="currentColor" /> : <Pause size={15} fill="currentColor" />}
       </button>
 
-      <button type="button" onClick={expand} disabled={busy} aria-label="Back to the full window" className={sideButton}>
+      <button type="button" onClick={expand} disabled={busy} aria-label={t('home.backToFullWindow')} className={sideButton}>
         <Maximize2 size={14} />
       </button>
 
@@ -207,7 +209,7 @@ export default function MiniBarPage() {
         onClick={() => void toggleMicMute()}
         disabled={busy}
         aria-pressed={isMicMuted}
-        aria-label={isMicMuted ? 'Unmute microphone' : 'Mute microphone'}
+        aria-label={t(isMicMuted ? 'home.unmuteMicrophone' : 'home.muteMicrophone')}
         className={laneButton(isMicMuted)}
       >
         {isMicMuted ? <MicOff size={15} strokeWidth={1.75} /> : <Mic size={15} strokeWidth={1.75} />}
@@ -219,7 +221,7 @@ export default function MiniBarPage() {
         onClick={() => void toggleSystemMute()}
         disabled={busy}
         aria-pressed={isSystemMuted}
-        aria-label={isSystemMuted ? 'Unmute output' : 'Mute output'}
+        aria-label={t(isSystemMuted ? 'home.unmuteOutput' : 'home.muteOutput')}
         aria-describedby={advice ? 'minibar-output-advice' : undefined}
         className={laneButton(isSystemMuted)}
       >

@@ -10,11 +10,13 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import { AudioLines, Cpu, FileAudio, FlaskConical, Info, Mic, Radar, Settings2, ShieldCheck, Sparkles, type LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useI18n, type MessageKey } from '@/i18n';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { PreferenceSettings } from '@/components/PreferenceSettings';
+import { UiLanguagePicker } from '@/components/settings/UiLanguagePicker';
 import { RecordingSettings } from '@/components/RecordingSettings';
 import { TranscriptSettings } from '@/components/TranscriptSettings';
 import { LanguageSelection } from '@/components/LanguageSelection';
@@ -30,16 +32,16 @@ import { AppAudioCard } from '@/components/recording/AppAudioSource';
 
 type SectionId = 'general' | 'recording' | 'transcription' | 'summaries' | 'detection' | 'local' | 'access' | 'labs' | 'about';
 
-const SECTIONS: Array<{ id: SectionId; label: string; hint: string; description: string; icon: LucideIcon }> = [
-  { id: 'general', label: 'General', hint: 'Theme, name, notifications', description: 'How Meetily looks, what it calls you, and where it keeps your files.', icon: Settings2 },
-  { id: 'recording', label: 'Recording', hint: 'Saving, computer audio', description: 'How recordings are saved, and which computer audio they capture.', icon: Mic },
-  { id: 'transcription', label: 'Transcription', hint: 'Models, language, speakers', description: 'Choose speech models, set the Whisper language and tell voices apart.', icon: AudioLines },
-  { id: 'summaries', label: 'Summaries', hint: 'Model, language, templates', description: 'Manage templates and choose a model, summary language and request timeout.', icon: Sparkles },
-  { id: 'detection', label: 'Meeting detection', hint: 'Prompt to record', description: 'Get a prompt to record when a call starts in another app.', icon: Radar },
-  { id: 'local', label: 'Local AI', hint: 'Runtime status', description: 'The on-device engines that run transcription and summaries.', icon: Cpu },
-  { id: 'access', label: 'Assistant access', hint: 'Local MCP server', description: 'Choose which saved meetings an AI assistant can search through the Model Context Protocol (MCP).', icon: ShieldCheck },
-  { id: 'labs', label: 'Labs', hint: 'Experimental features', description: 'Experimental features. Each stays off until you turn it on, and may change in later versions.', icon: FlaskConical },
-  { id: 'about', label: 'About', hint: 'Version, updates', description: 'Version, updates and links.', icon: Info },
+const SECTIONS: Array<{ id: SectionId; label: MessageKey; hint: MessageKey; description: MessageKey; icon: LucideIcon }> = [
+  { id: 'general', label: 'settings.generalLabel', hint: 'settings.generalHint', description: 'settings.generalDescription', icon: Settings2 },
+  { id: 'recording', label: 'settings.recordingLabel', hint: 'settings.recordingHint', description: 'settings.recordingDescription', icon: Mic },
+  { id: 'transcription', label: 'settings.transcriptionLabel', hint: 'settings.transcriptionHint', description: 'settings.transcriptionDescription', icon: AudioLines },
+  { id: 'summaries', label: 'settings.summariesLabel', hint: 'settings.summariesHint', description: 'settings.summariesDescription', icon: Sparkles },
+  { id: 'detection', label: 'settings.detectionLabel', hint: 'settings.detectionHint', description: 'settings.detectionDescription', icon: Radar },
+  { id: 'local', label: 'settings.localLabel', hint: 'settings.localHint', description: 'settings.localDescription', icon: Cpu },
+  { id: 'access', label: 'access.title', hint: 'settings.accessHint', description: 'settings.accessDescription', icon: ShieldCheck },
+  { id: 'labs', label: 'settings.labsLabel', hint: 'settings.labsHint', description: 'settings.labsDescription', icon: FlaskConical },
+  { id: 'about', label: 'settings.aboutLabel', hint: 'settings.aboutHint', description: 'settings.aboutDescription', icon: Info },
 ];
 
 /** Older links used tab names. */
@@ -57,6 +59,7 @@ const LEGACY_TABS: Record<string, SectionId> = {
 const isSection = (value: string | null): value is SectionId => !!value && SECTIONS.some((section) => section.id === value);
 
 function ImportCard() {
+  const { t } = useI18n();
   const { openImportDialog } = useImportDialog();
   return (
     <div className="flex flex-wrap items-center gap-4 rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
@@ -64,19 +67,20 @@ function ImportCard() {
         <FileAudio className="h-5 w-5" />
       </span>
       <div className="min-w-0 flex-1">
-        <h3 className="text-[15px] font-semibold text-af-text">Import a recording</h3>
+        <h3 className="text-[15px] font-semibold text-af-text">{t('settings.importTitle')}</h3>
         <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">
-          Transcribe an audio file you already have. You can also drop a file anywhere in the window.
+          {t('settings.importDescription')}
         </p>
       </div>
       <Button variant="secondary" size="sm" onClick={() => openImportDialog()}>
-        Choose a file
+        {t('common.chooseFile')}
       </Button>
     </div>
   );
 }
 
 function SettingsInner() {
+  const { t } = useI18n();
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
@@ -122,13 +126,13 @@ function SettingsInner() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-af-panel pane-lg:flex-row">
-      <nav aria-label="Settings sections" className="flex shrink-0 items-center justify-between gap-4 border-b border-af-border px-5 py-3 pane-lg:block pane-lg:w-56 pane-lg:overflow-y-auto pane-lg:border-b-0 pane-lg:border-r pane-lg:px-3 pane-lg:py-6">
-        <h1 className="text-lg font-semibold tracking-tight text-af-text pane-lg:px-3">Settings</h1>
+      <nav aria-label={t('settings.navLabel')} className="flex shrink-0 items-center justify-between gap-4 border-b border-af-border px-5 py-3 pane-lg:block pane-lg:w-56 pane-lg:overflow-y-auto pane-lg:border-b-0 pane-lg:border-r pane-lg:px-3 pane-lg:py-6">
+        <h1 className="text-lg font-semibold tracking-tight text-af-text pane-lg:px-3">{t('settings.title')}</h1>
         <div className="w-52 pane-lg:hidden">
           <Select value={active} onValueChange={(id) => { if (isSection(id)) choose(id); }}>
-            <SelectTrigger aria-label="Settings section"><SelectValue /></SelectTrigger>
+            <SelectTrigger aria-label={t('settings.navLabel')}><SelectValue /></SelectTrigger>
             <SelectContent>
-              {SECTIONS.map(({ id, label }) => <SelectItem key={id} value={id}>{label}</SelectItem>)}
+              {SECTIONS.map(({ id, label }) => <SelectItem key={id} value={id}>{t(label)}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>
@@ -148,8 +152,8 @@ function SettingsInner() {
                 >
                   <Icon className={cn('mt-0.5 h-4 w-4 shrink-0', selected ? 'text-af-accent' : 'text-af-text-3 group-hover/nav:text-af-text-2')} />
                   <span className="min-w-0">
-                    <span className="block text-[13px] font-semibold">{label}</span>
-                    <span className="mt-0.5 block text-[11px] leading-4 text-af-text-3">{hint}</span>
+                    <span className="block text-[13px] font-semibold">{t(label)}</span>
+                    <span className="mt-0.5 block text-[11px] leading-4 text-af-text-3">{t(hint)}</span>
                   </span>
                 </button>
               </li>
@@ -161,11 +165,16 @@ function SettingsInner() {
       <section key={section.id} aria-labelledby="settings-section" className="min-h-0 min-w-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-3xl px-5 pb-12 pt-4 pane-lg:px-8 pane-lg:pt-6">
           <header className="mb-4 pane-lg:mb-6">
-            <h2 id="settings-section" className="sr-only text-2xl font-semibold tracking-tight text-af-text pane-lg:not-sr-only">{section.label}</h2>
-            <p className="text-sm text-af-text-3 pane-lg:mt-1">{section.description}</p>
+            <h2 id="settings-section" className="sr-only text-2xl font-semibold tracking-tight text-af-text pane-lg:not-sr-only">{t(section.label)}</h2>
+            <p className="text-sm text-af-text-3 pane-lg:mt-1">{t(section.description)}</p>
           </header>
           <div className="af-settings space-y-5">
-            {active === 'general' && <PreferenceSettings />}
+            {active === 'general' && (
+              <>
+                <UiLanguagePicker />
+                <PreferenceSettings />
+              </>
+            )}
             {active === 'recording' && (
               <>
                 <RecordingSettings />

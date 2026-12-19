@@ -15,8 +15,10 @@ import { ThemePicker } from "@/components/settings/ThemePicker"
 import { AutoExportSettings } from "./AutoExportSettings"
 import { patchRecordingPreferences } from "@/lib/recording-preferences"
 import { displaySpeaker } from "@/utils/speakerUtils"
+import { tNow, useI18n } from "@/i18n"
 
 export function PreferenceSettings() {
+  const { t } = useI18n();
   const {
     notificationSettings,
     recordingsLocation,
@@ -97,11 +99,11 @@ export function PreferenceSettings() {
 
       await patchRecordingPreferences({ save_folder: selectedFolder });
       updateRecordingsLocation(selectedFolder);
-      toast.success('Recordings folder updated');
+      toast.success(tNow('settings.recordingsFolderUpdated'));
       Analytics.track('recordings_folder_changed', { source: 'preferences' }).catch(console.error);
     } catch (error) {
       console.error('Failed to change recordings folder:', error);
-      toast.error('Could not update recordings folder', {
+      toast.error(tNow('settings.couldNotUpdateRecordingsFolder'), {
         description: String(error),
       });
     } finally {
@@ -113,8 +115,8 @@ export function PreferenceSettings() {
     <div className="space-y-4">
       {/* Appearance / Theme Section */}
       <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 [container:themes/inline-size] pane-lg:p-5">
-        <h3 className="text-[15px] font-semibold text-af-text mb-1">Theme</h3>
-        <p className="mb-4 text-[13px] text-af-text-3">Applies to every window, including the floating recording bar.</p>
+        <h3 className="text-[15px] font-semibold text-af-text mb-1">{t('settings.themeTitle')}</h3>
+        <p className="mb-4 text-[13px] text-af-text-3">{t('settings.themeDescription')}</p>
         <ThemePicker />
       </div>
 
@@ -131,7 +133,7 @@ export function PreferenceSettings() {
           type="text"
           value={userName}
           onChange={(e) => changeName(e.target.value)}
-          placeholder="e.g. Tyler"
+          placeholder={t('settings.yourNamePlaceholder')}
           className="max-w-sm bg-af-panel"
         />
       </div>
@@ -140,8 +142,8 @@ export function PreferenceSettings() {
       <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 pane-lg:p-5">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <h3 className="mb-1 text-[15px] font-semibold text-af-text"><label htmlFor="meeting-notifications">Notifications</label></h3>
-            <p id="notifications-help" className="text-[13px] text-af-text-3">Notify me when a recording starts or stops.</p>
+            <h3 className="mb-1 text-[15px] font-semibold text-af-text"><label htmlFor="meeting-notifications">{t('settings.notificationsTitle')}</label></h3>
+            <p id="notifications-help" className="text-[13px] text-af-text-3">{t('settings.notificationsDescription')}</p>
           </div>
           {notificationSettings ? (
             <Switch
@@ -163,7 +165,7 @@ export function PreferenceSettings() {
 
       {/* Data Storage Locations Section */}
       <div className="rounded-xl border border-af-border bg-af-panel-2/50 p-4 pane-lg:p-5">
-        <h3 className="text-[15px] font-semibold text-af-text">Where recordings are saved</h3>
+        <h3 className="text-[15px] font-semibold text-af-text">{t('settings.meetingRecordings')}</h3>
         {recordingsLocation ? (
           <p className="mt-2 break-all rounded-lg border border-af-border bg-af-panel px-3 py-2 font-mono text-xs text-af-text-2">
             {recordingsLocation}
@@ -176,11 +178,11 @@ export function PreferenceSettings() {
         <div className="mt-3 flex flex-wrap gap-2">
           <Button variant="secondary" size="sm" onClick={handleChangeRecordingsFolder} disabled={!recordingsLocation} loading={isChoosingRecordingsFolder}>
             {!isChoosingRecordingsFolder && <FolderCog />}
-            Change folder
+            {t(isChoosingRecordingsFolder ? 'settings.choosingFolder' : 'settings.changeFolder')}
           </Button>
           <Button variant="ghost" size="sm" onClick={handleOpenFolder} disabled={isChoosingRecordingsFolder}>
             <FolderOpen />
-            Open folder
+            {t('settings.openFolder')}
           </Button>
           {!recordingsLocation && !loading && <Button size="sm" variant="outline" onClick={loadPreferences}>Retry</Button>}
         </div>

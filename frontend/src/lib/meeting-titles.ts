@@ -60,11 +60,13 @@ export function isDefaultTitle(title: string): boolean {
 
 /**
  * What to show for a stored title. Older auto titles such as
- * "Meeting 27_09_26_23_05_13" read as the new format instead.
+ * "Meeting 27_09_26_23_05_13" read as the new format instead. Only display
+ * surfaces pass a localized empty label. Prompts, exports and editable state
+ * must never acquire a different title because the interface language changed.
  */
-export function displayTitle(title: string | null | undefined, createdAt?: string | null): string {
+export function displayTitle(title: string | null | undefined, createdAt?: string | null, emptyLabel = 'Untitled meeting'): string {
   const trimmed = (title ?? '').trim();
-  if (!trimmed) return 'Untitled meeting';
+  if (!trimmed) return emptyLabel;
   if (LEGACY_DEFAULT.some((pattern) => pattern.test(trimmed)) && createdAt) {
     const date = new Date(createdAt);
     if (!Number.isNaN(date.getTime())) return defaultMeetingTitle(date);

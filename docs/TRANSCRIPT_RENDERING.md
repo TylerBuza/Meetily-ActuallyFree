@@ -2,8 +2,10 @@
 
 ## Library filtering
 
-`frontend/src/lib/dates.ts` lazily constructs one `Intl.DateTimeFormat` for
-each of eight fixed formats. No meeting, formatted string or date is retained.
+`frontend/src/lib/dates.ts` lazily constructs at most two `Intl.DateTimeFormat`
+instances for each of ten fixed formats: the system locale for English and
+canonical consumers, and `zh-CN` for Chinese display. No meeting, formatted
+string or date is retained in that cache.
 `formatShortDate` and `dateSection` compare the year with the supplied local
 `now` on every call. Library rows and automatic meeting titles always omit
 the year. The meeting header includes it for older years. Invalid dates keep
@@ -13,7 +15,8 @@ They format local clock fields in UTC using the current zone's offset at
 the meeting instant. This keeps separately cached days and times consistent
 across zone changes and daylight saving boundaries. JavaScriptCore can
 retain old local fields on a reused `Date`, so year and relative-day labels
-also read a fresh copy of its timestamp. Locale changes still require a reload.
+also read a fresh copy of its timestamp. [Interface language](I18N.md) switches
+immediately; changing the system's default locale still requires a reload.
 
 `tests/lib/meeting-titles.test.ts` warms the clock in UTC before switching
 to Los Angeles, Kathmandu and back. It checks automatic, group and legacy
@@ -29,7 +32,9 @@ its menu. The row's memo comparison includes the offset at the meeting time.
 After a zone change the next library render refreshes affected rows, so a
 retained result agrees with one newly mounted by clearing the filter. There
 is no background zone watcher. Shift-selection reads the current filtered
-order. New matches still mount; the library is not virtualized.
+order. Section keys and the date snapshot are independent of heading text, so
+an open rename survives a language switch. New matches still mount; the library
+is not virtualized.
 
 From `frontend/`, run `bun test tests/meeting/library-dates.test.tsx` with Bun
 1.3.10. `MEETILY_MEASURE_UI=1` also prints timings. The React test renderer
@@ -40,7 +45,9 @@ section grouping changed, and 3.2 ms with row reuse. A fresh process running
 only the 500-row case counted 24,000 formatter constructions across mount and
 11 updates before, three after. Timings vary with host load. Tests assert
 construction and render counts, date wording and selection behavior, not
-elapsed time. They do not measure browser layout, painting or desktop latency.
+elapsed time. The bilingual test also switches back and forth with 500 rows,
+checks formatter reuse and repeats the filter in Chinese. These checks do
+not measure browser layout, painting or desktop latency.
 
 ## Saved transcript pages and search targets
 

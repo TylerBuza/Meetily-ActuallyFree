@@ -13,6 +13,22 @@ import {
   WhisperAPI
 } from '../lib/whisper';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
+import { tNow, useI18n, type MessageKey } from '@/i18n';
+import { modelDownloadPercent, modelErrorDetail } from '@/lib/model-display';
+
+// These are native catalogue values, shared with the model selection logic.
+const ACCURACY_KEYS = {
+  High: 'modelManagers.accuracyHigh',
+  Good: 'modelManagers.accuracyGood',
+  Decent: 'modelManagers.accuracyDecent',
+} as const satisfies Record<ModelInfo['accuracy'], MessageKey>;
+
+const SPEED_KEYS = {
+  Slow: 'modelManagers.speedSlow',
+  Medium: 'modelManagers.speedMedium',
+  Fast: 'modelManagers.speedFast',
+  'Very Fast': 'modelManagers.speedVeryFast',
+} as const satisfies Record<ModelInfo['speed'], MessageKey>;
 
 interface ModelManagerProps {
   selectedModel?: string;
@@ -29,6 +45,7 @@ export function ModelManager({
   className = '',
   autoSave = false
 }: ModelManagerProps) {
+  const { t } = useI18n();
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -60,9 +77,10 @@ export function ModelManager({
       } catch (err) {
         if (disposed) return;
         console.error('Failed to initialize Whisper:', err);
-        setError(err instanceof Error ? err.message : 'Failed to load models');
-        toast.error('Failed to load transcription models', {
-          description: err instanceof Error ? err.message : 'Unknown error',
+        const detail = modelErrorDetail(err);
+        setError(detail);
+        toast.error(tNow('modelManagers.failedToLoadTranscriptionModels'), {
+          description: detail || tNow('modelManagers.unknownError'),
           duration: 5000
         });
       } finally {
@@ -134,9 +152,9 @@ export function ModelManager({
           // A model manager in another view must not also change the live model.
           if (event.payload.postCallManaged) return;
 
-          toast.success(`${displayName} ready`, {
+          toast.success(tNow('modelManagers.modelReady', { model: displayName }), {
             id: `download-${modelName}`,
-            description: 'Model downloaded and ready to use',
+            description: tNow('modelManagers.modelDownloadedReady'),
             duration: 4000
           });
 
@@ -183,7 +201,7 @@ export function ModelManager({
             description: error,
             duration: 6000,
             action: {
-              label: 'Retry',
+              label: tNow('modelManagers.retry'),
               onClick: () => downloadModel(modelName)
             }
           });
@@ -246,14 +264,14 @@ export function ModelManager({
       // Clean up throttle data
       progressThrottleRef.current.delete(modelName);
 
-      toast.info(`${displayName} download cancelled`, {
+      toast.info(tNow('modelManagers.downloadCancelled', { model: displayName }), {
         id: `download-${modelName}`,
         duration: 3000
       });
     } catch (err) {
       console.error('Failed to cancel download:', err);
-      toast.error('Failed to cancel download', {
-        description: err instanceof Error ? err.message : 'Unknown error',
+      toast.error(tNow('modelManagers.failedToCancelDownload'), {
+        description: modelErrorDetail(err) || tNow('modelManagers.unknownError'),
         duration: 4000
       });
     }
@@ -275,7 +293,7 @@ export function ModelManager({
         )
       );
 
-      toast.info(`Downloading ${displayName}...`, {
+      toast.info(tNow('modelManagers.downloadingModel', { model: displayName }), {
         id: `download-${modelName}`,
         description: 'This may take a few minutes',
         duration: 5000
@@ -291,7 +309,7 @@ export function ModelManager({
         return newSet;
       });
 
-      const errorMessage = err instanceof Error ? err.message : 'Download failed';
+      const errorMessage = modelErrorDetail(err) || tNow('modelManagers.downloadFailed');
       setModels(prev =>
         prev.map(model =>
           model.name === modelName ? { ...model, status: { Error: errorMessage } } : model
@@ -312,7 +330,7 @@ export function ModelManager({
     }
 
     const displayName = getDisplayName(modelName);
-    toast.success(`Switched to ${displayName}`, {
+    toast.success(tNow('modelManagers.switchedTo', { model: displayName }), {
       duration: 3000
     });
   };
@@ -327,8 +345,8 @@ export function ModelManager({
       const modelList = await WhisperAPI.getAvailableModels();
       setModels(modelList);
 
-      toast.success(`${displayName} deleted`, {
-        description: 'Model removed to free up space',
+      toast.success(tNow('modelManagers.modelDeleted', { model: displayName }), {
+        description: tNow('modelManagers.modelRemovedToFreeSpace'),
         duration: 3000
       });
 
@@ -338,8 +356,8 @@ export function ModelManager({
       }
     } catch (err) {
       console.error('Failed to delete model:', err);
-      toast.error(`Failed to delete ${displayName}`, {
-        description: err instanceof Error ? err.message : 'Delete failed',
+      toast.error(tNow('modelManagers.failedToDelete', { model: displayName }), {
+        description: modelErrorDetail(err) || tNow('modelManagers.deleteFailed'),
         duration: 4000
       });
     }
@@ -373,10 +391,10 @@ export function ModelManager({
     );
   }
 
-  if (error) {
+  if (error !== null) {
     return (
       <div className={`bg-af-danger/10 border border-af-danger/35 rounded-lg p-4 ${className}`}>
-        <p className="text-sm text-af-danger">Failed to load models</p>
+        <p className="text-sm text-af-danger">{t('modelManagers.failedToLoadModels')}</p>
         <p className="mt-1 text-xs text-af-danger [overflow-wrap:anywhere]">{error}</p>
       </div>
     );
@@ -392,17 +410,17 @@ export function ModelManager({
       key={model.name}
       model={model}
       displayName={getDisplayName(model.name)}
-      tagline={getModelTagline(model.name, model.speed, model.accuracy)}
+      tagline={getModelTagline(model.name, model.speed, model.accuracy, t)}
       selected={selectedModel === model.name}
       saving={saving}
-      badge={isQuantizedModel(model.name) ? getModelPerformanceBadge(model.name) : undefined}
+      badge={isQuantizedModel(model.name) ? getModelPerformanceBadge(model.name, t) : undefined}
       onSelect={() => selectModel(model.name)}
       onDownload={() => downloadModel(model.name)}
       onCancel={() => cancelDownload(model.name)}
       onDelete={() => deleteModel(model.name)}
     >
-      <span className="inline-flex items-center gap-1"><Target size={14} /> {model.accuracy} accuracy</span>
-      <span className="inline-flex items-center gap-1"><Zap size={14} /> {model.speed} processing</span>
+      <span className="inline-flex items-center gap-1"><Target size={14} /> {t(model.accuracy === 'High' ? 'modelManagers.accuracyHigh' : model.accuracy === 'Good' ? 'modelManagers.accuracyGood' : 'modelManagers.accuracyDecent')}</span>
+      <span className="inline-flex items-center gap-1"><Zap size={14} /> {t(model.speed === 'Very Fast' ? 'modelManagers.speedVeryFast' : model.speed === 'Fast' ? 'modelManagers.speedFast' : model.speed === 'Medium' ? 'modelManagers.speedMedium' : 'modelManagers.speedSlow')}</span>
     </TranscriptionModelCard>
   );
 
@@ -412,7 +430,7 @@ export function ModelManager({
       {advancedModels.length > 0 && (
         <Accordion type="single" collapsible className="w-full">
           <AccordionItem value="advanced-models">
-            <AccordionTrigger>Advanced Models</AccordionTrigger>
+            <AccordionTrigger>{t('modelManagers.advancedModels')}</AccordionTrigger>
             <AccordionContent>
               <div className="space-y-3 pt-1">{advancedModels.map(card)}</div>
             </AccordionContent>
@@ -422,7 +440,7 @@ export function ModelManager({
 
       {selectedModel && (
         <p className="text-center text-xs text-af-text-3 [overflow-wrap:anywhere]">
-          Using {getDisplayName(selectedModel)} for transcription
+          {t('modelManagers.usingModelForTranscription', { model: getDisplayName(selectedModel) })}
         </p>
       )}
     </div>

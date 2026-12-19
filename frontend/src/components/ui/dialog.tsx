@@ -5,6 +5,8 @@ import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { X } from "lucide-react"
 
 import { cn } from "@/lib/utils"
+import { preventImeDismiss } from "@/lib/keyboard"
+import { useI18n } from "@/i18n"
 
 const Dialog = DialogPrimitive.Root
 
@@ -37,11 +39,17 @@ const DialogContent = React.forwardRef<
     /** "top" keeps the dialog in place while its content grows and shrinks (search). */
     anchor?: "center" | "top"
   }
->(({ className, children, showCloseButton = true, anchor = "center", ...props }, ref) => (
+>(({ className, children, showCloseButton = true, anchor = "center", onEscapeKeyDown, ...props }, ref) => {
+  const { t } = useI18n()
+  return (
   <DialogPortal>
     <DialogOverlay />
     <DialogPrimitive.Content
       ref={ref}
+      onEscapeKeyDown={(event) => {
+        preventImeDismiss(event)
+        if (!event.defaultPrevented) onEscapeKeyDown?.(event)
+      }}
       className={cn(
         "af-dialog fixed left-1/2 z-50 grid max-h-[calc(100vh-3rem)] w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 gap-4 overflow-y-auto overscroll-contain",
         anchor === "top" ? "top-[12vh] max-h-[80vh]" : "top-[50%] translate-y-[-50%]",
@@ -60,12 +68,13 @@ const DialogContent = React.forwardRef<
           )}
         >
           <X className="h-4 w-4" />
-          <span className="sr-only">Close</span>
+          <span className="sr-only">{t('common.close')}</span>
         </DialogPrimitive.Close>
       )}
     </DialogPrimitive.Content>
   </DialogPortal>
-))
+  )
+})
 DialogContent.displayName = DialogPrimitive.Content.displayName
 
 const DialogHeader = ({

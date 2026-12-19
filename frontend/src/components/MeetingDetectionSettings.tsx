@@ -9,6 +9,7 @@ import { Radar, Workflow } from "lucide-react"
 import { toast } from "sonner"
 import { useLabs } from "@/hooks/useLabs"
 import { setLabsFeature } from "@/lib/labs-features"
+import { tNow, useI18n } from "@/i18n"
 
 interface MeetingDetectionSettings {
   enabled: boolean;
@@ -23,6 +24,7 @@ interface MeetingDetectionSettings {
  * Fully on-device. Persisted install-locally via Rust.
  */
 export function MeetingDetectionSettings() {
+  const { t } = useI18n();
   const [md, setMd] = useState<MeetingDetectionSettings | null>(null);
   const [ignoredInput, setIgnoredInput] = useState('');
   const { labs } = useLabs();
@@ -55,14 +57,14 @@ export function MeetingDetectionSettings() {
       await setLabsFeature('meetingAutomation', value);
       if (value && md && !md.enabled) setMd({ ...md, enabled: true });
     } catch (error) {
-      toast.error('Could not change meeting automation', { description: error instanceof Error ? error.message : String(error) });
+      toast.error(tNow('labs.couldNotChangeAutomation'), { description: error instanceof Error ? error.message : String(error) });
     } finally {
       setAutomationBusy(false);
     }
   };
 
   if (!md) {
-    return <div className="max-w-2xl mx-auto p-6 text-af-text-3">Loading…</div>;
+    return <div className="max-w-2xl mx-auto p-6 text-af-text-3">{t('common.loading')}</div>;
   }
 
   return (
@@ -72,12 +74,10 @@ export function MeetingDetectionSettings() {
           <div className="min-w-0">
             <h3 className="mb-1 flex items-center gap-2 text-[15px] font-semibold text-af-text">
               <Radar className="h-5 w-5 shrink-0 text-af-accent" />
-              <label htmlFor="meeting-detection">Meeting detection</label>
+              <label htmlFor="meeting-detection">{t('labs.meetingDetectionTitle')}</label>
             </h3>
             <p id="meeting-detection-help" className="text-[13px] leading-relaxed text-af-text-3">
-              On Windows, get a recording prompt when a watched app uses your microphone.
-              For camera-only calls, start recording manually.
-              On macOS and Linux, get a prompt when a watched app is open. All checks run on your device.
+              {t('labs.meetingDetectionDescription')}
             </p>
           </div>
           <Switch
@@ -91,7 +91,7 @@ export function MeetingDetectionSettings() {
         {md.enabled && (
           <div className="mt-5 space-y-4">
             <div className="flex items-center justify-between gap-4">
-              <label htmlFor="detection-interval" className="text-sm text-af-text-2">Check every</label>
+              <label htmlFor="detection-interval" className="text-sm text-af-text-2">{t('labs.checkEvery')}</label>
               <div className="flex items-center gap-2">
                 <Input
                   id="detection-interval"
@@ -104,21 +104,21 @@ export function MeetingDetectionSettings() {
                   onBlur={() => saveMd({ ...md, interval_secs: Math.min(3600, Math.max(3, md.interval_secs || 15)) })}
                   className="w-20 bg-af-panel tabular-nums"
                 />
-                <span id="detection-unit" className="text-sm text-af-text-3">seconds</span>
+                <span id="detection-unit" className="text-sm text-af-text-3">{t('labs.seconds')}</span>
               </div>
             </div>
 
             <div className="flex items-center justify-between gap-4">
-              <label htmlFor="detection-notifications" className="text-sm text-af-text-2">Also send a system notification</label>
-              <Switch id="detection-notifications" checked={md.notify} onCheckedChange={(v) => saveMd({ ...md, notify: v })} />
+              <label htmlFor="detection-notify" className="text-sm text-af-text-2">{t('labs.alsoSendNotification')}</label>
+              <Switch id="detection-notify" checked={md.notify} onCheckedChange={(v) => saveMd({ ...md, notify: v })} />
             </div>
 
             <div>
-              <label htmlFor="detection-ignore" className="mb-1 block text-sm text-af-text-2">
-                Ignore these apps (comma-separated)
+              <label htmlFor="detection-ignored-apps" className="mb-1 block text-sm text-af-text-2">
+                {t('labs.ignoreApps')}
               </label>
               <Input
-                id="detection-ignore"
+                id="detection-ignored-apps"
                 type="text"
                 value={ignoredInput}
                 onChange={(e) => setIgnoredInput(e.target.value)}
@@ -131,15 +131,14 @@ export function MeetingDetectionSettings() {
                       .filter(Boolean),
                   })
                 }
-                placeholder="e.g. obs64, teamviewer"
+                placeholder={t('labs.ignoreAppsPlaceholder', { apps: 'obs64, teamviewer' })}
                 className="bg-af-panel"
               />
               <p className="mt-2 text-xs leading-relaxed text-af-text-3 [overflow-wrap:anywhere]">
-                Watched apps: {md.meeting_apps.join(', ')}
+                {t('labs.watchedApps', { apps: md.meeting_apps.join(', ') })}
               </p>
               <p className="text-xs text-af-text-3 mt-1">
-                Windows also checks for a meeting window in a browser using the microphone.
-                To ignore browser meetings, enter chrome.exe, msedge.exe, firefox.exe.
+                {t('labs.browserDetection', { apps: 'chrome.exe, msedge.exe, firefox.exe' })}
               </p>
             </div>
           </div>
@@ -152,20 +151,18 @@ export function MeetingDetectionSettings() {
         </span>
         <div className="min-w-0 flex-1">
           <h3 className="flex items-center gap-2 text-[15px] font-semibold text-af-text">
-            Start and stop recordings automatically
-            <Badge variant="accent" size="xs">Labs</Badge>
+            {t('labs.startStopAutomatically')}
+            <Badge variant="accent" size="xs">{t('labs.badgeLabs')}</Badge>
           </h3>
           <p className="mt-0.5 text-[13px] leading-relaxed text-af-text-3">
-            On Windows, record detected calls and save after audio activity ends.
-            A microphone test or another browser tab can trigger recording.
-            You control when manually started recordings stop.
+            {t('labs.startStopAutomaticallyDescription')}
           </p>
         </div>
         <Switch
           checked={labs.meetingAutomation}
           disabled={automationBusy}
           onCheckedChange={(value) => void setAutomation(value)}
-          aria-label="Start and stop recordings automatically"
+          aria-label={t('labs.startStopAutomatically')}
           className="mt-1 shrink-0"
         />
       </div>

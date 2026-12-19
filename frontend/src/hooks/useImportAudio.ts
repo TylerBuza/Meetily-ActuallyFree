@@ -4,6 +4,7 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import Analytics from '@/lib/analytics';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
+import { tNow, useI18n } from '@/i18n';
 
 export interface AudioFileInfo {
   path: string;
@@ -31,6 +32,13 @@ export interface ImportError {
 }
 
 export type ImportStatus = 'idle' | 'validating' | 'processing' | 'complete' | 'error';
+type ImportFailure = string | { key: 'feedback.failedToValidateFile' | 'feedback.failedToStartImport' };
+
+function failureDetail(reason: unknown): string {
+  if (reason == null) return '';
+  if (typeof reason === 'object' && 'message' in reason && typeof reason.message === 'string') return reason.message;
+  return String(reason);
+}
 
 export interface UseImportAudioOptions {
   onComplete?: (result: ImportResult) => void;
@@ -64,7 +72,8 @@ export function useImportAudio({
   const [status, setStatus] = useState<ImportStatus>('idle');
   const [fileInfo, setFileInfo] = useState<AudioFileInfo | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { t } = useI18n();
+  const [error, setError] = useState<ImportFailure | null>(null);
 
   // Stable refs for callbacks to avoid listener re-registration on every render
   const onCompleteRef = useRef(onComplete);
@@ -114,8 +123,8 @@ export function useImportAudio({
             await applyPinnedSummaryLanguageToMeeting(event.payload.meeting_id);
           } catch (error) {
             console.warn('Failed to apply pinned summary language to imported meeting:', error);
-            toast.warning('Could not apply default summary language', {
-              description: 'The imported meeting was saved, but the default summary language was not applied.',
+            toast.warning(tNow('feedback.couldNotApplyDefaultSummaryLanguage'), {
+              description: tNow('feedback.defaultSummaryLanguageNotAppliedAfterImport'),
             });
           }
           onCompleteRef.current?.(event.payload);
@@ -173,11 +182,11 @@ export function useImportAudio({
         setStatus('idle');
         return null;
       }
-    } catch (err: any) {
+    } catch (err) {
       setStatus('error');
-      const errorMsg = typeof err === 'string' ? err : (err?.message || String(err) || 'Failed to validate file');
-      setError(errorMsg);
-      onErrorRef.current?.(errorMsg);
+      const detail = failureDetail(err);
+      setError(detail || { key: 'feedback.failedToValidateFile' });
+      onErrorRef.current?.(detail || tNow('feedback.failedToValidateFile'));
       return null;
     }
   }, []);
@@ -192,11 +201,11 @@ export function useImportAudio({
       setFileInfo(result);
       setStatus('idle');
       return result;
-    } catch (err: any) {
+    } catch (err) {
       setStatus('error');
-      const errorMsg = typeof err === 'string' ? err : (err?.message || String(err) || 'Failed to validate file');
-      setError(errorMsg);
-      onErrorRef.current?.(errorMsg);
+      const detail = failureDetail(err);
+      setError(detail || { key: 'feedback.failedToValidateFile' });
+      onErrorRef.current?.(detail || tNow('feedback.failedToValidateFile'));
       return null;
     }
   }, []);
@@ -236,11 +245,12 @@ export function useImportAudio({
       } catch (err: any) {
         setStatus('error');
         const errorMsg = typeof err === 'string' ? err : (err?.message || String(err) || 'Failed to start import');
-        setError(errorMsg);
+        const detail = failureDetail(err);
+        setError(detail || { key: 'feedback.failedToStartImport' });
 
         await Analytics.trackError('import_audio_failed', errorMsg);
 
-        onErrorRef.current?.(errorMsg);
+        onErrorRef.current?.(detail || tNow('feedback.failedToStartImport'));
       }
     },
     [fileInfo]
@@ -274,7 +284,7 @@ export function useImportAudio({
     status,
     fileInfo,
     progress,
-    error,
+    error: error && typeof error !== 'string' ? t(error.key) : error,
     isProcessing: status === 'processing',
     isBusy: status === 'processing' || status === 'validating',
     selectFile,

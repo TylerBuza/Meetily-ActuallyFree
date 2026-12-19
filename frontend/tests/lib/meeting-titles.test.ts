@@ -1,6 +1,7 @@
 // Run with: node --test tests/lib/meeting-titles.test.ts
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { setCurrentLocale } from '../../src/i18n/translate.ts';
 import { dateSection, formatMonthDay, formatShortDate, formatTime, formatWeekdayDate, formatWhen } from '../../src/lib/dates.ts';
 import {
   DEFAULT_PREFIX,
@@ -24,6 +25,8 @@ test('cached dates and automatic titles use the local day and time after zone ch
     process.env.TZ = 'UTC';
     // A library row can warm the time formatter before a title needs a weekday.
     assert.equal(formatTime(early), time(early));
+    const zhTime = (date: Date) => date.toLocaleTimeString('zh-CN', { hour: 'numeric', minute: '2-digit' });
+    assert.equal(formatTime(early, 'zh-CN'), zhTime(early));
     // The same Date object can have been used for relative labels before the switch.
     const later = new Date('2026-01-01T09:30:00Z');
     assert.equal(early.getTimezoneOffset(), 0);
@@ -32,6 +35,7 @@ test('cached dates and automatic titles use the local day and time after zone ch
       process.env.TZ = zone;
       const local = new Date(early.getTime());
       const expected = `${DEFAULT_PREFIX}${day(local)} · ${time(local).replace(/\u202f/g, ' ')}`;
+      setCurrentLocale('zh-CN');
       assert.equal(defaultMeetingTitle(early), expected);
       assert.equal(defaultMeetingTitle(local), expected);
       assert.equal(displayTitle('New Meeting', local.toISOString()), expected);
@@ -50,6 +54,11 @@ test('cached dates and automatic titles use the local day and time after zone ch
       const relative = zone === 'America/Los_Angeles' ? 'Yesterday' : 'Today';
       assert.equal(formatWhen(early, later), `${relative}, ${time(local)}`);
       assert.equal(dateSection(early, later), relative);
+      const zhRelative = zone === 'America/Los_Angeles' ? '昨天' : '今天';
+      assert.equal(formatWhen(early, later, 'zh-CN'), `${zhRelative} ${zhTime(local)}`);
+      assert.equal(dateSection(early, later, 'zh-CN'), zhRelative);
+      assert.equal(formatShortDate(early, now, 'zh-CN'), local.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric', year }));
+      assert.equal(dateSection(early, now, 'zh-CN'), local.toLocaleDateString('zh-CN', { month: 'long', year }));
       assert.equal(formatShortDate(early, now), formatShortDate(local, now));
       assert.equal(dateSection(early, now), dateSection(local, now));
       if (zone === 'America/Los_Angeles') {
@@ -59,6 +68,7 @@ test('cached dates and automatic titles use the local day and time after zone ch
           const tomorrow = new Date(2026, month, day + 1, 12);
           assert.equal(dateSection(date, tomorrow), 'Yesterday');
           assert.equal(formatWhen(date, tomorrow), `Yesterday, ${time(date)}`);
+          assert.equal(formatWhen(date, tomorrow, 'zh-CN'), `昨天 ${zhTime(date)}`);
         }
       }
       const limit = new Date((zone === 'America/Los_Angeles' ? -1 : 1) * 8_640_000_000_000_000);
@@ -67,12 +77,16 @@ test('cached dates and automatic titles use the local day and time after zone ch
       for (const stamp of ['2026-03-08T09:59:00Z', '2026-03-08T10:01:00Z', '2026-11-01T08:59:00Z', '2026-11-01T09:01:00Z']) {
         const date = new Date(stamp);
         assert.equal(formatTime(date), time(date));
+        assert.equal(formatTime(date, 'zh-CN'), zhTime(date));
         assert.equal(formatWeekdayDate(date), day(date));
         assert.equal(defaultMeetingTitle(date), `${DEFAULT_PREFIX}${day(date)} · ${time(date).replace(/\u202f/g, ' ')}`);
       }
       assert.equal(defaultMeetingTitle(new Date(NaN)), `${DEFAULT_PREFIX}Invalid Date · Invalid Date`);
+      setCurrentLocale('en');
+      assert.equal(defaultMeetingTitle(early), expected);
     }
   } finally {
+    setCurrentLocale('en');
     // Bun keeps the last applied zone when TZ is deleted.
     process.env.TZ = original ?? systemZone;
     if (original === undefined) {

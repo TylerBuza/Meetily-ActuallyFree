@@ -5,11 +5,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { FolderOpen } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { AUTO_EXPORT_CHANGED, exportFailure, type AutoExportSettings as Settings } from '@/lib/auto-export';
+import { useI18n, type MessageKey } from '@/i18n';
+import { AUTO_EXPORT_CHANGED, exportFailureKey, type AutoExportSettings as Settings } from '@/lib/auto-export';
 import type { ExportFormat } from '@/lib/exportSummary';
 
 type Choice = { id: string; folder: string };
 type Operation = 'choose' | 'save' | 'disable' | 'retry';
+type SettingsError = MessageKey | { reason: ReturnType<typeof exportFailureKey> };
 
 const field = 'h-9 min-w-0 rounded-lg border border-af-border bg-af-panel px-3 text-sm text-af-text focus-visible:outline-af-accent';
 
@@ -27,12 +29,13 @@ function example(pattern: string, format: ExportFormat): string | null {
 }
 
 export function AutoExportSettings() {
+  const { t } = useI18n();
   const [saved, setSaved] = useState<Settings | null>(null);
   const [format, setFormat] = useState<ExportFormat>('markdown');
   const [pattern, setPattern] = useState('');
   const [choice, setChoice] = useState<Choice | null>(null);
   const [busy, setBusy] = useState<Operation | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<SettingsError | null>(null);
   const [readFailed, setReadFailed] = useState(false);
   const version = useRef(-1);
   const request = useRef(0);
@@ -82,7 +85,7 @@ export function AutoExportSettings() {
     setChoice(null);
     setFormat(saved.format);
     setPattern(saved.pattern);
-    setError('');
+    setError(null);
   };
 
   const run = async (operation: Operation) => {
@@ -91,7 +94,7 @@ export function AutoExportSettings() {
     if (!saved || (busy && (operation !== 'disable' || busy === 'disable'))) return;
     if (operation === 'save' && (!folder || !preview || !changed)) return;
     const id = ++operationId.current;
-    setError('');
+    setError(null);
     setBusy(operation);
     try {
       if (operation === 'choose') {
@@ -110,10 +113,10 @@ export function AutoExportSettings() {
       if (id === operationId.current) await refresh();
     } catch (reason) {
       if (id !== operationId.current) return;
-      if (operation === 'disable') setError('Could not turn off automatic export. It may still be on. Please retry.');
-      else if (operation === 'choose') setError('Could not choose that folder. Try an accessible folder.');
-      else if (operation === 'retry') setError('Could not retry automatic export. Please try again.');
-      else setError(`Could not save changes. ${exportFailure(reason)}`);
+      if (operation === 'disable') setError('autoExport.disableFailed');
+      else if (operation === 'choose') setError('autoExport.chooseFailed');
+      else if (operation === 'retry') setError('autoExport.retryFailed');
+      else setError({ reason: exportFailureKey(reason) });
       await refresh();
     } finally {
       if (id === operationId.current) setBusy(null);
@@ -124,98 +127,100 @@ export function AutoExportSettings() {
     <section id="auto-export" className="min-w-0 space-y-3 rounded-2xl border border-af-border bg-af-panel-2/40 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-[15px] font-semibold text-af-text">
-          Automatic export
-          {saved && !readFailed && <span role="status" className="ml-2 text-xs font-medium text-af-text-3">{saved.enabled ? 'On' : 'Off'}</span>}
+          {t('autoExport.title')}
+          {saved && !readFailed && <span role="status" className="ml-2 text-xs font-medium text-af-text-3">{t(saved.enabled ? 'common.on' : 'common.off')}</span>}
         </h3>
         {saved?.enabled && (
           <Button size="sm" variant="secondary" disabled={busy === 'disable'} loading={busy === 'disable'} onClick={() => run('disable')}>
-            Turn off
+            {t('autoExport.turnOff')}
           </Button>
         )}
       </div>
       <p className="text-[13px] leading-relaxed text-af-text-2">
-        Save the transcript and AI summary in one file per recording or import. Meetily updates it after edits.
-        Older meetings are included when you rename them, change their transcript text, retranscribe them, or save or regenerate their summaries.
+        {t('autoExport.description')}
       </p>
       {readFailed ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-[13px] text-af-danger">
-          Could not verify the current settings.
-          <Button size="sm" variant="secondary" disabled={!!busy} onClick={refresh}>Reload settings</Button>
+          {t('autoExport.unverified')}
+          <Button size="sm" variant="secondary" disabled={!!busy} onClick={refresh}>{t('autoExport.reload')}</Button>
         </div>
-      ) : !saved ? <p role="status" className="text-sm text-af-text-3">Loading automatic export…</p> : (
+      ) : !saved ? <p role="status" className="text-sm text-af-text-3">{t('autoExport.loading')}</p> : (
         <>
           <div className="flex flex-wrap items-center gap-3">
             <Button size="sm" variant="secondary" disabled={!!busy} loading={busy === 'choose'} onClick={() => run('choose')}>
-              <FolderOpen aria-hidden />{folder ? 'Change folder' : 'Choose folder'}
+              <FolderOpen aria-hidden />{t(folder ? 'autoExport.changeFolder' : 'autoExport.chooseFolder')}
             </Button>
             <span className="min-w-0 flex-1 basis-48 break-all text-[13px] text-af-text-2">
-              {folder ?? (saved.enabled ? 'Choose the export folder again.' : 'No folder selected')}
+              {folder ?? t(saved.enabled ? 'autoExport.chooseAgain' : 'autoExport.noFolder')}
             </span>
           </div>
           {choice && saved.enabled && saved.folder && (
-            <p className="break-all text-xs text-af-text-3">Until you save: {saved.folder}</p>
+            <p className="break-all text-xs text-af-text-3">{t('autoExport.currentFolder', { folder: saved.folder })}</p>
           )}
           <div className="flex flex-wrap gap-3">
             <label className="flex min-w-0 flex-col gap-1.5 text-[13px] font-medium text-af-text">
-              File format
+              {t('autoExport.fileFormat')}
               <select className={field} value={format} disabled={!!busy} onChange={e => setFormat(e.target.value as ExportFormat)}>
                 <option value="markdown">Markdown (.md)</option>
                 <option value="pdf">PDF (.pdf)</option>
                 <option value="docx">Word (.docx)</option>
-                <option value="txt">Text (.txt)</option>
+                <option value="txt">{t('autoExport.textFormat')}</option>
                 <option value="json">JSON (.json)</option>
               </select>
             </label>
             <label className="flex min-w-0 flex-1 basis-60 flex-col gap-1.5 text-[13px] font-medium text-af-text">
-              Filename pattern
+              {t('autoExport.filenamePattern')}
               <input className={`${field} w-full`} value={pattern} disabled={!!busy} aria-invalid={!preview}
                 aria-describedby="auto-export-help auto-export-example" onChange={e => setPattern(e.target.value)} />
             </label>
           </div>
           <div className="space-y-1 text-xs leading-relaxed text-af-text-3">
             <p id="auto-export-help">
-              Use {'{date}'}, {'{time}'} and {'{title}'} once each or leave them out. Add a prefix or suffix.
-              Meetily uses the local start time. Existing files keep their original names and short IDs.
+              {t('autoExport.patternHelp', { date: '{date}', time: '{time}', title: '{title}' })}
             </p>
             <p id="auto-export-example" className={preview ? 'break-all font-mono text-af-text-2' : 'text-af-danger'}>
-              {preview ?? 'Use a short pattern with letters, numbers, spaces, - _ ( ) [ ] and the fields above.'}
+              {preview ?? t('autoExport.invalidPattern')}
             </p>
-            {format === 'pdf' && <p>PDF supports Western European text. For other scripts choose Markdown or Word.</p>}
+            {format === 'pdf' && <p>{t('autoExport.pdfWarning')}</p>}
           </div>
           <p className="text-[13px] leading-relaxed text-af-text-2">
-            Files include speaker names and are unencrypted. Anyone with access to the folder or its synced copies can read them.
-            Turning this off cancels queued exports. A write already in progress can still finish.
-            Turning this off or deleting a meeting leaves exported files in place.
+            {t('autoExport.privacyWarning')}
           </p>
           {saved.enabled && changed && (
             <p className="text-[13px] text-af-text-2">
-              Saving applies these choices to pending and failed exports too. Changing format creates a separate file.
+              {t('autoExport.changesApply')}
             </p>
           )}
           <div className="flex flex-wrap items-center gap-3">
             <Button size="sm" disabled={!!busy || !folder || !preview || !changed} loading={busy === 'save'} onClick={() => run('save')}>
-              {saved.enabled ? 'Save changes' : 'Turn on automatic export'}
+              {t(saved.enabled ? 'autoExport.save' : 'autoExport.enable')}
             </Button>
             {changed && <Button size="sm" variant="secondary" disabled={!!busy} onClick={discard}>
-              Discard changes
+              {t('autoExport.discard')}
             </Button>}
             {saved.enabled && <span role="status" className="text-xs text-af-text-3">
-              {saved.pending ? `${saved.pending} pending` : saved.failed ? '' : 'No pending exports'}
+              {saved.pending ? t('autoExport.pending', { count: saved.pending }) : saved.failed ? '' : t('autoExport.nonePending')}
             </span>}
           </div>
           {(saved.failed > 0 || saved.pending > 0) && (
             <div className="space-y-2">
               {saved.failed > 0 && <p role="alert" className="break-words text-[13px] text-af-danger">
-                {saved.failed} failed. {saved.failedFile || saved.failedMeeting} · {exportFailure(saved.failure)}
+                {t('autoExport.failed', {
+                  count: saved.failed,
+                  file: saved.failedFile || saved.failedMeeting || '',
+                  reason: t(`autoExport.${exportFailureKey(saved.failure)}`),
+                })}
               </p>}
               <Button variant="secondary" size="sm" disabled={!!busy || changed} loading={busy === 'retry'} onClick={() => run('retry')}>
-                Retry exports
+                {t('autoExport.retry')}
               </Button>
             </div>
           )}
         </>
       )}
-      {error && <p role="alert" className="text-[13px] text-af-danger">{error}</p>}
+      {error && <p role="alert" className="text-[13px] text-af-danger">
+        {typeof error === 'string' ? t(error) : t('autoExport.saveFailed', { reason: t(`autoExport.${error.reason}`) })}
+      </p>}
     </section>
   );
 }

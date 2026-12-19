@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { useI18n } from "@/i18n"
 
 export interface ConfirmDialogProps {
   open: boolean
@@ -33,13 +34,14 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   description,
-  confirmLabel = "Confirm",
-  cancelLabel = "Cancel",
+  confirmLabel,
+  cancelLabel,
   initialFocus = "confirm",
   onCloseAutoFocus,
   variant = "default",
   onConfirm,
 }: ConfirmDialogProps) {
+  const { t } = useI18n()
   const [working, setWorking] = React.useState(false)
 
   const confirm = async () => {
@@ -70,7 +72,7 @@ export function ConfirmDialog({
         </DialogHeader>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={working}>
-            {cancelLabel}
+            {cancelLabel ?? t('ui.cancel')}
           </Button>
           {/* For cancel, let Radix focus the first action after it pauses the parent focus trap. */}
           <Button
@@ -79,7 +81,7 @@ export function ConfirmDialog({
             loading={working}
             autoFocus={initialFocus === "confirm"}
           >
-            {confirmLabel}
+            {confirmLabel ?? t('ui.confirm')}
           </Button>
         </DialogFooter>
       </DialogContent>

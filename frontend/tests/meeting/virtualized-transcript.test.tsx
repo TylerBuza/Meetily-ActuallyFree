@@ -205,12 +205,12 @@ test('a long speaker run retains every member, normalizes only merged whitespace
 
 test('the merge boundary includes a 2.5 s gap and never joins overlapping speech or different speakers', () => {
   const segments = [
-    { id: 'a', timestamp: 0, speaker: 'You', text: '\tOne' },
-    { id: 'b', timestamp: 2.5, endTime: 4, speaker: 'you', text: 'two  ' },
-    { id: 'c', timestamp: 3, endTime: 5, speaker: 'You', text: ' Three' },
+    { id: 'a', timestamp: 0, endTime: 0.5, speaker: 'You', text: '\tOne' },
+    { id: 'b', timestamp: 3, endTime: 4, speaker: 'you', text: 'two  ' },
+    { id: 'c', timestamp: 3.5, endTime: 5, speaker: 'You', text: ' Three' },
     { id: 'd', timestamp: 5, endTime: 6, speaker: 'You', text: ' four' },
-    { id: 'e', timestamp: 6, speaker: 'Alice', text: 'Five ' },
-    { id: 'f', timestamp: 7, speaker: 'Alice', text: 'six' },
+    { id: 'e', timestamp: 6, endTime: 7, speaker: 'Alice', text: 'Five ' },
+    { id: 'f', timestamp: 7, endTime: 8, speaker: 'Alice', text: 'six' },
   ];
   show({ segments, textMode: 'verbatim' });
   expect(root.root.findAllByType('p').map(node => node.children.join(''))).toEqual(['One two', 'Three four', 'Five six']);

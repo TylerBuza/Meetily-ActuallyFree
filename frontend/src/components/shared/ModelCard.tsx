@@ -5,6 +5,7 @@ import { Progress } from '@/components/ui/progress';
 import { cn } from '@/lib/utils';
 import type { BuiltInModelStatus } from '@/lib/builtin-ai';
 import { formatFileSize, type ModelInfo } from '@/lib/whisper';
+import { useI18n } from '@/i18n';
 
 interface ModelCardProps {
   status: BuiltInModelStatus['type'];
@@ -72,11 +73,12 @@ export function ModelCard({
   onCancel,
   onDelete,
 }: ModelCardProps) {
+  const { t } = useI18n();
   const available = status === 'available';
   const corrupted = status === 'corrupted';
   const downloading = status === 'downloading';
-  const action = downloading ? 'Cancel' : corrupted ? 'Re-download' : status === 'error' ? 'Retry'
-    : status === 'incomplete' ? 'Resume' : 'Download';
+  const action = t(downloading ? 'modelManagers.cancel' : corrupted ? 'modelManagers.reDownload'
+    : status === 'error' ? 'modelManagers.retry' : status === 'incomplete' ? 'modelManagers.resume' : 'modelManagers.download');
 
   // Completion replaces Cancel with a different set of controls. Keep Delete
   // keyed separately so a second Enter can never remove the new download.
@@ -114,7 +116,7 @@ export function ModelCard({
             ) : displayName}
           </h3>
           {recommended && (
-            <span className="rounded-full bg-af-accent/10 px-2 py-0.5 text-[11px] font-medium text-af-accent">Recommended</span>
+            <span className="rounded-full bg-af-accent/10 px-2 py-0.5 text-[11px] font-medium text-af-accent">{t('modelManagers.recommended')}</span>
           )}
           {badge && (
             <span className={cn(
@@ -128,7 +130,7 @@ export function ModelCard({
           {available ? (
             <>
               <span className={cn('inline-flex items-center gap-1', selected ? 'text-af-accent' : 'text-af-success')}>
-                <Check className="h-3.5 w-3.5" /> {selected ? 'Selected' : 'Ready'}
+                <Check className="h-3.5 w-3.5" /> {t(selected ? 'modelManagers.selected' : 'modelManagers.ready')}
               </span>
               {onDelete && (
                 <Button
@@ -150,7 +152,7 @@ export function ModelCard({
             <>
               {corrupted && onDelete && (
                 <Button key="delete" type="button" variant="danger-ghost" size="sm" aria-label={`Delete ${displayName}`} disabled={saving} onClick={onDelete}>
-                  Delete
+                  {t('modelManagers.delete')}
                 </Button>
               )}
               <Button
@@ -176,18 +178,18 @@ export function ModelCard({
         {children}
       </div>
       {(corrupted || status === 'error') && (
-        <p className="mt-2 text-xs text-af-danger">{corrupted ? 'Corrupted model file' : 'Download failed'}</p>
+        <p className="mt-2 text-xs text-af-danger">{t(corrupted ? 'modelManagers.fileCorrupted' : 'modelManagers.downloadFailed')}</p>
       )}
       {status === 'incomplete' && (
-        <p className="mt-2 text-xs text-af-warning">Download interrupted. Resume from the saved partial file.</p>
+        <p className="mt-2 text-xs text-af-warning">{t('modelManagers.downloadInterrupted')}</p>
       )}
       {downloading && (
         <div className="mt-3 space-y-1.5 text-xs tabular-nums">
           <div className="flex flex-wrap items-center justify-between gap-x-2">
-            <span className="font-medium text-af-accent">Downloading · {Math.round(progress)}%</span>
+            <span className="font-medium text-af-accent">{t('common.downloading')} · {Math.round(progress)}%</span>
             {transferDetail && <span className="text-af-text-3">{transferDetail}</span>}
           </div>
-          <Progress aria-label={`Downloading ${displayName}`} value={progress} />
+          <Progress aria-label={t('modelManagers.downloadingModelLabel', { model: displayName })} value={progress} />
         </div>
       )}
     </div>

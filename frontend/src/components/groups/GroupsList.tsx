@@ -15,13 +15,16 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { openGroupEditor } from '@/components/groups/GroupEditor';
+import { kindLabelKey } from '@/components/groups/GroupBits';
 import { upcomingGroupMeetings } from '@/lib/schedule';
-import { formatRelativeFuture, formatRelativePast, parseDate } from '@/lib/dates';
-import { kindLabel, type GroupSummary } from '@/lib/workspace-api';
+import { formatRelativeFuture, formatRelativePast, formatWeekdayShort, parseDate } from '@/lib/dates';
+import type { GroupSummary } from '@/lib/workspace-api';
 import { launchRecording } from '@/lib/recording-launch';
+import { useI18n } from '@/i18n';
 
 export function GroupsList() {
   const router = useRouter();
+  const { t } = useI18n();
   const { groups, groupsLoaded } = useWorkspace();
   const { meetings } = useSidebar();
 
@@ -46,12 +49,12 @@ export function GroupsList() {
     <div className="h-full overflow-y-auto bg-af-panel">
       <div className="mx-auto w-full max-w-5xl px-5 pb-24 pt-5 pane-md:px-8 pane-md:pt-7">
         <PageHeader
-          title="Groups"
-          description="Keep a series of meetings together: a recurring meeting, a customer, a team or a project."
+          title={t('people.groupsTitle')}
+          description={t('people.groupsDescription')}
           actions={
             <Button size="sm" onClick={create}>
               <Plus />
-              New group
+              {t('people.newGroup')}
             </Button>
           }
         />
@@ -66,12 +69,12 @@ export function GroupsList() {
           ) : sorted.length === 0 ? (
             <EmptyState
               icon={<Layers />}
-              title="No groups yet"
-              description="Make one for a standup, a customer or a team, then file meetings into it from the meeting page, the sidebar or All meetings."
+              title={t('people.noGroupsYet')}
+              description={t('people.noGroupsDescription')}
               action={
                 <Button onClick={create}>
                   <Plus />
-                  New group
+                  {t('people.newGroup')}
                 </Button>
               }
             />
@@ -98,9 +101,16 @@ export function GroupsList() {
 
 function GroupRow({ group, next }: { group: GroupSummary; next: Date | null }) {
   const router = useRouter();
+  const { locale, t } = useI18n();
+  const now = new Date();
   const last = parseDate(group.lastMeetingAt);
   const open = () => router.push(`/groups?id=${encodeURIComponent(group.id)}`);
-  const details = [kindLabel(group.kind), `${group.meetingCount} meeting${group.meetingCount === 1 ? '' : 's'}`, group.description]
+  const kindKey = kindLabelKey(group.kind);
+  const details = [
+    kindKey ? t(kindKey) : null,
+    t(group.meetingCount === 1 ? 'people.meetingCountOne' : 'people.meetingCountMany', { count: group.meetingCount }),
+    group.description,
+  ]
     .filter(Boolean)
     .join(' · ');
 
@@ -137,11 +147,11 @@ function GroupRow({ group, next }: { group: GroupSummary; next: Date | null }) {
         <DropdownMenuContent align="end" className="w-48" onClick={(event) => event.stopPropagation()}>
           <DropdownMenuItem onSelect={() => launchRecording((href) => router.push(href), { group: { id: group.id, name: group.name } })}>
             <Mic />
-            Record a meeting
+            {t('people.recordMeeting')}
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => openGroupEditor({ groupId: group.id })}>
             <Pencil />
-            Edit group
+            {t('people.editGroup')}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

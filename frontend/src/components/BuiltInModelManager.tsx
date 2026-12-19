@@ -10,6 +10,7 @@ import { Skeleton } from '@/components/ui/surface';
 import type { BuiltInModelInfo } from '@/lib/builtin-ai';
 import { formatSummaryModelSizeLabelFromMb } from '@/lib/onboarding-summary-model';
 import { cn } from '@/lib/utils';
+import { tNow, useI18n } from '@/i18n';
 
 interface Transfer {
   model: string;
@@ -34,6 +35,7 @@ function transferDetail(transfer?: Transfer) {
 }
 
 export function BuiltInModelManager({ selectedModel, onModelSelect, layout = 'inline' }: BuiltInModelManagerProps) {
+  const { t } = useI18n();
   const [models, setModels] = useState<BuiltInModelInfo[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [transfers, setTransfers] = useState<Record<string, Transfer>>({});
@@ -116,7 +118,7 @@ export function BuiltInModelManager({ selectedModel, onModelSelect, layout = 'in
       clearTransfer(modelName);
       // Initialization can fail before native progress events begin. Share the
       // ID with the app-wide notice if the command also reported an error.
-      toast.error(`Failed to download ${modelName}`, { id: `download-${modelName}` });
+      toast.error(tNow('modelManagers.failedToDownload', { model: modelName }), { id: `download-${modelName}` });
     }
   };
 
@@ -136,17 +138,17 @@ export function BuiltInModelManager({ selectedModel, onModelSelect, layout = 'in
       void fetchModels();
     } catch (error) {
       console.error('Failed to delete model:', error);
-      toast.error(`Failed to delete ${modelName}`);
+      toast.error(tNow('modelManagers.failedToDelete', { model: modelName }));
     }
   };
 
   return (
     <div className="min-w-0 space-y-3">
-      <h4 className="text-sm font-semibold">Built-in AI Models</h4>
+      <h4 className="text-sm font-semibold">{t('modelManagers.builtInAiModelsHeading')}</h4>
       {loadFailed && (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-af-danger">
-          Couldn’t load models.
-          <Button type="button" size="sm" variant="outline" onClick={fetchModels}>Retry</Button>
+          {t('modelManagers.failedToLoadModels')}
+          <Button type="button" size="sm" variant="outline" onClick={fetchModels}>{t('common.retry')}</Button>
         </div>
       )}
       {!loadFailed && !models && <Skeleton className="h-24" role="status" aria-label="Loading models" />}
@@ -164,16 +166,17 @@ export function BuiltInModelManager({ selectedModel, onModelSelect, layout = 'in
               status={transfer ? 'downloading' : model.status.type}
               progress={transfer?.progress ?? (model.status.type === 'downloading' ? model.status.progress : undefined)}
               transferDetail={transferDetail(transfer)}
-              sizeLabel={formatSummaryModelSizeLabelFromMb(model.size_mb)}
+              sizeLabel={t('modelManagers.sizeAndTokens', {
+                size: formatSummaryModelSizeLabelFromMb(model.size_mb),
+                count: model.context_size.toLocaleString(),
+              })}
               tagline={model.description}
               selected={selected}
               onSelect={() => onModelSelect(model.name)}
               onDownload={() => void downloadModel(model.name)}
               onCancel={() => void cancelDownload(model.name)}
               onDelete={selected && model.status.type === 'available' ? undefined : () => void deleteModel(model.name)}
-            >
-              <span>{model.context_size.toLocaleString()} tokens</span>
-            </ModelCard>
+            />
           );
         })}
       </div>

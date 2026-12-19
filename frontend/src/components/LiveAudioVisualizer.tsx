@@ -13,7 +13,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { LOW_SYSTEM_AUDIO_MESSAGE, SystemAudioLevelMonitor } from '@/lib/system-audio-level';
+import { SystemAudioLevelMonitor } from '@/lib/system-audio-level';
+import { useI18n } from '@/i18n';
 
 /**
  * Per-source live audio level sample emitted by the Rust audio pipeline
@@ -91,6 +92,7 @@ export function LiveAudioVisualizer({
   displayGain = 1,
   onAdviceChange,
 }: LiveAudioVisualizerProps) {
+  const { t } = useI18n();
   const previewMode = feedTick !== undefined;
   const [levels, setLevels] = useState<number[]>(() => new Array(bars).fill(0));
   const [limiterWarning, setLimiterWarning] = useState(false);
@@ -225,9 +227,9 @@ export function LiveAudioVisualizer({
         ? 'var(--af-accent)'
         : 'var(--af-c-violet)';
   const warning = source === 'system' && !previewMode && active && (limiterWarning || lowWarning);
-  const advice = !warning ? null : limiterWarning
-    ? 'System audio is hitting the limiter. Lower System volume in Output settings or reduce playback volume.'
-    : LOW_SYSTEM_AUDIO_MESSAGE;
+  const advice = warning ? t(limiterWarning ? 'home.systemAudioHittingLimiter' : 'feedback.lowSystemAudioAdvice') : null;
+  const sourceLabel = t(source === 'mic' ? 'home.microphone' : 'home.systemAudio');
+  const levelKey = !warning ? 'home.audioLevel' : limiterWarning ? 'home.audioLevelTooLoud' : 'home.audioLevelVeryQuiet';
 
   // Keep the parent out of sample updates. Only the onset, change or end of
   // advice needs to update a mute button's description.
@@ -238,7 +240,7 @@ export function LiveAudioVisualizer({
     <span
       className={`flex h-4 items-center ${fill ? 'w-full' : ''} ${className}`}
       role="group"
-      aria-label={`${source === 'mic' ? 'Microphone' : 'System'} audio level${warning ? limiterWarning ? '. Too loud.' : '. Very quiet.' : ''}`}
+      aria-label={t(levelKey, { source: sourceLabel })}
       title={!onAdviceChange && advice ? advice : undefined}
     >
       <span aria-hidden className={`flex h-full items-end ${fill ? 'af-meter-history min-w-0 flex-1 gap-px' : 'gap-[2px]'}`}>

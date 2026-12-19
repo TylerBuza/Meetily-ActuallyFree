@@ -1,0 +1,91 @@
+import type { Messages } from '../en'
+
+/** 简体中文：summary model setup, templates and Ask AI */
+const summaries: Messages['summaries'] = {
+  // 摘要模型设置（设置 → 摘要）
+  failedToLoadModelSettings: '无法加载模型设置',
+  failedToSaveModelSettings: '无法保存模型设置',
+  modelSettingsSaved: '模型设置已保存',
+  summarizeAutomatically: '自动生成摘要',
+  summarizeAutomaticallyDescription:
+    '录制保存后立即生成摘要。关闭后，可随时在会议页面手动生成。',
+  summaryModel: '摘要模型',
+  summaryModelDescription:
+    '用于撰写摘要并回答“询问 AI”中的问题。本地模型在这台电脑上处理请求。如果选择云服务商，相关会议内容会发送给该服务商处理。',
+
+  // 摘要输出语言
+  summaryLanguage: '摘要语言',
+  summaryLanguageDescription:
+    '固定一种语言作为新会议的默认语言。未固定的语言会保留为摘要生成器中的快捷切换选项。“自动”会使用转写内容中的主要语言。',
+  pinAsDefault: '将 {language} 设为默认',
+  unpinAsDefault: '取消将 {language} 设为默认',
+  clickToSetDefault: '点击设为默认',
+  clickToUnsetDefault: '点击取消默认',
+  removeLanguage: '移除 {language}',
+  addLanguage: '＋ 添加语言',
+  pinnedDefaultHint: '默认：{language}，再次点击可取消。最多 5 个快捷切换选项。',
+  defaultLanguageHint: '点击任意语言将其设为默认。最多 5 个快捷切换选项。',
+
+  // 自定义摘要模板编辑器
+  templates: '摘要模板',
+  templatesDescription: '新摘要（包括自动生成的摘要）会使用默认模板。你可以在“摘要选项”中为单场会议另选模板。',
+  managerDescription: '在这里管理模板。要设置默认模板，请前往“设置 → 摘要”。',
+  defaultSaved: '已保存默认模板',
+  defaultSaveFailed: '无法保存默认模板。之前的设置仍然生效。',
+  newTemplate: '新建模板',
+  loadingTemplates: '正在加载模板列表…',
+  templatesLoadFailed: '无法加载摘要模板。',
+  defaultBadge: '默认',
+  customBadge: '自定义',
+  builtInBadge: '内置',
+  setDefault: '设为默认',
+  setDefaultNamed: '将“{name}”设为默认模板',
+  editNamed: '编辑“{name}”',
+  deleteTemplateTitle: '删除模板？',
+  deleteTemplateAction: '删除模板',
+  deleteTemplateBody: '要删除“{name}”吗？现有摘要将保持不变。',
+  deleteDefaultBody: '要删除“{name}”吗？“{fallback}”将成为默认模板。现有摘要将保持不变。',
+  editTitle: '编辑摘要模板',
+  newTitle: '新建摘要模板',
+  editorDescription: '选择摘要要包含的内容。各部分的标题、写作说明和格式将发送给你的摘要模型。',
+  loadingTemplate: '正在加载模板…',
+  templateLoadFailed: '无法加载此模板。请重试后再编辑。',
+  templateName: '模板名称',
+  templateNamePlaceholder: '例如：客户需求访谈',
+  description: '描述',
+  descriptionPlaceholder: '这个模板用于什么场景？',
+  sections: '部分',
+  addSection: '添加部分',
+  sectionTitle: '部分标题',
+  sectionTitlePlaceholder: '部分标题，例如：行动项',
+  sectionFormat: '部分格式',
+  removeSection: '移除部分',
+  sectionInstruction: '部分写作说明',
+  sectionInstructionPlaceholder: '模型在这里应该写什么？例如：列出每个行动项及其负责人。',
+  sectionNumber: '第 {number} 部分',
+  itemFormatOptional: '条目格式（可选）',
+  itemFormat: '条目格式',
+  itemFormatPlaceholder: '示例条目或 Markdown 表头',
+  saveTemplate: '保存模板',
+  deleteTemplate: '删除“{name}”',
+  templateNameRequired: '请填写模板名称。',
+  templateDescriptionRequired: '请填写模板描述。',
+  templateSectionRequired: '请为每个部分填写标题和写作说明，或移除未完成的部分。',
+  templateNameTaken: '此模板名称已被使用，请换一个名称。',
+  templateSaved: '模板已保存',
+  templateDeleted: '模板已删除',
+  failedToSaveTemplate: '无法保存模板，请重试。',
+  failedToDeleteTemplate: '无法删除模板，请重试。',
+  discardTitle: '放弃对模板的更改？',
+  discardBody: '对这个模板所做的未保存更改将丢失。',
+  keepEditing: '继续编辑',
+  discardChanges: '放弃更改',
+
+  // 部分格式
+  formatList: '列表',
+  formatParagraph: '段落',
+  formatTable: '表格',
+  formatSingleLine: '单行',
+}
+
+export default summaries
