@@ -56,13 +56,15 @@ render that enables Start; newer in-memory choices override it per lane,
 including an explicit default or a recovered live switch. The notice is a
 reminder to obtain consent; it cannot obtain participants' consent.
 
-The shell passes `startAllowed` to `RecordingStateProvider` for the shared
-`canStart` and `claimStart` checks. It uses that same flag to mount the tray
-listener and enable [meeting detection](WINDOWS_MEETING_DETECTION.md).
-Recovery of a live native recording and manual Stop remain available while
-device or notice reads are pending. `meeting-startup.test.tsx` exercises the
-startup ordering; `recording-start.test.tsx` also recovers and stops a live
-session with new starts disabled.
+The shell passes two permissions to `RecordingStateProvider`. After setup,
+crash handling and notice acknowledgement, `recoveryAllowed` lets an idle
+recorder [recover interrupted transcripts](RECORDING_CHECKPOINT_RECOVERY.md#recovery-dialog)
+while audio settings are pending or unavailable. `startAllowed` additionally
+requires the device snapshot. It gates `canStart`, `claimStart`, the tray
+listener and [meeting detection](WINDOWS_MEETING_DETECTION.md). Restoring a
+live native recording and manually stopping it work independently of both
+permissions. `meeting-startup.test.tsx` exercises the ordering and recovery
+dialog; `recording-start.test.tsx` covers preflight and the Stop/save handoff.
 
 At `f9006f6`, the native **Start Recording** menu item reloaded `/`, discarding
 idle mutes even on the recorder. The item is now start-only. `tray.rs` focuses

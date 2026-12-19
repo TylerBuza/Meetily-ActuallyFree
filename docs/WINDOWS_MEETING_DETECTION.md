@@ -89,6 +89,7 @@ bun test tests/lib/meeting-detection.test.ts
 bun test tests/lib/meeting-automation.test.ts
 bun test tests/hooks/meeting-startup.test.tsx
 bun test tests/hooks/recording-start.test.tsx
+bun test tests/hooks/transcript-recovery.test.tsx
 bun test tests/hooks/live-device-switch.test.tsx
 bun test tests/recording-notice/notice.test.tsx
 bun test tests/settings/whisper-language.test.tsx

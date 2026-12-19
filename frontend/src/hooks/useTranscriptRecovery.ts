@@ -56,12 +56,12 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const [recoverableMeetings, setRecoverableMeetings] = useState<MeetingMetadata[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
-  const { canStart } = useRecordingState();
+  const { canRecoverTranscripts } = useRecordingState();
   const revision = useRef(0);
   const offered = useRef<RecoveryScan | null>(null);
 
   useEffect(() => {
-    if (!canStart) {
+    if (!canRecoverTranscripts) {
       setRecoverableMeetings([]);
       setIsLoading(false);
       setIsRecovering(false);
@@ -70,13 +70,13 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       revision.current++;
       offered.current = null;
     };
-  }, [canStart]);
+  }, [canRecoverTranscripts]);
 
   /**
    * Check for recoverable meetings in IndexedDB
    */
   const checkForRecoverableTranscripts = useCallback(async () => {
-    if (!canStart) return;
+    if (!canRecoverTranscripts) return;
     const scan = ++revision.current;
     offered.current = null;
     setRecoverableMeetings([]);
@@ -132,7 +132,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     } finally {
       if (scan === revision.current) setIsLoading(false);
     }
-  }, [canStart]);
+  }, [canRecoverTranscripts]);
 
   const stillIdle = useCallback(async (scan: RecoveryScan) => {
     if (offered.current !== scan) return false;

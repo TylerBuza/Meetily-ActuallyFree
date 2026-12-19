@@ -74,6 +74,9 @@ export function useRecordingStartup(isMinibar: boolean) {
   const showShell = !isMinibar && !!startup.value && !pendingCrashReport;
   const devices = useStartupCheck(readDevices, showShell);
   const onboardingCompleted = startup.value?.completed === true;
+  // Show the one-per-session recovery dialog only after the blocking dialogs.
+  // An interrupted transcript can be recovered without a working audio setup.
+  const dialogsResolved = showShell && onboardingCompleted && acknowledged;
 
   return {
     startupResolved: !!startup.value,
@@ -85,6 +88,7 @@ export function useRecordingStartup(isMinibar: boolean) {
     acknowledgeRecordingNotice,
     savedDevices: devices.value,
     retryDevices: acknowledged && devices.error ? devices.retry : null,
-    startAllowed: showShell && onboardingCompleted && acknowledged && !!devices.value,
+    recoveryAllowed: dialogsResolved,
+    startAllowed: dialogsResolved && !!devices.value,
   };
 }

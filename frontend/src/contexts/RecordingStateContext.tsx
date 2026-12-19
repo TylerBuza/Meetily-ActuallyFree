@@ -49,6 +49,7 @@ interface StartAttempt {
 interface RecordingStateContextType extends RecordingState {
   setStatus: (status: RecordingStatus, message?: string) => void;
   canStart: boolean;
+  canRecoverTranscripts: boolean;
   claimStart: () => StartAttempt | null;
   cancelPreflight: () => void;
 
@@ -68,7 +69,11 @@ export const useRecordingState = () => {
   return context;
 };
 
-export function RecordingStateProvider({ children, startAllowed }: { children: React.ReactNode; startAllowed: boolean }) {
+export function RecordingStateProvider({ children, startAllowed, recoveryAllowed }: {
+  children: React.ReactNode;
+  startAllowed: boolean;
+  recoveryAllowed: boolean;
+}) {
   const [state, setState] = useState<RecordingState>({
     isRecording: false,
     isPaused: false,
@@ -84,9 +89,12 @@ export function RecordingStateProvider({ children, startAllowed }: { children: R
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   // A mount read or poll can resolve after a newer lifecycle or source event.
   const eventRevision = useRef(0);
-  // Keep recovery and Stop available while notice and device reads are pending.
-  const canStart = startAllowed && !state.isRecording && !state.isPaused &&
+  // Native capture can be off during preflight and the Stop/save handoff.
+  // Both operations wait for idle; only Start needs the device snapshot.
+  const idle = !state.isRecording && !state.isPaused && !state.isActive &&
     (state.status === RecordingStatus.IDLE || state.status === RecordingStatus.ERROR);
+  const canStart = startAllowed && idle;
+  const canRecoverTranscripts = recoveryAllowed && idle;
   const startOwner = useRef<StartAttempt | null>(null);
 
   // NEW: Status setter with logging
@@ -326,12 +334,13 @@ export function RecordingStateProvider({ children, startAllowed }: { children: R
     ...state,
     setStatus,
     canStart,
+    canRecoverTranscripts,
     claimStart,
     cancelPreflight,
     isStopping: state.status === RecordingStatus.STOPPING,
     isProcessing: state.status === RecordingStatus.PROCESSING_TRANSCRIPTS,
     isSaving: state.status === RecordingStatus.SAVING,
-  }), [state, setStatus, canStart, claimStart, cancelPreflight]);
+  }), [state, setStatus, canStart, canRecoverTranscripts, claimStart, cancelPreflight]);
 
   return (
     <RecordingStateContext.Provider value={contextValue}>
