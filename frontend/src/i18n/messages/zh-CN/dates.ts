@@ -4,6 +4,8 @@ import type { Messages } from '../en'
 const dates: Messages['dates'] = {
   today: '今天',
   yesterday: '昨天',
+  pastToday: '今天',
+  pastYesterday: '昨天',
   previous7Days: '过去 7 天',
   earlierThisMonth: '本月早些时候',
   now: '现在',
@@ -20,6 +22,8 @@ const dates: Messages['dates'] = {
   weeksAgoOther: '{weeks} 周前',
   todayWithTime: '今天 {time}',
   yesterdayWithTime: '昨天 {time}',
+  dateWithTime: '{day} {time}',
+  relativeWithWeekday: '{relative}，{weekday}',
   durationHoursMinutes: '{hours}小时{minutes}分',
   durationMinutes: '{minutes}分钟',
   durationSeconds: '{seconds}秒',

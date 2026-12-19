@@ -2,6 +2,8 @@
 const dates = {
   today: 'Today',
   yesterday: 'Yesterday',
+  pastToday: 'today',
+  pastYesterday: 'yesterday',
   previous7Days: 'Previous 7 days',
   earlierThisMonth: 'Earlier this month',
   now: 'now',
@@ -18,6 +20,8 @@ const dates = {
   weeksAgoOther: '{weeks} weeks ago',
   todayWithTime: 'Today, {time}',
   yesterdayWithTime: 'Yesterday, {time}',
+  dateWithTime: '{day}, {time}',
+  relativeWithWeekday: '{relative}, {weekday}',
   durationHoursMinutes: '{hours}h {minutes}m',
   durationMinutes: '{minutes}m',
   durationSeconds: '{seconds}s',

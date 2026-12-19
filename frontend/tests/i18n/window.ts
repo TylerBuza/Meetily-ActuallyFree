@@ -16,7 +16,7 @@ export function installWindow() {
     setAttribute: (key: string, value: string) => { attributes.set(key, value) },
     removeAttribute: (key: string) => { attributes.delete(key) },
   }
-  const view = Object.assign(new EventTarget(), { localStorage: storage })
+  const view = Object.assign(new EventTarget(), { localStorage: storage, setTimeout, clearTimeout })
   Object.defineProperties(globalThis, {
     window: { value: view, configurable: true },
     localStorage: { value: storage, configurable: true },

@@ -12,6 +12,8 @@ import remarkGfm from 'remark-gfm';
 import { ArrowUp, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/ui/tooltip';
+import { useI18n } from '@/i18n';
+import { isComposing } from '@/lib/keyboard';
 
 export interface ChatMessage {
   id: string;
@@ -72,7 +74,9 @@ function toSeconds(stamp: string): number {
 export interface ChatThreadProps {
   historyKey: string;
   ask: (question: string, history: Array<{ question: string; answer: string }>) => Promise<string>;
-  suggestions?: string[];
+  /** The label can change language; the question belongs to the model prompt
+   * and is also the exact text recorded in history and sent on retry. */
+  suggestions?: Array<string | { label: string; question: string }>;
   placeholder?: string;
   emptyTitle?: string;
   emptyHint?: string;
@@ -86,14 +90,15 @@ export function ChatThread({
   historyKey,
   ask,
   suggestions = [],
-  placeholder = 'Ask a question…',
-  emptyTitle = 'Ask anything',
+  placeholder,
+  emptyTitle,
   emptyHint,
   footnote,
   onSeek,
   className,
   compact = false,
 }: ChatThreadProps) {
+  const { t } = useI18n();
   const [messages, update] = useChatHistory(historyKey);
   const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -117,7 +122,7 @@ export function ChatThread({
       const answer = await ask(text, history);
       update((current) => current.map((m) => (m.id === id ? { ...m, answer, status: 'done' } : m)));
     } catch (error) {
-      const message = typeof error === 'string' ? error : error instanceof Error ? error.message : 'Request failed';
+      const message = typeof error === 'string' ? error : error instanceof Error ? error.message : undefined;
       update((current) => current.map((m) => (m.id === id ? { ...m, answer: message, status: 'error' } : m)));
     }
   };
@@ -135,20 +140,24 @@ export function ChatThread({
             <span className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-af-accent/[0.12] text-af-accent">
               <Sparkles className="h-4 w-4" />
             </span>
-            <p className="text-sm font-medium text-af-text">{emptyTitle}</p>
+            <p className="text-sm font-medium text-af-text">{emptyTitle ?? t('meeting.chatEmptyTitle')}</p>
             {emptyHint && <p className="mt-1 max-w-xs text-xs leading-relaxed text-af-text-3">{emptyHint}</p>}
             {suggestions.length > 0 && (
               <div className="mt-4 flex max-w-sm flex-wrap justify-center gap-1.5">
-                {suggestions.map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    onClick={() => void send(suggestion)}
-                    className="rounded-full border border-af-border bg-af-panel-2 px-3 py-1.5 text-xs text-af-text-2 transition-colors hover:border-af-accent/40 hover:text-af-text"
-                  >
-                    {suggestion}
-                  </button>
-                ))}
+                {suggestions.map((suggestion) => {
+                  const { label, question } = typeof suggestion === 'string'
+                    ? { label: suggestion, question: suggestion } : suggestion;
+                  return (
+                    <button
+                      key={question}
+                      type="button"
+                      onClick={() => void send(question)}
+                      className="rounded-full border border-af-border bg-af-panel-2 px-3 py-1.5 text-xs text-af-text-2 transition-colors hover:border-af-accent/40 hover:text-af-text"
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -172,13 +181,13 @@ export function ChatThread({
                           <span key={dot} className="h-1.5 w-1.5 animate-af-breathe rounded-full bg-af-text-3" style={{ animationDelay: `${dot * 180}ms` }} />
                         ))}
                       </span>
-                      Reading the records…
+                      {t('meeting.readingRecords')}
                     </span>
                   ) : message.status === 'error' ? (
                     <div className="space-y-2">
-                      <p className="text-af-danger">Couldn’t answer: {message.answer}</p>
+                      <p className="text-af-danger">{t('meeting.cantAnswer', { detail: message.answer ?? t('meeting.requestFailed') })}</p>
                       <button type="button" onClick={() => retry(message)} className="inline-flex items-center gap-1.5 text-xs text-af-text-2 hover:text-af-text">
-                        <RotateCcw className="h-3 w-3" /> Try again
+                        <RotateCcw className="h-3 w-3" /> {t('meeting.tryAgain')}
                       </button>
                     </div>
                   ) : (
@@ -231,21 +240,23 @@ export function ChatThread({
               event.target.style.height = `${Math.min(event.target.scrollHeight, 120)}px`;
             }}
             onKeyDown={(event) => {
+              if (isComposing(event)) return;
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault();
                 void send(draft);
               }
             }}
-            placeholder={placeholder}
+            placeholder={placeholder ?? t('meeting.chatPlaceholder')}
+            aria-label={placeholder ?? t('meeting.chatPlaceholder')}
             className="af-bare max-h-[120px] min-h-[32px] flex-1 resize-none bg-transparent py-1.5 text-[13px] leading-relaxed text-af-text outline-none placeholder:text-af-text-4"
           />
           {messages.length > 0 && (
-            <Hint label="Clear conversation">
+            <Hint label={t('meeting.clearConversation')}>
               <button
                 type="button"
                 onClick={() => update(() => [])}
                 disabled={busy}
-                aria-label="Clear conversation"
+                aria-label={t('meeting.clearConversation')}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-af-text-4 transition-colors hover:bg-af-hover hover:text-af-text-2 disabled:opacity-40"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -255,7 +266,7 @@ export function ChatThread({
           <button
             type="submit"
             disabled={busy || !draft.trim()}
-            aria-label="Send"
+            aria-label={t('meeting.send')}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-af-accent text-af-on-accent transition-[background-color,opacity,transform] hover:bg-af-accent-hover active:scale-95 disabled:opacity-35"
           >
             <ArrowUp className="h-4 w-4" />
