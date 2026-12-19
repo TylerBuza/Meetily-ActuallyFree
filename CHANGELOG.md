@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### v0.2.26 candidate
+
+- Refresh the desktop UI and improve transcript navigation and live scrolling.
+- Add opt-in automatic export, local assistant access through MCP, default summary
+  templates, and a retranscription queue that pauses for live capture.
+- Preserve microphone/system provenance and manual speaker edits through
+  retranscription. Improve Windows recording prompts, interrupted transcript
+  recovery, and the audio import destination.
+- Add partial Simplified Chinese interface coverage, based on GNyx0’s #79.
+  See [candidate notes](docs/RELEASE_V0226.md) for credits and limits.
+
 - macOS stability candidate (0.2.22, not yet published): fix idle tap startup,
   keep microphone recording during a system-tap stall, refresh Audio Capture
   permission state, and show unknown backend start errors (#46/#47/#53).
