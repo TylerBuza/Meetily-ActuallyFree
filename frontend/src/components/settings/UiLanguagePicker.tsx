@@ -3,6 +3,7 @@
 import { useRef, type KeyboardEvent } from 'react'
 import { Check, Languages } from 'lucide-react'
 import { LOCALES, useI18n } from '@/i18n'
+import { isComposing } from '@/lib/keyboard'
 import { cn } from '@/lib/utils'
 
 /** Also available inside blocking dialogs, where Settings cannot be opened. */
@@ -11,7 +12,7 @@ export function UiLanguagePicker({ compact = false }: { compact?: boolean }) {
   const buttons = useRef<(HTMLButtonElement | null)[]>([])
 
   function navigate(event: KeyboardEvent<HTMLButtonElement>, index: number) {
-    if (event.altKey || event.ctrlKey || event.metaKey) return
+    if (event.altKey || event.ctrlKey || event.metaKey || isComposing(event)) return
     const count = LOCALES.length
     let next: number
     switch (event.key) {

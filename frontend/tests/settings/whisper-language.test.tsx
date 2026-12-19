@@ -228,3 +228,33 @@ test('General changes the interface during a recording without unlocking or sync
   expect(save.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'zh-CN'], [LOCALE_STORAGE_KEY, 'en']]);
   expect(sync).not.toHaveBeenCalled();
 });
+
+test('retrying a failed interface save during recording leaves the active Whisper choice alone', async () => {
+  params.set('section', 'general');
+  Object.defineProperty(window, 'localStorage', { value: localStorage });
+  prefs.set('primaryLanguage', 'auto-translate');
+  prefs.set('summaryLanguageDefault', 'zh-tw');
+  prefs.set(LOCALE_STORAGE_KEY, 'zh-CN');
+  recording = { status: 'recording', isRecording: true, isPaused: true };
+  await act(async () => { root = create(<I18nProvider>{app()}</I18nProvider>); });
+  const initialCommands = commands.slice();
+  expect(root.root.findByProps({ role: 'radio', lang: 'zh-CN' }).props['aria-checked']).toBe(true);
+  save.mockImplementationOnce(() => { throw new Error('storage full'); });
+  const english = root.root.findByProps({ role: 'radio', lang: 'en' });
+  await act(async () => english.props.onClick());
+  expect(english.props['aria-checked']).toBe(true);
+  expect(prefs.get(LOCALE_STORAGE_KEY)).toBe('zh-CN');
+  const notice = root.root.findByProps({ role: 'status' });
+  expect(notice.children[0]).toContain('only to this window');
+  await act(async () => notice.findByType('button').props.onClick());
+  expect(root.root.findAllByProps({ role: 'status' })).toHaveLength(0);
+  expect(prefs.get(LOCALE_STORAGE_KEY)).toBe('en');
+  expect(save.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'en'], [LOCALE_STORAGE_KEY, 'en']]);
+  expect(config.selectedLanguage).toBe('auto-translate');
+  expect(config.languageLocked).toBe(true);
+  expect(prefs.get('primaryLanguage')).toBe('auto-translate');
+  expect(prefs.get('summaryLanguageDefault')).toBe('zh-tw');
+  expect(commands).toEqual(initialCommands);
+  expect(sync).not.toHaveBeenCalled();
+  expect(capture).not.toHaveBeenCalled();
+});

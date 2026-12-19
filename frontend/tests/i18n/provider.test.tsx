@@ -34,9 +34,9 @@ function mount() {
 
 const radio = (lang: Locale) => root.root.findByProps({ role: 'radio', lang })
 const choose = (lang: Locale) => act(() => radio(lang).props.onClick())
-function keyDown(key: string, altKey = false) {
+function keyDown(key: string, flags: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; keyCode?: number; nativeEvent?: { isComposing: boolean } } = {}) {
   const preventDefault = mock(() => {})
-  act(() => radio(active.locale).props.onKeyDown({ key, altKey, preventDefault }))
+  act(() => radio(active.locale).props.onKeyDown({ key, ...flags, preventDefault }))
   return preventDefault
 }
 
@@ -124,8 +124,30 @@ test('one tab stop, native labels and keyboard navigation select and focus toget
     expect(radio(target === 'en' ? 'zh-CN' : 'en').props.tabIndex).toBe(-1)
   }
   for (const key of ['Tab', ' ', 'Enter', 'Escape']) expect(keyDown(key)).not.toHaveBeenCalled()
-  expect(keyDown('ArrowLeft', true)).not.toHaveBeenCalled()
+  for (const flags of [
+    { altKey: true }, { ctrlKey: true }, { metaKey: true }, { nativeEvent: { isComposing: true } },
+    { nativeEvent: { isComposing: false }, keyCode: 229 },
+  ]) expect(keyDown('ArrowLeft', flags)).not.toHaveBeenCalled()
   expect(focused).toHaveBeenCalledTimes(6)
+  expect(view.storage.setItem).toHaveBeenCalledTimes(6)
+})
+
+test('a failed storage event read keeps the local draft and choice until the store is readable again', () => {
+  mount()
+  choose('zh-CN')
+  const draft = root.root.findByType('input')
+  act(() => draft.props.onChange({ target: { value: '保留 {draft}' } }))
+  view.values.set(LOCALE_STORAGE_KEY, 'en')
+  view.storage.getItem.mockImplementationOnce(() => { throw new Error('blocked') })
+  act(() => view.notify('en'))
+  expect(active.locale).toBe('zh-CN')
+  expect(view.html.lang).toBe('zh-CN')
+  expect(tNow('common.save')).toBe('保存')
+  act(() => view.notify('en'))
+  expect(active.locale).toBe('en')
+  expect(root.root.findByType('input')).toBe(draft)
+  expect(draft.props.value).toBe('保留 {draft}')
+  expect(view.storage.setItem.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'zh-CN']])
 })
 
 test('live translations and event callbacks preserve mounted tasks, drafts and independent settings', () => {
