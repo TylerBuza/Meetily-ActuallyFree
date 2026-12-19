@@ -135,7 +135,9 @@ test('restored native Whisper progress appears after leaving the dedicated setup
 
 test('switching language redraws stalled transfers and localizes later completion without restarting work', async () => {
   const { values, notify } = installWindow();
+  whisperStatus = { Downloading: { progress: 37 } };
   await act(async () => { root = create(<I18nProvider><App /></I18nProvider>); });
+  expect(bar('Whisper')!.props['aria-valuenow']).toBe(37);
   await act(async () => current.startDownload('nemotron'));
   await emit('diarization-download-progress', { file: 'nemotron3_diar_v3.onnx', percent: 99, status: 'verifying' });
   await emit('parakeet-model-download-progress', { modelName: 'parakeet', progress: 21 });
@@ -147,6 +149,8 @@ test('switching language redraws stalled transfers and localizes later completio
   act(() => notify('zh-CN'));
   expect([...listeners.entries()]).toEqual(registrations);
   expect(calls).toEqual(callsBefore);
+  expect(bar('Whisper')!.props['aria-valuenow']).toBe(37);
+  expect(calls).not.toContain('whisper_download_model');
   expect(bar('转写模型（parakeet）')!.props['aria-valuenow']).toBe(21);
   expect(bar('摘要模型（fixture:4b）')!.props['aria-valuenow']).toBe(15);
   expect(bar('Nemotron')!.props['aria-valuetext']).toContain('正在校验下载');

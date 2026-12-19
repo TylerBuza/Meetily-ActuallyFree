@@ -14,6 +14,22 @@ import {
   WhisperAPI
 } from '../lib/whisper';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
+import { tNow, useI18n, type MessageKey } from '@/i18n';
+import { modelDownloadPercent, modelErrorDetail } from '@/lib/model-display';
+
+// These are native catalogue values, shared with the model selection logic.
+const ACCURACY_KEYS = {
+  High: 'modelManagers.accuracyHigh',
+  Good: 'modelManagers.accuracyGood',
+  Decent: 'modelManagers.accuracyDecent',
+} as const satisfies Record<ModelInfo['accuracy'], MessageKey>;
+
+const SPEED_KEYS = {
+  Slow: 'modelManagers.speedSlow',
+  Medium: 'modelManagers.speedMedium',
+  Fast: 'modelManagers.speedFast',
+  'Very Fast': 'modelManagers.speedVeryFast',
+} as const satisfies Record<ModelInfo['speed'], MessageKey>;
 
 interface ModelManagerProps {
   selectedModel?: string;
@@ -28,6 +44,7 @@ export function ModelManager({
   className = '',
   autoSave = false
 }: ModelManagerProps) {
+  const { t } = useI18n();
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +84,8 @@ export function ModelManager({
     });
   };
 
-  // Initialize models
+  // A translating parent can recreate its callback while discovery is pending.
+  // The selection ref above already follows that callback.
   useEffect(() => {
     if (initialized) return;
 
@@ -95,6 +113,8 @@ export function ModelManager({
                 return newSet;
               });
               return model;
+            } else if (typeof model.status === 'object' && 'Downloading' in model.status) {
+              return model;
             } else {
               return { ...model, status: { Downloading: 0 } as ModelStatus };
             }
@@ -106,9 +126,10 @@ export function ModelManager({
         setInitialized(true);
       } catch (err) {
         console.error('Failed to initialize Whisper:', err);
-        setError(err instanceof Error ? err.message : 'Failed to load models');
-        toast.error('Failed to load transcription models', {
-          description: err instanceof Error ? err.message : 'Unknown error',
+        const detail = modelErrorDetail(err);
+        setError(detail);
+        toast.error(tNow('modelManagers.failedToLoadTranscriptionModels'), {
+          description: detail || tNow('modelManagers.unknownError'),
           duration: 5000
         });
       } finally {
@@ -117,7 +138,7 @@ export function ModelManager({
     };
 
     initializeModels();
-  }, [initialized, selectedModel, onModelSelect]);
+  }, [initialized, selectedModel]);
 
   // Set up event listeners for download progress
   useEffect(() => {
@@ -161,7 +182,6 @@ export function ModelManager({
         'model-download-complete',
         (event) => {
           const { modelName } = event.payload;
-          const model = models.find(m => m.name === modelName);
           const displayName = getDisplayName(modelName);
 
           setModels(prevModels =>
@@ -185,8 +205,8 @@ export function ModelManager({
           // A model manager in another view must not also change the live model.
           if (event.payload.postCallManaged) return;
 
-          toast.success(`${displayName} ready`, {
-            description: 'Model downloaded and ready to use',
+          toast.success(tNow('modelManagers.modelReady', { model: displayName }), {
+            description: tNow('modelManagers.modelDownloadedReady'),
             duration: 4000
           });
 
@@ -226,11 +246,11 @@ export function ModelManager({
 
           if (event.payload.postCallManaged) return;
 
-          toast.error(`Failed to download ${displayName}`, {
+          toast.error(tNow('modelManagers.failedToDownload', { model: displayName }), {
             description: error,
             duration: 6000,
             action: {
-              label: 'Retry',
+              label: tNow('modelManagers.retry'),
               onClick: () => downloadModel(modelName)
             }
           });
@@ -297,13 +317,13 @@ export function ModelManager({
       // Clean up throttle data
       progressThrottleRef.current.delete(modelName);
 
-      toast.info(`${displayName} download cancelled`, {
+      toast.info(tNow('modelManagers.downloadCancelled', { model: displayName }), {
         duration: 3000
       });
     } catch (err) {
       console.error('Failed to cancel download:', err);
-      toast.error('Failed to cancel download', {
-        description: err instanceof Error ? err.message : 'Unknown error',
+      toast.error(tNow('modelManagers.failedToCancelDownload'), {
+        description: modelErrorDetail(err) || tNow('modelManagers.unknownError'),
         duration: 4000
       });
     }
@@ -325,8 +345,8 @@ export function ModelManager({
         )
       );
 
-      toast.info(`Downloading ${displayName}...`, {
-        description: 'This may take a few minutes',
+      toast.info(tNow('modelManagers.downloadingModel', { model: displayName }), {
+        description: tNow('modelManagers.mayTakeFewMinutes'),
         duration: 5000
       });
 
@@ -339,7 +359,7 @@ export function ModelManager({
         return newSet;
       });
 
-      const errorMessage = err instanceof Error ? err.message : 'Download failed';
+      const errorMessage = modelErrorDetail(err) || tNow('modelManagers.downloadFailed');
       setModels(prev =>
         prev.map(model =>
           model.name === modelName ? { ...model, status: { Error: errorMessage } } : model
@@ -362,7 +382,7 @@ export function ModelManager({
     }
 
     const displayName = getDisplayName(modelName);
-    toast.success(`Switched to ${displayName}`, {
+    toast.success(tNow('modelManagers.switchedTo', { model: displayName }), {
       duration: 3000
     });
   };
@@ -377,8 +397,8 @@ export function ModelManager({
       const modelList = await WhisperAPI.getAvailableModels();
       setModels(modelList);
 
-      toast.success(`${displayName} deleted`, {
-        description: 'Model removed to free up space',
+      toast.success(tNow('modelManagers.modelDeleted', { model: displayName }), {
+        description: tNow('modelManagers.modelRemovedToFreeSpace'),
         duration: 3000
       });
 
@@ -388,8 +408,8 @@ export function ModelManager({
       }
     } catch (err) {
       console.error('Failed to delete model:', err);
-      toast.error(`Failed to delete ${displayName}`, {
-        description: err instanceof Error ? err.message : 'Delete failed',
+      toast.error(tNow('modelManagers.failedToDelete', { model: displayName }), {
+        description: modelErrorDetail(err) || tNow('modelManagers.deleteFailed'),
         duration: 4000
       });
     }
@@ -423,11 +443,11 @@ export function ModelManager({
     );
   }
 
-  if (error) {
+  if (error !== null) {
     return (
       <div className={`bg-af-danger/10 border border-af-danger/35 rounded-lg p-4 ${className}`}>
-        <p className="text-sm text-af-danger">Failed to load models</p>
-        <p className="text-xs text-af-danger mt-1">{error}</p>
+        <p className="text-sm text-af-danger">{t('modelManagers.failedToLoadModels')}</p>
+        {error && <p className="text-xs text-af-danger mt-1">{error}</p>}
       </div>
     );
   }
@@ -469,7 +489,7 @@ export function ModelManager({
         <Accordion type="single" collapsible className="w-full">
           <AccordionItem value="advanced-models">
             <AccordionTrigger>
-              <span className='text-lg'>Advanced Models</span>
+              <span className='text-lg'>{t('modelManagers.advancedModels')}</span>
             </AccordionTrigger>
             <AccordionContent>
               <div className="space-y-3 pt-4">
@@ -504,7 +524,7 @@ export function ModelManager({
           animate={{ opacity: 1, y: 0 }}
           className="text-xs text-af-text-3 text-center pt-2"
         >
-          Using {getDisplayName(selectedModel)} for transcription
+          {t('modelManagers.usingModelForTranscription', { model: getDisplayName(selectedModel) })}
         </motion.div>
       )}
     </div>
@@ -535,7 +555,9 @@ function ModelCard({
   isDownloading,
   displayName
 }: ModelCardProps) {
+  const { t } = useI18n();
   const [isHovered, setIsHovered] = useState(false);
+  const badge = getModelPerformanceBadge(model.name, t);
 
   const isAvailable = model.status === 'Available';
   const isMissing = model.status === 'Missing';
@@ -543,7 +565,7 @@ function ModelCard({
   const isCorrupted = typeof model.status === 'object' && 'Corrupted' in model.status;
   const downloadProgress =
     typeof model.status === 'object' && 'Downloading' in model.status
-      ? model.status.Downloading
+      ? modelDownloadPercent(model.status.Downloading)
       : null;
 
   return (
@@ -570,7 +592,7 @@ function ModelCard({
       {/* Recommended Badge */}
       {isRecommended && (
         <div className="absolute -top-2 -right-2 bg-af-accent text-af-on-accent text-xs px-2 py-0.5 rounded-full font-medium">
-          Recommended
+          {t('modelManagers.recommended')}
         </div>
       )}
 
@@ -581,7 +603,7 @@ function ModelCard({
             <div className="flex items-center gap-2 flex-wrap mb-2">
               <h3 className="font-semibold text-af-text">{displayName}</h3>
               <span className="text-sm text-af-text-3">•</span>
-              <span className="text-sm text-af-text-3">{getModelTagline(model.name, model.speed, model.accuracy)}</span>
+              <span className="text-sm text-af-text-3">{getModelTagline(model.name, model.speed, model.accuracy, t)}</span>
               {isSelected && isAvailable && (
                 <motion.span
                   initial={{ scale: 0 }}
@@ -592,13 +614,13 @@ function ModelCard({
                 </motion.span>
               )}
               {isQuantizedModel(model.name) && (
-                <span className={`px-2 py-0.5 rounded-full text-xs ${getModelPerformanceBadge(model.name).color === 'green'
+                <span className={`px-2 py-0.5 rounded-full text-xs ${badge.color === 'green'
                   ? 'bg-af-success/10 text-af-success'
-                  : getModelPerformanceBadge(model.name).color === 'orange'
+                  : badge.color === 'orange'
                     ? 'bg-af-warning/10 text-af-warning'
                     : 'bg-af-panel-2 text-af-text-2'
                   }`}>
-                  {getModelPerformanceBadge(model.name).label}
+                  {badge.label}
                 </span>
               )}
             </div>
@@ -611,11 +633,11 @@ function ModelCard({
               </span>
               <span className="flex items-center space-x-1">
                 <Target className="h-3.5 w-3.5 text-af-text-4" />
-                <span>{model.accuracy} accuracy</span>
+                <span>{Object.hasOwn(ACCURACY_KEYS, model.accuracy) ? t(ACCURACY_KEYS[model.accuracy]) : model.accuracy}</span>
               </span>
               <span className="flex items-center space-x-1">
                 <Zap className="h-3.5 w-3.5 text-af-text-4" />
-                <span>{model.speed} processing</span>
+                <span>{Object.hasOwn(SPEED_KEYS, model.speed) ? t(SPEED_KEYS[model.speed]) : model.speed}</span>
               </span>
             </div>
           </div>
@@ -626,7 +648,7 @@ function ModelCard({
               <>
                 <div className="flex items-center gap-1.5 text-af-success">
                   <div className="w-2 h-2 bg-af-success rounded-full"></div>
-                  <span className="text-xs font-medium">Ready</span>
+                  <span className="text-xs font-medium">{t('modelManagers.ready')}</span>
                 </div>
                 <AnimatePresence>
                   {isHovered && (
@@ -640,7 +662,8 @@ function ModelCard({
                         onDelete();
                       }}
                       className="text-af-text-4 hover:text-af-danger transition-colors p-1"
-                      title="Delete model to free up space"
+                      title={t('modelManagers.deleteModelToFreeSpace')}
+                      aria-label={t('modelManagers.deleteModelToFreeSpace')}
                     >
                       <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
@@ -659,7 +682,7 @@ function ModelCard({
                 }}
                 className="bg-af-accent text-af-on-accent px-3 py-1.5 rounded-md text-sm font-medium hover:bg-af-accent-hover transition-colors"
               >
-                Download
+                {t('modelManagers.download')}
               </button>
             )}
 
@@ -671,7 +694,7 @@ function ModelCard({
                 }}
                 className="bg-af-danger text-white px-3 py-1.5 rounded-md text-sm font-medium hover:bg-af-danger transition-colors"
               >
-                Retry
+                {t('modelManagers.retry')}
               </button>
             )}
 
@@ -684,7 +707,7 @@ function ModelCard({
                   }}
                   className="bg-af-warning text-white px-3 py-1.5 rounded-md text-sm font-medium hover:bg-af-warning transition-colors"
                 >
-                  Delete
+                  {t('modelManagers.delete')}
                 </button>
                 <button
                   onClick={(e) => {
@@ -693,7 +716,7 @@ function ModelCard({
                   }}
                   className="bg-af-accent text-af-on-accent px-3 py-1.5 rounded-md text-sm font-medium hover:bg-af-accent-hover transition-colors"
                 >
-                  Re-download
+                  {t('modelManagers.reDownload')}
                 </button>
               </div>
             )}
@@ -710,7 +733,7 @@ function ModelCard({
           >
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-medium text-af-accent">Downloading...</span>
+                <span className="text-sm font-medium text-af-accent">{t('modelManagers.downloading')}</span>
                 <span className="text-sm font-semibold text-af-accent">{Math.round(downloadProgress)}%</span>
               </div>
               <button
@@ -719,15 +742,15 @@ function ModelCard({
                   onCancel();
                 }}
                 className="text-xs text-af-text-2 hover:text-af-danger font-medium transition-colors px-2 py-1 rounded hover:bg-af-danger/10"
-                title="Cancel download"
+                title={t('modelManagers.cancelDownloadTitle')}
               >
-                Cancel
+                {t('modelManagers.cancel')}
               </button>
             </div>
             <div
               className="h-3 w-full overflow-hidden rounded-full border border-af-accent/40 bg-af-elevated/70 p-px shadow-inner"
               role="progressbar"
-              aria-label={`Downloading ${displayName}`}
+              aria-label={t('modelManagers.downloadingModelLabel', { model: displayName })}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={Math.round(downloadProgress)}
@@ -745,7 +768,7 @@ function ModelCard({
                   {formatFileSize(model.size_mb * downloadProgress / 100)} / {formatFileSize(model.size_mb)}
                 </>
               ) : (
-                'Downloading...'
+                t('modelManagers.downloading')
               )}
             </p>
           </motion.div>

@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { OPTIONAL_MODEL_PREFERENCES_CHANGED } from '@/lib/optional-model-activation';
+import { modelDownloadPercent } from '@/lib/model-display';
 import { tNow } from '@/i18n/translate';
 
 export const OPTIONAL_WHISPER_MODEL = 'large-v3-turbo-q5_0';
@@ -102,7 +103,7 @@ export function OptionalModelDownloadsProvider({ children }: { children: React.R
       const model = models.find(m => m.name === OPTIONAL_WHISPER_MODEL);
       if (model?.status === 'Available') update('whisper', { status: 'ready', progress: 100, enabled: config.provider === 'whisper' && config.model === OPTIONAL_WHISPER_MODEL });
       else if (model?.status && typeof model.status === 'object' && 'Downloading' in model.status) {
-        update('whisper', { status: 'downloading', progress: Number(model.status.Downloading) || 0 });
+        update('whisper', { status: 'downloading', progress: modelDownloadPercent(model.status.Downloading) });
       }
     }).catch(() => {});
     void invoke<{ nemotron_available: boolean; active_engine: string }>('diarization_get_status').then(status => {
