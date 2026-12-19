@@ -11,6 +11,7 @@ const newRouter = () => ({ push: mock((_href: string) => {}) });
 let router = newRouter();
 const reload = mock(() => {});
 const prompts: string[] = [];
+const errors: string[] = [];
 const commands: string[] = [];
 const starts: unknown[] = [];
 const recovered: unknown[] = [];
@@ -72,6 +73,7 @@ mock.module('@tauri-apps/api/core', () => ({ invoke: async (name: string, args: 
     case 'get_pending_crash_report': return checkReport();
     case 'dismiss_pending_crash_report': return dismissReport();
     case 'get_ollama_models': return [];
+    case 'api_next_auto_export': return { state: 'idle' };
     // Hold unrelated live polls after Start.
     case 'get_recording_state': return starts.length ? new Promise(() => {}) : { ...nativeState };
     case 'api_save_transcript': recovered.push(args); await saveReady; return { meeting_id: 'restored' };
@@ -100,7 +102,9 @@ mock.module('next/dynamic', () => ({ default: () => (props: any) => {
 } }));
 mock.module('sonner', () => ({
   Toaster: empty,
-  toast: Object.assign((title: string) => prompts.push(title), { error: empty, warning: empty, success: empty }),
+  toast: Object.assign((title: string) => prompts.push(title), {
+    error: (title: string) => errors.push(title), warning: empty, success: empty,
+  }),
 }));
 mock.module('@/lib/analytics', () => ({ default: { trackButtonClick: empty, trackPageView: empty } }));
 mock.module('@/services/indexedDBService', () => ({ indexedDBService: {
@@ -203,7 +207,7 @@ beforeEach(() => {
     setTimeout: (run: () => void, delay: number) => { timers.set(++timerId, { run, delay }); return timerId; },
     clearTimeout: (id: number) => timers.delete(id),
   }) });
-  commands.length = prompts.length = starts.length = recovered.length = 0;
+  commands.length = prompts.length = errors.length = starts.length = recovered.length = 0;
   interrupted = undefined;
   nativeState = { ...idle };
   runtimeReady = saveReady = undefined;
@@ -228,6 +232,7 @@ afterEach(async () => {
   cancelRecordingLaunch();
   expect(timers.size).toBe(0);
   expect(listeners.get('meeting-detected')?.size ?? 0).toBe(0);
+  expect(listeners.get('auto-export-changed')?.size ?? 0).toBe(0);
   expect(monitoring).toBe(false);
 });
 
@@ -302,10 +307,13 @@ test('setup completion leaves startup to the reloaded document and the minibar n
   window.location.pathname = '/minibar';
   await act(async () => { root = create(<Layout>Compact bar</Layout>); });
   expect(count('start_meeting_detection')).toBe(0);
+  expect(count('api_next_auto_export')).toBe(0);
   await unmount();
   window.location.pathname = '/';
   await mount();
   expect(count('start_meeting_detection')).toBe(1);
+  expect(count('api_next_auto_export')).toBe(1);
+  expect(errors).toEqual([]);
 });
 
 test('automatic Start uses the saved mic and a deliberate output default chosen during hydration', async () => {
