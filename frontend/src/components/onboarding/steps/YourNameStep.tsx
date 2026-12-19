@@ -5,6 +5,7 @@ import { useOnboarding } from '@/contexts/OnboardingContext';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { User } from 'lucide-react';
 import { useI18n } from '@/i18n';
+import { isComposing } from '@/lib/keyboard';
 
 /**
  * Capture the user's display name once. Live + post-call transcripts label
@@ -52,8 +53,7 @@ export function YourNameStep() {
             value={name}
             onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => {
-              // Enter can accept an input-method candidate while editing a Chinese name.
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) saveAndNext();
+              if (e.key === 'Enter' && !isComposing(e)) saveAndNext();
             }}
             placeholder={t('onboarding.yourNamePlaceholder')}
             aria-label={t('onboarding.yourNamePlaceholder')}

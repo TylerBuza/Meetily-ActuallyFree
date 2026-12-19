@@ -1,0 +1,170 @@
+import React from 'react'
+import { act } from 'react-test-renderer'
+import { expect, mock, test } from 'bun:test'
+import { renderLocalized } from './render'
+
+// Keep the real input, draft, selection and button logic; omit the DOM portals.
+const wrap = ({ children }: { children: React.ReactNode }) => <>{children}</>
+mock.module('@/components/ui/popover', () => ({ Popover: wrap, PopoverContent: wrap, PopoverTrigger: wrap }))
+mock.module('@/components/ui/command', () => ({
+  Command: wrap, CommandList: wrap, CommandGroup: wrap, CommandEmpty: wrap, CommandSeparator: () => null,
+  CommandInput: (props: any) => <input {...props} />,
+  CommandItem: ({ children, onSelect }: any) => <button onClick={onSelect}>{children}</button>,
+}))
+mock.module('@/components/ui/dialog', () => ({
+  Dialog: wrap, DialogContent: wrap, DialogTitle: wrap, DialogDescription: wrap, DialogHeader: wrap, DialogFooter: wrap,
+}))
+mock.module('@/components/ui/select', () => ({
+  Select: (props: any) => <select value={props.value} onChange={props.onValueChange}>{props.children}</select>,
+  SelectTrigger: wrap, SelectValue: () => null, SelectContent: wrap, SelectItem: 'option',
+}))
+const toast = { success: mock((_text: string) => {}), error: mock((_text: string) => {}) }
+const invoke = mock(async (_command: string, _args: unknown) => {})
+mock.module('sonner', () => ({ toast }))
+mock.module('@tauri-apps/api/core', () => ({ invoke }))
+mock.module('@/hooks/usePlatform', () => ({ useIsLinux: () => false }))
+const { TimePicker } = await import('../../src/components/ui/time-picker')
+const { EditableTitle } = await import('../../src/components/ui/editable-title')
+const { Combobox } = await import('../../src/components/ui/combobox')
+const { ConfirmDialog } = await import('../../src/components/ui/confirm-dialog')
+const { TemplateEditorModal } = await import('../../src/components/MeetingDetails/TemplateEditorModal')
+const { PermissionWarning } = await import('../../src/components/PermissionWarning')
+
+const key = (key: string, isComposing = false, keyCode = 0) =>
+  ({ key, keyCode, nativeEvent: { isComposing }, preventDefault: mock(() => {}) })
+
+test('time validation, active option and typed HH:MM survive a language change', () => {
+  const onChange = mock((_value: string) => {})
+  const { root, text, change } = renderLocalized(<TimePicker value="" onChange={onChange} />)
+  const field = () => root.findByType('input').props
+  expect(text()).toContain('Pick a time')
+  act(() => field().onChange({ target: { value: '26:12' } }))
+  expect(text()).toContain('Not a time')
+  change('zh-CN')
+  expect(text()).toContain('选择时间')
+  expect(field()['aria-label']).toBe('输入时间')
+  expect(field().value).toBe('26:12')
+  expect(root.findByProps({ id: field()['aria-describedby'] }).children).toEqual(['时间无效'])
+  act(() => field().onKeyDown(key('Enter')))
+  expect(onChange).not.toHaveBeenCalled()
+  act(() => field().onChange({ target: { value: '21:37' } }))
+  expect(field()['aria-invalid']).toBe(false)
+  const active = field()['aria-activedescendant']
+  change('en')
+  expect(field()['aria-activedescendant']).toBe(active)
+  expect(field().value).toBe('21:37')
+  act(() => field().onKeyDown(key('Enter', true)))
+  expect(onChange).not.toHaveBeenCalled()
+  act(() => field().onKeyDown(key('Enter')))
+  expect(onChange.mock.calls).toEqual([['21:37']])
+})
+
+test('renaming keeps literal titles and ignores keys owned by the input method', async () => {
+  Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: () => 0 })
+  const title = 'Meeting · 周三 {label} $&'
+  const onCommit = mock((_draft: string) => false)
+  const { root, change } = renderLocalized(<EditableTitle value={title} onCommit={onCommit} />)
+  expect(root.findByType('button').props['aria-label']).toBe(`Title: ${title}. Click to rename`)
+  change('zh-CN')
+  expect(root.findByType('button').props['aria-label']).toBe(`标题：${title}。点击重命名`)
+  act(() => root.findByType('button').props.onClick())
+  const field = () => root.findByType('input').props
+  expect(field()['aria-label']).toBe('标题')
+  const draft = '未保存 {name} $&'
+  act(() => field().onChange({ target: { value: draft } }))
+  for (const event of [key('Enter', true), key('Enter', false, 229), key('Escape', true)]) {
+    act(() => field().onKeyDown(event))
+  }
+  change('en')
+  expect(field().value).toBe(draft)
+  expect(onCommit).not.toHaveBeenCalled()
+  await act(async () => field().onKeyDown(key('Enter')))
+  expect(onCommit.mock.calls).toEqual([[draft]])
+  expect(field().value).toBe(draft)
+  act(() => field().onKeyDown(key('Escape')))
+  expect(root.findByType('h1').children).toEqual([title])
+})
+
+test('search and create labels change around the same typed query and selected ID', async () => {
+  const query = '小林 {query} $&'
+  const option = { label: query, value: 'contact-id' }
+  const onCreate = mock(async (_name: string) => option)
+  const onChange = mock((_value: string | null, _option?: unknown) => {})
+  const { root, text, change } = renderLocalized(<Combobox options={[]} value={null} onChange={onChange} onCreate={onCreate} />)
+  expect(text()).toContain('Select…')
+  act(() => root.findByType('input').props.onValueChange(query))
+  change('zh-CN')
+  expect(root.findByType('input').props.value).toBe(query)
+  expect(text()).toContain(`创建“${query}”`)
+  expect(onCreate).not.toHaveBeenCalled()
+  await act(async () => root.findAllByType('button').at(-1)!.props.onClick())
+  expect(onCreate.mock.calls).toEqual([[query]])
+  expect(onChange.mock.calls).toEqual([[option.value, option]])
+})
+
+test('a pending confirmation remains disabled without repeating the action', async () => {
+  let finish!: () => void
+  const onConfirm = mock(() => new Promise<void>(resolve => { finish = resolve }))
+  const closed = mock((_open: boolean) => {})
+  const { button, change } = renderLocalized(<ConfirmDialog open onOpenChange={closed} onConfirm={onConfirm} title="原文" />)
+  act(() => { void button('Confirm').props.onClick() })
+  change('zh-CN')
+  expect(button('确认').props.disabled).toBe(true)
+  expect(button('取消').props.disabled).toBe(true)
+  expect(closed).not.toHaveBeenCalled()
+  await act(async () => finish())
+  expect(onConfirm).toHaveBeenCalledTimes(1)
+  expect(closed.mock.calls).toEqual([[false]])
+})
+
+test('template fields retain instructions and save the original format, ID and JSON once', async () => {
+  let finish!: (value: string) => void
+  const save = mock((_id: string, _json: string) => new Promise<string>(resolve => { finish = resolve }))
+  const close = mock(() => {})
+  const { root, change, button } = renderLocalized(
+    <TemplateEditorModal open availableTemplates={[]} onClose={close} onSave={save} onDelete={async () => {}} />,
+    'zh-CN',
+  )
+  const name = '客户访谈 Project-01'
+  const description = '原文 {name} $&'
+  const title = '保留标题'
+  const instruction = '逐字保留 “You” 和时间戳。'
+  act(() => {
+    root.findAllByType('input').forEach((node, i) => node.props.onChange({ target: { value: ['访谈', description, title][i] } }))
+    root.findByType('textarea').props.onChange({ target: { value: instruction } })
+    root.findByType('select').props.onChange('table')
+  })
+  await act(async () => button('保存模板').props.onClick())
+  expect(toast.error.mock.calls.at(-1)?.[0]).toContain('英文字母')
+  expect(save).not.toHaveBeenCalled()
+  act(() => root.findAllByType('input')[0].props.onChange({ target: { value: name } }))
+  expect(root.findAllByType('option').map(option => option.children[0])).toEqual(['列表', '段落', '表格', '单行'])
+  change('en')
+  expect(root.findByType('textarea').props.value).toBe(instruction)
+  act(() => { void button('Save template').props.onClick() })
+  change('zh-CN')
+  expect(button('保存模板').props.disabled).toBe(true)
+  expect(save).toHaveBeenCalledTimes(1)
+  const [id, body] = save.mock.calls[0]
+  expect(id).toBe('project_01')
+  expect(JSON.parse(body)).toEqual({ name, description, sections: [{ title, instruction, format: 'table' }] })
+  await act(async () => finish('ok'))
+  expect(toast.success.mock.calls).toEqual([[`模板“${name}”已保存`]])
+  expect(close).toHaveBeenCalledTimes(1)
+})
+
+test('macOS permission warning preserves the capture limitation and exact settings links', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mac' }, configurable: true })
+  const check = mock(() => {})
+  const { text, change, button } = renderLocalized(
+    <PermissionWarning hasMicrophone hasSystemAudio={false} systemAudioPermission="denied" onRecheck={check} />,
+  )
+  expect(text()).toContain('the other side of the call won’t be captured.')
+  change('zh-CN')
+  expect(text()).toContain('不会捕获通话对方的音频')
+  expect(text()).toContain('已为 Meetily 关闭音频采集')
+  expect(invoke).not.toHaveBeenCalled()
+  expect(check).not.toHaveBeenCalled()
+  await act(async () => button('音频采集设置').props.onClick())
+  expect(invoke.mock.calls).toEqual([['open_system_settings', { preferencePane: 'Privacy_AudioCapture' }]])
+})

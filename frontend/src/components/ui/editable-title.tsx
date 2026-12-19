@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Pencil } from 'lucide-react';
+import { useI18n } from '@/i18n';
+import { isComposing } from '@/lib/keyboard';
 import { cn } from '@/lib/utils';
 
 /**
@@ -12,7 +14,7 @@ import { cn } from '@/lib/utils';
 export function EditableTitle({
   value,
   onCommit,
-  label = 'Title',
+  label,
   className,
 }: {
   value: string;
@@ -20,6 +22,8 @@ export function EditableTitle({
   label?: string;
   className?: string;
 }) {
+  const { t } = useI18n();
+  const fieldLabel = label ?? t('ui.title');
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
   const ref = useRef<HTMLInputElement>(null);
@@ -50,13 +54,14 @@ export function EditableTitle({
         onChange={(event) => setDraft(event.target.value)}
         onBlur={() => void commit()}
         onKeyDown={(event) => {
+          if (isComposing(event)) return;
           if (event.key === 'Enter') void commit();
           if (event.key === 'Escape') {
             setDraft(value);
             setEditing(false);
           }
         }}
-        aria-label={label}
+        aria-label={fieldLabel}
         className={cn(
           'af-bare -ml-1.5 w-full min-w-0 rounded-md !border !border-af-accent !bg-af-panel-2 px-1.5 py-0.5 text-lg font-semibold tracking-tight text-af-text outline-none',
           className,
@@ -69,7 +74,7 @@ export function EditableTitle({
       type="button"
       onClick={() => setEditing(true)}
       className="group/title -ml-1.5 flex min-w-0 max-w-full items-center gap-2 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-af-hover"
-      aria-label={`${label}: ${value}. Click to rename`}
+      aria-label={t('ui.clickToRename', { label: fieldLabel, value })}
     >
       <h1 className={cn('truncate text-lg font-semibold tracking-tight text-af-text', className)}>{value}</h1>
       <Pencil className="h-3.5 w-3.5 shrink-0 text-af-text-4 opacity-0 transition-opacity group-hover/title:opacity-100" />
