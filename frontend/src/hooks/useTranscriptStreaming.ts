@@ -12,6 +12,13 @@ interface StreamingSegment {
   visibleLength: number;
 }
 
+function revealPrefix(text: string, length: number) {
+  // Slice counts UTF-16 units. Include the low surrogate if a frame
+  // would end halfway through an emoji or supplementary CJK character.
+  const last = text.codePointAt(length - 1) ?? 0;
+  return text.slice(0, last > 0xffff ? length + 1 : length);
+}
+
 /** Only a newly arrived live turn gets a typewriter reveal. */
 export function useTranscriptStreaming(
   segments: (TranscriptSegmentData & { memberIds?: string[] })[],
@@ -86,7 +93,7 @@ export function useTranscriptStreaming(
     streamingSegmentId: active?.id ?? null,
     getDisplayText: (segment: TranscriptSegmentData) =>
       active && active.id === segment.id && active.fullText === segment.text
-        ? segment.text.slice(0, active.visibleLength)
+        ? revealPrefix(segment.text, active.visibleLength)
         : segment.text,
   };
 }

@@ -272,6 +272,69 @@ test('merged growth and later row measurements keep the live tail pinned until t
   expect(viewport.scrollTop).toBe(660);
 });
 
+test('live heights survive the switch from nine wrapped turns to ten virtual rows', () => {
+  const live = { isRecording: true, disableAutoScroll: false, bottomInset: 150 };
+  const sizes = [112, 210, 157, 142, 203, 210, 248, 142, 248];
+  sizes.forEach((size, index) => heights.set(index, size));
+  const measured = sizes.reduce((sum, size) => sum + size, 0);
+  show({ ...live, segments: lines(8) }, measured - sizes[8] + 206);
+  show({ ...live, segments: lines(9) }, measured + 206);
+  act(() => scroll(439));
+  viewport.scrollTo.mockClear();
+  // With only 64px estimates the browser clamps the scroll position before
+  // the first ten absolute-positioned rows can be measured.
+  show({ ...live, segments: lines(10) }, measured + 64 + 206);
+  expect(virtualizer.getVirtualItems().slice(0, 9).map(item => item.size)).toEqual(sizes);
+  expect(virtualizer.getTotalSize()).toBeGreaterThan(measured);
+  expect(viewport.scrollTo).not.toHaveBeenCalled();
+  expect(viewport.scrollTop).toBe(439);
+});
+
+test('a second measurement can arrive before the scroll event for the previous bottom', () => {
+  show({ isRecording: true, disableAutoScroll: false, segments: lines(12) }, 640);
+  viewport.scrollHeight = 1600;
+  act(() => resize?.());
+  expect(viewport.scrollTop).toBe(960);
+  // Chrome reports the first scroll against the newly wrapped height.
+  viewport.scrollHeight = 2200;
+  act(() => scroll(960));
+  act(() => resize?.());
+  expect(viewport.scrollTop).toBe(1560);
+  // Actual input can supersede any pending notification immediately.
+  act(() => scroll(1360));
+  viewport.scrollHeight += 300;
+  act(() => resize?.());
+  expect(viewport.scrollTop).toBe(1360);
+});
+
+test('reading inside a tall live turn anchors its text while fully scrolled past rows still compensate', () => {
+  const live = { isRecording: true, disableAutoScroll: false, bottomInset: 150, segments: lines(12) };
+  heights.set(11, 2000);
+  show(live, 11 * 64 + 2000 + 206);
+  const reading = 11 * 64 + 440;
+  act(() => scroll(reading));
+  viewport.scrollTo.mockClear();
+  // TanStack receives a resized row before the wrapper's observer runs.
+  act(() => virtualizer.resizeItem(11, 2386));
+  viewport.scrollHeight += 386;
+  act(() => resize?.());
+  expect(viewport.scrollTo).not.toHaveBeenCalled();
+  expect(viewport.scrollTop).toBe(reading);
+  act(() => virtualizer.resizeItem(1, 88));
+  expect(viewport.scrollTop).toBe(reading + 24);
+  viewport.scrollHeight += 24;
+  act(() => scroll(viewport.scrollHeight - viewport.clientHeight));
+  viewport.scrollTo.mockClear();
+  // While pinned, a partial scroll correction during a width change would
+  // look like the reader scrolling away before the outer height settles.
+  act(() => virtualizer.resizeItem(1, 188));
+  act(() => virtualizer.resizeItem(11, 2812));
+  expect(viewport.scrollTo).not.toHaveBeenCalled();
+  viewport.scrollHeight += 100 + 426;
+  act(() => resize?.());
+  expect(viewport.scrollTop).toBe(viewport.scrollHeight - viewport.clientHeight);
+});
+
 test('pause, Stop, disabled auto-scroll and unmount disconnect live tracking and ignore late resizes', () => {
   const segments = lines(6);
   const live = { isRecording: true, disableAutoScroll: false, segments };

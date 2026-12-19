@@ -123,30 +123,62 @@ seek target and original input. New input still rebuilds all turns.
 ## Live text and following the last turn
 
 `hooks/useTranscriptStreaming.ts` compares the last turn's ID, its last
-source line ID and the text. A new turn reveals its first five characters
-immediately, then advances by elapsed time on animation frames for up to
-about 800 ms. Replacing the array with equal values leaves the frame alone.
+source line ID and the text. A new turn reveals five UTF-16 units immediately,
+then advances by elapsed time on animation frames for up to about 800 ms.
+A prefix that would split a surrogate pair includes its second unit. This
+preserves code points, though a multi-code-point emoji can still appear in
+stages. Replacing the array with equal values leaves the frame alone.
 A fragment added to the same turn, a correction, or a speaker edit that
 joins or splits existing lines shows the current text in full. A reveal
 cannot mask a different string, even before its effect cleans up. Pausing,
 stopping, processing, disabling streaming or requesting reduced motion ends
 the reveal. The view also respects reduced motion for row entrances,
-listening indicators and search jumps; a static ring marks a search hit.
+recording and listening indicators and search jumps; a static ring marks a
+search hit.
 
 `hooks/useAutoScroll.ts` receives the viewport, inner content and a live
 enable flag from `TurnList`. A passive scroll listener remembers whether the
 reader is within 100 px of the bottom. A `ResizeObserver` on both elements
 keeps that position through merged text growth, wrapping and delayed row
 measurements, including the space for recording controls. Scrolling away
-takes effect immediately; returning near the bottom resumes following.
-No delayed scroll timer survives a pause, Stop or navigation. Search,
-speaker review and playback scrolling remain owned by `TurnList`.
+takes effect immediately; returning near the bottom resumes following. A
+second measurement can precede the previous scroll event. Only a matching
+pending bottom offset is ignored. No delayed scroll timer survives a pause,
+Stop or navigation.
+
+The hook returns a ref so the recorder's virtualizer can leave the bottom
+position to the observer. While reading earlier text, it compensates for
+resized rows entirely above the viewport. Growth inside a partially visible
+turn keeps the reading position. Native scroll anchoring is disabled on the
+recorder viewport to avoid a second adjustment when the footer disappears.
+The first nine live rows use the same spacing as the virtual list and are
+measured in normal flow. At ten turns their cached heights keep the browser
+from clamping the reader to a much shorter estimated list. Saved transcripts
+keep their existing spacing, search, review and playback controls.
 
 Run `bun test tests/hooks/transcript-streaming.test.tsx` separately from
 `bun test tests/meeting/virtualized-transcript.test.tsx`. With synthetic
 data the previous renderer kept showing “Hello” after the next fragment
 arrived; it now shows “Hello from the same speaker”. The fixtures control
 animation frames, motion preference, scroll events and resize notifications.
-They cover canceled work, a 240 px increase within one turn and crossing the
-virtualization threshold. Real WebView font wrapping, scroll anchoring and
-observer timing still need desktop qualification.
+They cover canceled work, Unicode boundaries, a 240 px increase within one
+turn, late scroll events and the transition to virtualization.
+
+### Browser checks
+
+A temporary offline fixture bundled the production `LiveSession` and
+meeting page with Bun 1.3.10, React 18.3.1, TanStack, Framer Motion, the
+app's Tailwind CSS and local Inter font. It used synthetic IPC, navigation,
+recording state and audio time. Headless Chrome 159 on Windows ran the
+actual observers, layout, animations and wheel, mouse and keyboard events
+at 1320 × 840 CSS pixels. Row positions are relative to the scroll viewport.
+This does not exercise the installed WebView, native recording or audio.
+
+At 500 px transcript width, the tenth turn previously changed `scrollTop`
+from 439 to 109 px. After measuring short rows, it stayed at 411 px and the
+same line moved 0.7 px due to height rounding. Reading inside a tall merged
+Chinese turn previously moved 386 px on append; it now stays at 4,829 px.
+With 250 initial lines, 30 offscreen updates held the same visible line
+and offset. Returning to the bottom and merging during six width changes
+(470–990 px) left zero bottom gap at each settled width. The 39-character
+Chinese label and 297-character body wrapped without horizontal overflow.

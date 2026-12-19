@@ -85,6 +85,20 @@ test('equal tail text survives array churn and a label change; delayed frames ca
   expect(text()).toBe(`${first.text}Done.`);
 });
 
+test('initial and later prefixes never cut an emoji or supplementary Chinese character in half', () => {
+  const full = '中文开场📣𠀀🌱𠮷'.repeat(4);
+  show([line('a', full)]);
+  expect(text()).toBe('中文开场📣');
+  for (let elapsed = 16; elapsed < 360; elapsed += 16) {
+    advance(elapsed);
+    expect(full.startsWith(text())).toBe(true);
+    expect(text()).not.toMatch(/[\uD800-\uDBFF]$/);
+  }
+  advance(1000);
+  expect(text()).toBe(full);
+  expect(frames.size).toBe(0);
+});
+
 test('speaker edits that join and split existing turns never retype already displayed words', () => {
   const a = line('a', 'Already shown');
   const b = line('b', 'Second thought', 2, 'You');

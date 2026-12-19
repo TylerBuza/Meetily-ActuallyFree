@@ -328,8 +328,25 @@ const TurnList = memo(function TurnList({
     overscan: 10,
   });
 
+  const recorder = isRecording || isStopping || isProcessing;
+  // Measure the first nine recorder rows in normal flow, with the same
+  // spacing as the virtual rows. Otherwise switching to ten 64px estimates
+  // can shrink the scroll range and clamp the reader back to the start.
+  const totalSize = virtualizer.getTotalSize();
   const live = isRecording && !isPaused && !isStopping && !isProcessing;
-  useAutoScroll({ scrollRef, contentRef, enabled: live && !disableAutoScroll });
+  const followingTail = useAutoScroll({ scrollRef, contentRef, enabled: live && !disableAutoScroll });
+  useEffect(() => {
+    if (!recorder) return;
+    // While following, a partial correction during reflow looks like a
+    // manual scroll away from the bottom. Leave it to the content observer.
+    // Otherwise, text appended inside a tall visible turn must stay anchored.
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, list) =>
+      !followingTail.current && item.end <= (list.scrollOffset ?? 0);
+    return () => {
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+    };
+  }, [recorder, virtualizer, followingTail]);
+
   const { streamingSegmentId, getDisplayText, reducedMotion } = useTranscriptStreaming(
     turns, live, enableStreaming,
   );
@@ -471,11 +488,13 @@ const TurnList = memo(function TurnList({
     </>
   );
 
+  // Native anchoring can reapply the old footer offset as final text
+  // arrives after Stop. The recorder already handles both kinds of scroll.
   return (
     <div
       ref={scrollRef}
       className="flex h-full flex-col overflow-y-auto px-4 py-3"
-      style={bottomInset ? { scrollPaddingBottom: bottomInset } : undefined}
+      style={{ scrollPaddingBottom: bottomInset || undefined, overflowAnchor: recorder ? 'none' : undefined }}
     >
       <div ref={contentRef} className={isRecording ? 'pb-4 pt-2' : ''} style={bottomInset ? { paddingBottom: bottomInset } : undefined}>
         {turns.length === 0 ? (
@@ -492,7 +511,7 @@ const TurnList = memo(function TurnList({
           )
         ) : useVirtualization ? (
           <>
-            <div style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
+            <div style={{ height: totalSize, width: '100%', position: 'relative' }}>
               {virtualizer.getVirtualItems().map((item) => {
                 const turn = turns[item.index];
                 return (
@@ -511,9 +530,16 @@ const TurnList = memo(function TurnList({
           </>
         ) : (
           <>
-            <div className="space-y-1">
+            <div className={recorder ? undefined : 'space-y-1'}>
               {turns.map((turn, index) => (
-                <motion.div key={turn.id} initial={reducedMotion ? false : { opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.15 }}>
+                <motion.div
+                  key={turn.id}
+                  data-index={recorder ? index : undefined}
+                  ref={recorder ? virtualizer.measureElement : undefined}
+                  initial={reducedMotion ? false : { opacity: 0, y: 5 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.15 }}
+                >
                   {row(turn, index)}
                 </motion.div>
               ))}
