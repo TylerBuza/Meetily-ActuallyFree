@@ -63,6 +63,7 @@ const importing = {
   transcriptsCount: '{count} transcripts',
   startedAt: 'Started {date}',
   loadingPreview: 'Loading preview...',
+  showingFirstSegment: 'Showing the first transcript segment (of {total} total)',
   showingFirstSegments: 'Showing first {shown} transcript segments (of {total} total)',
   andMoreTranscriptOne: '... and {count} more transcript',
   andMoreTranscripts: '... and {count} more transcripts',

@@ -61,6 +61,7 @@ const importing: Messages['importing'] = {
   transcriptsCount: '{count} 条转写内容',
   startedAt: '开始于 {date}',
   loadingPreview: '正在加载预览…',
+  showingFirstSegment: '显示第 1 条转写片段（共 {total} 条）',
   showingFirstSegments: '显示前 {shown} 条转写片段（共 {total} 条）',
   andMoreTranscriptOne: '…以及另外 {count} 条转写内容',
   andMoreTranscripts: '…以及另外 {count} 条转写内容',
