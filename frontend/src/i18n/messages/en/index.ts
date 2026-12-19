@@ -1,4 +1,5 @@
 import type { MessagePath, Translatable } from '../../types'
+import access from './access.ts'
 import app from './app.ts'
 import common from './common.ts'
 import dates from './dates.ts'
@@ -24,6 +25,7 @@ import ui from './ui.ts'
  * shape defines the keys other locales must provide.
  */
 export const en = {
+  access,
   app,
   common,
   dates,

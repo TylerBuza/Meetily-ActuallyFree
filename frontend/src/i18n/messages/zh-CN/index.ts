@@ -1,4 +1,5 @@
 import type { Messages } from '../en'
+import access from './access.ts'
 import app from './app.ts'
 import common from './common.ts'
 import dates from './dates.ts'
@@ -25,6 +26,7 @@ import ui from './ui.ts'
  * placeholder agreement at runtime.
  */
 export const zhCN: Messages = {
+  access,
   app,
   common,
   dates,

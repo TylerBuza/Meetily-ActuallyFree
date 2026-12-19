@@ -6,7 +6,7 @@ import { I18nProvider, LOCALE_STORAGE_KEY } from '../../src/i18n';
 const prefs = new Map<string, string>();
 const save = mock((key: string, value: string) => { prefs.set(key, value); });
 const sync = mock(async (_language: string) => {});
-const success = mock(() => {});
+const success = mock((_message: string) => {});
 const error = mock(() => {});
 let recording = { isRecording: false, isPaused: false, status: 'idle' };
 let provider = 'localWhisper';
@@ -14,10 +14,15 @@ const readConfig = mock(async () => ({ provider, model: 'fixture' }));
 const capture = mock(async () => {});
 const setStatus = mock((_status: string, _message?: string) => {});
 const commands: string[] = [];
+const previousFolder = 'C:/Fixture/录音';
+const chosenFolder = 'C:/Fixture/会议 {title}';
+const selectFolder = mock(async (): Promise<string | null> => null);
+const saveRecordingPreferences = mock(async (_args: unknown) => {});
+const replace = mock((_path: string, _options: { scroll: boolean }) => {});
 const session = new Map<string, string>();
 const params = new URLSearchParams('section=transcription');
 mock.module('next/navigation', () => ({
-  useRouter: () => ({}), usePathname: () => '/settings', useSearchParams: () => params,
+  useRouter: () => ({ replace }), usePathname: () => '/settings', useSearchParams: () => params,
 }));
 mock.module('sonner', () => ({ toast: { success, error } }));
 mock.module('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
@@ -25,6 +30,9 @@ mock.module('@tauri-apps/api/core', () => ({ invoke: async (command: string, arg
   commands.push(command);
   if (command === 'set_language_preference') return sync(args.language);
   if (command === 'get_ollama_models') return [];
+  if (command === 'get_recording_preferences') return { save_folder: previousFolder, save_recording: false };
+  if (command === 'select_recording_folder') return selectFolder();
+  if (command === 'set_recording_preferences') return saveRecordingPreferences(args);
   if (command.endsWith('_has_available_models') || command.endsWith('_is_model_loaded')) return true;
   return null;
 } }));
@@ -48,7 +56,8 @@ mock.module('@/lib/meeting-automation', () => ({ beginAutomatedRecording: noop, 
 mock.module('@/lib/recordingNotification', () => ({ showRecordingNotification: noop }));
 mock.module('@/lib/groups', () => ({ readPendingGroup: noop, writePendingGroup: noop }));
 mock.module('@/contexts/ImportDialogContext', () => ({ useImportDialog: () => ({}) }));
-for (const name of ['PreferenceSettings', 'RecordingSettings', 'TranscriptSettings', 'DiarizationSettings',
+mock.module('@/lib/analytics', () => ({ default: { track: async () => {}, trackButtonClick: async () => {} } }));
+for (const name of ['AutoExportSettings', 'RecordingSettings', 'TranscriptSettings', 'DiarizationSettings',
   'SummaryModelSettings', 'MeetingDetectionSettings', 'OptionalModelDownloads', 'LocalStackStatus',
   'AboutSettings', 'LabsSettings']) {
   mock.module(`@/components/${name}`, () => ({ [name]: () => null }));
@@ -92,7 +101,7 @@ beforeEach(() => {
   prefs.clear();
   session.clear();
   commands.length = 0;
-  for (const fn of [save, sync, success, error, capture, setStatus, readConfig]) fn.mockClear();
+  for (const fn of [save, sync, success, error, capture, setStatus, readConfig, selectFolder, saveRecordingPreferences, replace]) fn.mockClear();
 });
 afterEach(() => { act(() => root.unmount()); });
 
@@ -213,20 +222,50 @@ test('General changes the interface during a recording without unlocking or sync
   Object.defineProperty(window, 'localStorage', { value: localStorage });
   prefs.set('primaryLanguage', 'zh');
   prefs.set('summaryLanguageDefault', 'ja');
+  prefs.set('meetily_user_name', '林 {name} $&');
+  prefs.set('meetily_theme', 'vanilla');
   recording = { status: 'recording', isRecording: true, isPaused: false };
   await act(async () => { root = create(<I18nProvider>{app()}</I18nProvider>); });
   expect(config.languageLocked).toBe(true);
   const initialCommands = commands.slice();
+  const nameInput = () => root.root.findAllByType('input').find(node => node.props.type === 'text')!;
+  const name = nameInput();
   for (const lang of ['zh-CN', 'en']) {
     await act(async () => root.root.findByProps({ role: 'radio', lang }).props.onClick());
     expect(prefs.get(LOCALE_STORAGE_KEY)).toBe(lang);
     expect(config.selectedLanguage).toBe('zh');
     expect(config.languageLocked).toBe(true);
     expect(prefs.get('summaryLanguageDefault')).toBe('ja');
+    expect(root.root.findByType('h1').children).toEqual([lang === 'zh-CN' ? '设置' : 'Settings']);
+    expect(root.root.findByType('h2').children).toEqual([lang === 'zh-CN' ? '通用' : 'General']);
+    expect(nameInput()).toBe(name);
+    expect(name.props.value).toBe('林 {name} $&');
+    const theme = root.root.findByProps({ role: 'radiogroup', 'aria-label': lang === 'zh-CN' ? '主题' : 'Theme' });
+    expect(theme.findAllByProps({ role: 'radio' }).map(node => node.props['aria-checked'])).toEqual([false, true, false]);
   }
   expect(commands).toEqual(initialCommands);
   expect(save.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'zh-CN'], [LOCALE_STORAGE_KEY, 'en']]);
   expect(sync).not.toHaveBeenCalled();
+  expect(replace).not.toHaveBeenCalled();
+});
+
+test('switching during a folder choice preserves the native path and independent capture preferences', async () => {
+  params.set('section', 'general');
+  Object.defineProperty(window, 'localStorage', { value: localStorage });
+  const selection = Promise.withResolvers<string>();
+  selectFolder.mockImplementationOnce(() => selection.promise);
+  await act(async () => { root = create(<I18nProvider>{app()}</I18nProvider>); });
+  const button = (label: string) => root.root.findAllByType('button').find(node => node.children.includes(label))!;
+  act(() => { void button('Change Folder').props.onClick(); });
+  await act(async () => root.root.findByProps({ role: 'radio', lang: 'zh-CN' }).props.onClick());
+  expect(button('选择中…').props.disabled).toBe(true);
+  expect(JSON.stringify(root.toJSON())).toContain(previousFolder);
+  expect(saveRecordingPreferences).not.toHaveBeenCalled();
+  await act(async () => selection.resolve(chosenFolder));
+  expect(saveRecordingPreferences.mock.calls).toEqual([[{ preferences: { save_folder: chosenFolder, save_recording: false } }]]);
+  expect(JSON.stringify(root.toJSON())).toContain(chosenFolder);
+  expect(success.mock.calls).toEqual([['录制文件夹已更新']]);
+  expect(selectFolder).toHaveBeenCalledTimes(1);
 });
 
 test('retrying a failed interface save during recording leaves the active Whisper choice alone', async () => {

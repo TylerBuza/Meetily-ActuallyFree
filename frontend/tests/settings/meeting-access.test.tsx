@@ -3,6 +3,7 @@ import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'rea
 import { afterEach, beforeEach, expect, setSystemTime, test } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { MeetingAccessSettings } from '../../src/components/MeetingAccessSettings';
+import { I18nProvider, LOCALE_STORAGE_KEY, type Locale } from '../../src/i18n';
 
 const alpha = { id: 'a', revision: 'a1', title: 'Planning', createdAt: '2026-05-01T12:00:00Z' };
 const beta = { id: 'b', revision: 'b2', title: 'Roadmap', createdAt: '2026-04-01T12:00:00Z' };
@@ -257,6 +258,60 @@ test('a changed transcript keeps choices but requires a fresh review and consent
   expect(reviews).toEqual([approvals[0].meetings, approvals[0].meetings]);
   expect(approvals.map(item => item.reviewRevision)).toEqual(['1'.repeat(64), '2'.repeat(64)]);
   expect(button('Disable and revoke')).toBeDefined();
+});
+
+test('switching languages preserves the reviewed revision, consent and the one-time private JSON', async () => {
+  const saved = new Map<string, string>();
+  const store = { getItem: (key: string) => saved.get(key) ?? null };
+  Object.assign(window, { localStorage: store });
+  const change = (locale: Locale) => act(() => {
+    saved.set(LOCALE_STORAGE_KEY, locale);
+    window.dispatchEvent(Object.assign(new Event('storage'), {
+      key: LOCALE_STORAGE_KEY, newValue: locale, storageArea: store,
+    }));
+  });
+  await act(async () => root.update(<I18nProvider><MeetingAccessSettings /></I18nProvider>));
+  await click('Select meetings');
+  await toggle();
+  await toggle(1);
+  await toggle(2);
+  await click('Review access');
+  expect(button('Allow access')!.props.disabled).toBe(true);
+  change('zh-CN');
+  expect(boxes()[0].props.checked).toBe(false);
+  expect(button('允许访问')!.props.disabled).toBe(true);
+  expect(text(root.root)).toContain('标题、日期和时间、完整转写、录音时间戳和片段数量，包含说话人标签');
+  expect(text(root.root)).toContain('助手可以保留副本并将其发送给 AI 服务商或其他工具');
+  expect(text(root.root)).toContain('Planning');
+  await act(async () => root.root.findByType('select').props.onChange({ target: { value: '60' } }));
+  await toggle();
+  change('en');
+  change('zh-CN');
+  expect(root.root.findByType('select').props.value).toBe(60);
+  expect(boxes()[0].props.checked).toBe(true);
+  expect(calls).toEqual(['mcp_access_status', 'mcp_access_meetings', 'mcp_access_review']);
+  await click('允许访问');
+  expect(approvals).toEqual([{ minutes: 60, acknowledged: true, reviewRevision: '1'.repeat(64), meetings: [
+    { id: 'a', revision: 'a1', transcript: true, speakers: true },
+  ] }]);
+  expect(root.root.findAllByType('code').map(node => text(node))).toEqual(['mcpServers', 'meetily', 'mcpServers']);
+  expect(text(root.root)).not.toContain(secret);
+  copy = async () => { throw new Error(secret); };
+  await click('复制私有 JSON');
+  expect(text(root.root)).toContain('无法复制私有 JSON');
+  const deadlines = [...timers.entries()];
+  change('en');
+  expect(text(root.root)).toContain('Could not copy the private JSON.');
+  expect([...timers.entries()]).toEqual(deadlines);
+  expect(text(root.root)).not.toContain(secret);
+  copy = async value => { clipboard.push(value); };
+  await click('Copy private JSON');
+  expect(clipboard).toEqual([config]);
+  change('zh-CN');
+  expect(button('复制私有 JSON')).toBeUndefined();
+  expect(text(root.root)).toContain('已复制一次');
+  await click('关闭并撤销授权');
+  expect(status).toBeNull();
 });
 
 test('failed and pending reviews never enable approval or display private errors', async () => {
