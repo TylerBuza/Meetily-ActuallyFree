@@ -537,6 +537,14 @@ mod tests {
 
     #[tokio::test]
     async fn indexed_small_grants_skip_unrelated_history() {
+        // Exercise both the most skewed statistics and the maximum grant.
+        for count in [1, 20] {
+            let ids: Vec<_> = (0..count).map(|n| format!("tiny-{n:02}")).collect();
+            check_indexed_grant(&ids).await;
+        }
+    }
+
+    async fn check_indexed_grant(ids: &[String]) {
         let dir = tempfile::tempdir().unwrap();
         let mut owner = SqliteConnectOptions::new()
             .filename(profile::database(dir.path()))
@@ -548,33 +556,66 @@ mod tests {
             .run(&mut owner)
             .await
             .unwrap();
-        // Use #72's single-column index, supplying it only on test bases
-        // that predate that app migration. Only the fixture owner writes.
+        // A fresh desktop install must supply the full meeting lookup before
+        // any fixtures are written. The standalone reader cannot repair it.
+        let columns = sqlx::query_scalar::<_, String>(
+            "SELECT col.name FROM pragma_index_list('transcripts') idx
+             CROSS JOIN pragma_index_info(idx.name) col
+             WHERE idx.name='idx_transcripts_meeting_id' AND idx.partial=0
+             ORDER BY col.seqno",
+        )
+        .fetch_all(&mut owner)
+        .await
+        .unwrap();
+        assert_eq!(columns, ["meeting_id"]);
         sqlx::raw_sql(
-            "CREATE INDEX IF NOT EXISTS idx_transcripts_meeting_id ON transcripts(meeting_id);
-             INSERT INTO meetings(id,title,created_at,updated_at)
-               VALUES ('tiny','One','2026-06-01','t');
-             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<50000)
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<50000)
              INSERT INTO meetings(id,title,created_at,updated_at)
                SELECT 'private-'||n,'Hidden','2026-06-02','t' FROM seq;
              WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<50000)
              INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time)
-               SELECT 'other-'||n,'private-1','PRIVATE %_','t',n FROM seq;
-             INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,speaker)
-               VALUES ('first','tiny','Approved %_','t',1,'PRIVATE_LABEL');",
+               SELECT 'other-'||n,'private-1','PRIVATE %_','t',n FROM seq;",
         )
         .execute(&mut owner)
         .await
         .unwrap();
-        assert_indexed_lookups(connect(dir.path()).await.unwrap()).await;
+        let unrelated: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM meetings), (SELECT count(*) FROM transcripts)",
+        )
+        .fetch_one(&mut owner)
+        .await
+        .unwrap();
+        assert_eq!(unrelated, (50_000, 50_000));
+        let selected = json!(ids).to_string();
+        sqlx::query(
+            "INSERT INTO meetings(id,title,created_at,updated_at)
+             SELECT value,'Meeting '||key,'2026-06-01','t' FROM json_each(?)",
+        )
+        .bind(&selected)
+        .execute(&mut owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,speaker)
+             SELECT 'turn-'||key,value,'Approved %_ '||key,'t',1,
+                    CASE WHEN key % 2 = 1 THEN 'Shared' ELSE 'PRIVATE_LABEL' END FROM json_each(?)",
+        )
+        .bind(&selected)
+        .execute(&mut owner)
+        .await
+        .unwrap();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        println!("Before ANALYZE");
+        assert_indexed_lookups(connect(dir.path()).await.unwrap(), &ids).await;
         // Statistics for one very large meeting can make SQLite prefer a
         // scan. Reopen the reader to pick up the new statistics.
         sqlx::query("ANALYZE").execute(&mut owner).await.unwrap();
         owner.close().await.unwrap();
-        assert_indexed_lookups(connect(dir.path()).await.unwrap()).await;
+        println!("After ANALYZE");
+        assert_indexed_lookups(connect(dir.path()).await.unwrap(), &ids).await;
     }
 
-    async fn assert_indexed_lookups(mut conn: SqliteConnection) {
+    async fn assert_indexed_lookups(mut conn: SqliteConnection, ids: &[&str]) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -589,41 +630,63 @@ mod tests {
                 counted.fetch_add(1, Ordering::Relaxed);
                 true
             });
-        let meetings = metadata(&mut conn, "fixture", Some(&["tiny"]), "", 0)
+        let meetings = metadata(&mut conn, "fixture", Some(ids), "", 0)
             .await
             .unwrap();
         let metadata_steps = steps.swap(0, Ordering::Relaxed);
-        assert_eq!(meetings.len(), 1);
-        let selection = Selection {
-            id: "tiny".into(),
-            revision: meetings[0].revision.clone(),
-            transcript: true,
-            speakers: false,
-        };
-        let mut stamps = recordings(&mut conn, &[&selection]).await.unwrap();
+        assert_eq!(meetings.len(), ids.len());
+        let selections: Vec<_> = meetings
+            .iter()
+            .enumerate()
+            .map(|(i, meeting)| Selection {
+                id: meeting.id.clone(),
+                revision: meeting.revision.clone(),
+                transcript: true,
+                speakers: i % 2 == 1,
+            })
+            .collect();
+        let mut stamps = recordings(&mut conn, &selections.iter().collect::<Vec<_>>())
+            .await
+            .unwrap();
         let validation_steps = steps.swap(0, Ordering::Relaxed);
-        let access = Allowed {
-            selection,
-            reference: "b".repeat(32),
-            recording: stamps.remove("tiny"),
-        };
-        assert!(access.recording.is_some());
-        let visible = [Visible {
-            meeting: &meetings[0],
-            access: &access,
-        }];
-        let result = search(&mut conn, &visible, None, "%_", 0, 10)
+        let allowed: Vec<_> = selections
+            .into_iter()
+            .enumerate()
+            .map(|(i, selection)| Allowed {
+                recording: stamps.remove(&selection.id),
+                selection,
+                reference: format!("{i:032x}"),
+            })
+            .collect();
+        assert!(allowed.iter().all(|item| item.recording.is_some()));
+        let visible: Vec<_> = meetings
+            .iter()
+            .zip(&allowed)
+            .map(|(meeting, access)| Visible { meeting, access })
+            .collect();
+        let result = search(&mut conn, &visible, None, "%_", 0, 20)
             .await
             .unwrap();
         let search_steps = steps.swap(0, Ordering::Relaxed);
-        assert_eq!(result["matches"].as_array().unwrap().len(), 1);
-        assert_eq!(result["matches"][0]["snippet"], "Approved %_");
+        let matches = result["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), ids.len());
+        assert!(result["next_offset"].is_null());
+        for (i, row) in matches.iter().enumerate() {
+            assert_eq!(row["meeting_id"], allowed[i].reference);
+            assert_eq!(row["title"], format!("Meeting {i}"));
+            assert_eq!(row["snippet"], format!("Approved %_ {i}"));
+            if i % 2 == 1 {
+                assert_eq!(row["speaker"], "Shared");
+            } else {
+                assert!(row.get("speaker").is_none());
+            }
+        }
         assert!(!result.to_string().contains("PRIVATE"));
         let page = transcript(&mut conn, &visible[0], 0, 10, 0).await.unwrap();
         let transcript_steps = steps.swap(0, Ordering::Relaxed);
-        assert_eq!(page["segments"][0]["text"], "Approved %_");
+        assert_eq!(page["segments"][0]["text"], "Approved %_ 0");
         assert!(!page.to_string().contains("PRIVATE"));
-        println!("SQLite VM instructions: metadata={metadata_steps}, validation={validation_steps}, search={search_steps}, transcript={transcript_steps}");
+        println!("SQLite VM instructions: selected={}, metadata={metadata_steps}, validation={validation_steps}, search={search_steps}, transcript={transcript_steps}", ids.len());
         for (sql, table, key) in [
             (metadata_sql(true).as_str(), "meetings", "id"),
             (RECORDINGS_SQL, "transcripts", "meeting_id"),
@@ -651,7 +714,10 @@ mod tests {
             search_steps,
             transcript_steps,
         ] {
-            assert!((1..5_000).contains(&count));
+            assert!(
+                (1..5_000).contains(&count),
+                "SQLite VM instructions: {count}"
+            );
         }
         assert!(metadata(&mut conn, "fixture", Some(&[]), "", 0)
             .await

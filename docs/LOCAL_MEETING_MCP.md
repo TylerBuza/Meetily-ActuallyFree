@@ -229,10 +229,12 @@ credentials, field isolation, literal queries, untrusted content, large
 Unicode turns, concurrent edits/deletion, revocation during an open session,
 restart and empty stderr.
 
-`reader::tests::indexed_small_grants_skip_unrelated_history` adds 50,000
-unrelated turns and 50,000 unrelated meetings. Only the fixture owner
-supplies `idx_transcripts_meeting_id` if absent. It checks the read-only
-plans and SQLite instruction budgets before and after `ANALYZE`. Run with
+`reader::tests::indexed_small_grants_skip_unrelated_history` checks that
+fresh desktop migrations supply `idx_transcripts_meeting_id` on exactly
+`transcripts(meeting_id)` before seeding any data. It exercises grants of
+one and 20 meetings, each against 50,000 unrelated turns and 50,000 unrelated
+meetings. It checks results, label permissions, read-only query plans and
+SQLite instruction budgets before and after `ANALYZE`. Run with
 `-- --nocapture` for the plans and counts. `meetily-mcp/build.rs` tracks
 the desktop migration directory for the test-only `sqlx::migrate!` fixtures.
 
