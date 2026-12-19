@@ -116,6 +116,31 @@ test('a time link never flashes intermediate page tails', async () => {
   expect(offsets()).toEqual([0, 100, 200, 300]);
 });
 
+for (const target of ['t250', undefined]) {
+  test(`a ${target ? 'line' : 'time'} request survives page replacement and changes with navigation`, async () => {
+    await show('A', target, 750);
+    const request = view.highlightRequestKey;
+    expect(request).toBeTruthy();
+    expect(view.highlightSegmentId).toBe('t250');
+    const last = pendingPage();
+    load = async ({ offset }) => offset === 200 ? last.promise : page(offset);
+    await act(async () => result.refetch());
+    expect(offsets()).toEqual([0, 100, 200, 0, 100, 200]);
+    expect(result.loadedCount).toBe(200);
+    expect(view.highlightSegmentId).toBeNull();
+    expect(view.highlightRequestKey).toBe(request);
+    await act(async () => last.finish(page(200)));
+    expect(view.highlightSegmentId).toBe('t250');
+    expect(view.highlightRequestKey).toBe(request);
+    expect(seek.mock.calls).toEqual([[750]]);
+    await show('A', target, 750.1);
+    expect(view.highlightSegmentId).toBe('t250');
+    expect(view.highlightRequestKey).not.toBe(request);
+    await show('A');
+    expect(view.highlightRequestKey).toBeNull();
+  });
+}
+
 test('overlap at a page boundary does not hide a later line spoken at the linked time', async () => {
   load = async ({ offset }) => {
     const data = page(offset);

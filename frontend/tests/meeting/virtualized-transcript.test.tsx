@@ -233,6 +233,53 @@ test('replaced search and paging callbacks cannot scroll or request work from an
   expect(viewport.scrollTop).toBe(80 * 64 - (640 - 64) / 2);
 });
 
+test('a summary refresh cannot replay a consumed jump, but leaving and returning to it can', () => {
+  const segments = lines(300);
+  const linked = { segments, highlightRequestKey: 'A:250', highlightSegmentId: 't250' };
+  const readEarlier = () => {
+    expect(viewport.scrollTop).toBe(15_712);
+    // Deliver the original scroll event so TanStack can finish reconciling
+    // its measured jump before the reader scrolls away.
+    act(() => scroll(viewport.scrollTop));
+    frame();
+    act(() => scroll(640));
+    viewport.scrollTo.mockClear();
+  };
+  show(linked);
+  frame();
+  readEarlier();
+  for (const count of [100, 200, 300]) {
+    show({ ...linked, segments: segments.slice(0, count), highlightSegmentId: count > 250 ? 't250' : null });
+    frame();
+  }
+  expect(viewport.scrollTop).toBe(640);
+  expect(viewport.scrollTo).not.toHaveBeenCalled();
+
+  for (const away of [null, 'A:missing']) {
+    show({ segments, highlightRequestKey: away, highlightSegmentId: null });
+    show(linked);
+    frame();
+    expect(viewport.scrollTo).toHaveBeenCalledTimes(1);
+    readEarlier();
+  }
+  show({ ...linked, highlightRequestKey: 'A:different-time' });
+  frame();
+  expect(viewport.scrollTop).toBe(15_712);
+});
+
+test('losing the target before its frame runs leaves the request pending', () => {
+  const linked = { segments: lines(300), highlightRequestKey: 'A:250', highlightSegmentId: 't250' };
+  show(linked);
+  viewport.scrollTo.mockClear();
+  show({ ...linked, segments: linked.segments.slice(0, 100), highlightSegmentId: null });
+  frame();
+  expect(viewport.scrollTo).not.toHaveBeenCalled();
+  show(linked);
+  frame();
+  expect(viewport.scrollTo).toHaveBeenCalledTimes(1);
+  expect(viewport.scrollTop).toBe(15_712);
+});
+
 test('the active footer and a near-bottom scroll both request pages; a scroll burst uses one frame', () => {
   const segments = lines(200);
   const onLoadMore = mock(() => {});

@@ -71,6 +71,8 @@ export interface VirtualizedTranscriptViewProps {
   reviewIndex?: number;
   /** Scroll to and briefly flash the turn containing this line. */
   highlightSegmentId?: string | null;
+  /** Identity of a navigation even while its paginated target is absent. */
+  highlightRequestKey?: string | null;
   /** Empty state for the idle recorder (it shows its own home content). */
   emptyState?: React.ReactNode;
   /** Space kept clear under the last line, e.g. for a floating control bar (px). */
@@ -299,6 +301,7 @@ const TurnList = memo(function TurnList({
   followPlayback = false,
   onSeek,
   highlightSegmentId,
+  highlightRequestKey = highlightSegmentId,
   reviewIndex,
   emptyState,
   bottomInset = 0,
@@ -386,20 +389,19 @@ const TurnList = memo(function TurnList({
     scrollToTurn(activeIndex);
   }, [followPlayback, activeIndex, scrollToTurn]);
 
-  // Deep link: bring the matching turn into view once it is loaded.
-  const flashedFor = useRef<string | null>(null);
+  // A page refresh can drop and then restore the target. Only a different
+  // request re-arms the jump, even if the new request never finds a row.
+  const consumedRequest = useRef<string | null>(null);
   useEffect(() => {
-    if (!highlightSegmentId || flashIndex < 0) {
-      flashedFor.current = null;
-      return;
-    }
-    if (flashedFor.current === highlightSegmentId) return;
+    if (consumedRequest.current === highlightRequestKey) return;
+    consumedRequest.current = null;
+    if (!highlightRequestKey || flashIndex < 0) return;
     const frame = requestAnimationFrame(() => {
-      flashedFor.current = highlightSegmentId;
+      consumedRequest.current = highlightRequestKey;
       scrollToTurn(flashIndex);
     });
     return () => cancelAnimationFrame(frame);
-  }, [highlightSegmentId, flashIndex, scrollToTurn]);
+  }, [highlightRequestKey, flashIndex, scrollToTurn]);
 
   // Infinite scroll.
   useEffect(() => {

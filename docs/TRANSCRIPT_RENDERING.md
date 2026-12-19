@@ -61,10 +61,18 @@ last one completes while a linked line (`t`) or time in seconds (`ts`) is
 still ahead. A time-only jump waits to highlight until starts pass the
 existing half-second tolerance or the last page is loaded. Equal starts
 and overlapping speech can require one more page even when the last line
-already ends beyond the linked time. The audio seek and speaker callbacks are stable
-across playback ticks. A far or missing target can still require reading
+already ends beyond the linked time. The audio seek and speaker callbacks are
+stable across playback ticks. A far or missing target can still require reading
 the whole meeting sequentially. Speaker-line review keeps its own filtered
 page, and export has its own full-meeting read.
+
+`highlightRequestKey` identifies the meeting and the `t` and `ts` parameters
+independently of `highlightSegmentId`, which is only available when the
+target is loaded. `TurnList` consumes the request when its scroll frame runs.
+Canceling that frame leaves it pending. Replacing pages on a summary refresh
+does not re-arm a completed jump. Changing or clearing the link allows a new
+jump, including a return to the same target. The recorder uses the line ID
+directly and clears it before a repeat jump.
 
 `bun test tests/meeting/paginated-transcripts.test.tsx` mounts the hook and
 the meeting content with synthetic IPC and a clock advancing 3 ms per page.
@@ -173,6 +181,20 @@ recording state and audio time. Headless Chrome 159 on Windows ran the
 actual observers, layout, animations and wheel, mouse and keyboard events
 at 1320 × 840 CSS pixels. Row positions are relative to the scroll viewport.
 This does not exercise the installed WebView, native recording or audio.
+
+For a paused search hit on line 250, scroll up to 640 px and invoke the
+summary's `onMeetingUpdated`. Hold the last page of the 0, 100, 200 offset
+sequence, then release it. The previous jump replayed at 15,712 px in the
+fixed-height fixture and 19,762 px in Chrome. Both line and time-only links
+now stay at 640 px through that refresh, with no extra scroll calls or seeks.
+Clearing the query and revisiting the hit scrolls and seeks again.
+
+With a delayed fourth page, the link to line 351 highlighted its merged
+turn 350 once, 12 px from center, and sought to 1,053 s. Mounted rows were
+96–232.5 px tall. Rapid route switches ignored late responses. Speaker review
+kept separate seek times for the three merged members, and Escape restored
+the original position and keyboard focus. Playback followed the next page
+and turning follow off left the viewport in place.
 
 At 500 px transcript width, the tenth turn previously changed `scrollTop`
 from 439 to 109 px. After measuring short rows, it stayed at 411 px and the
