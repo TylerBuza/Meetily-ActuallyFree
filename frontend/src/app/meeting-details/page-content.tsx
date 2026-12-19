@@ -333,13 +333,15 @@ export default function PageContent({
     }
     if (focusTime == null) return { lineId: null, needsMore: false };
     const last = transcriptSegments[transcriptSegments.length - 1];
-    if (hasMore && (!last || (last.endTime ?? last.timestamp) < focusTime)) {
-      // Don't scroll to each intermediate page's last line along the way.
+    const cutoff = focusTime + 0.5;
+    // Pages are sorted by start time. A long or overlapping last line can
+    // end after a better match on the next page; equal starts can straddle it.
+    if (hasMore && (!last || last.timestamp <= cutoff)) {
       return { lineId: null, needsMore: true };
     }
     let match: string | null = null;
     for (const segment of transcriptSegments) {
-      if (segment.timestamp <= focusTime + 0.5) match = segment.id;
+      if (segment.timestamp <= cutoff) match = segment.id;
       else break;
     }
     return { lineId: match, needsMore: false };

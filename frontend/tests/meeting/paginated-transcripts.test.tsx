@@ -116,6 +116,34 @@ test('a time link never flashes intermediate page tails', async () => {
   expect(offsets()).toEqual([0, 100, 200, 300]);
 });
 
+test('overlap at a page boundary does not hide a later line spoken at the linked time', async () => {
+  load = async ({ offset }) => {
+    const data = page(offset);
+    if (offset === 0) data.transcripts[99].audio_end_time = 305;
+    return data;
+  };
+  await show('A', undefined, 300);
+  expect(offsets()).toEqual([0, 100]);
+  expect([...highlights]).toEqual(['t100']);
+});
+
+test('equal starts spanning pages keep native order, including missing timestamps', async () => {
+  const rows = [
+    { ...line(2), audio_start_time: undefined, audio_end_time: undefined },
+    { ...line(1), audio_start_time: 3 },
+    { ...line(0), audio_start_time: 3, audio_end_time: 5 },
+    line(3),
+  ];
+  load = async ({ offset }) => ({
+    transcripts: rows.slice(offset, offset + 2), total_count: rows.length, has_more: offset === 0,
+  });
+  await show('A', undefined, 3);
+  expect(offsets()).toEqual([0, 2]);
+  expect([...highlights]).toEqual(['t0']);
+  expect(result.segments.map(segment => segment.id)).toEqual(['t2', 't1', 't0', 't3']);
+  expect(result.segments[0].missingAudioTime).toBe(true);
+});
+
 test('a missing target is bounded by the native count, including meetings over 41 pages', async () => {
   load = async ({ offset }) => page(offset, 4250);
   await show('A', 'missing');

@@ -48,8 +48,10 @@ reads: concurrent changes require a refresh for a consistent view.
 
 `app/meeting-details/page-content.tsx` requests the next page as soon as the
 last one completes while a linked line (`t`) or time in seconds (`ts`) is
-still ahead. A time-only jump waits to highlight until the target is reached
-or the last page is loaded. The audio seek and speaker callbacks are stable
+still ahead. A time-only jump waits to highlight until starts pass the
+existing half-second tolerance or the last page is loaded. Equal starts
+and overlapping speech can require one more page even when the last line
+already ends beyond the linked time. The audio seek and speaker callbacks are stable
 across playback ticks. A far or missing target can still require reading
 the whole meeting sequentially. Speaker-line review keeps its own filtered
 page, and export has its own full-meeting read.
