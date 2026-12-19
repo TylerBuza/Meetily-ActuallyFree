@@ -12,6 +12,7 @@ import type { MeetingMetadata, Summary, Transcript, TranscriptSegmentData } from
 import Analytics from '@/lib/analytics';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useConfig } from '@/contexts/ConfigContext';
+import { postCallMarker, savePostCallMarker, useMeetingJobs } from '@/contexts/PostCallJobsContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import { TemplateEditorModal } from '@/components/MeetingDetails/TemplateEditorModal';
 import { MeetingExportDialog } from '@/components/MeetingDetails/MeetingExportDialog';
@@ -92,7 +93,12 @@ export default function PageContent({
 
   const [templateEditorOpen, setTemplateEditorOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [postCallDoneFor, setPostCallDoneFor] = useState<string | null>(null);
+  const [postCallDoneFor, setPostCallDoneFor] = useState<{ id: string; revision: number } | null>(null);
+  const { idle, admitting, resolved, commitRevision } = useMeetingJobs(meeting.id);
+  // Summary settings can finish loading after a new job or recording starts.
+  // The page must have refreshed through the newest commit before autostart.
+  const postCallReady = idle && !admitting && resolved
+    && postCallDoneFor?.id === meeting.id && postCallDoneFor.revision === commitRevision;
   const [documentWidth, setDocumentWidth] = useState(520);
   const [stacked, setStacked] = useState(false);
   const [draggingSplit, setDraggingSplit] = useState(false);
@@ -255,10 +261,10 @@ export default function PageContent({
       // The Labs choice decides which text the summary is written from.
       if (!labsReady) return;
       if (!shouldAutoGenerate || meetingData.transcripts.length === 0) return;
-      if (isPostCallRecording && postCallDoneFor !== meeting.id) return;
+      if (isPostCallRecording && !postCallReady) return;
       if (isPostCallRecording) {
         const key = `post-call-summary-started:${meeting.id}`;
-        if (sessionStorage.getItem(key)) {
+        if (postCallMarker(key)) {
           onAutoGenerateComplete?.();
           return;
         }
@@ -273,7 +279,7 @@ export default function PageContent({
         } finally {
           if (autoSummaryInFlight.get(meeting.id) === attempt) autoSummaryInFlight.delete(meeting.id);
         }
-        if (accepted) sessionStorage.setItem(key, 'started');
+        if (accepted) savePostCallMarker(key, 'started');
         onAutoGenerateComplete?.();
         return;
       }
@@ -287,7 +293,7 @@ export default function PageContent({
     meeting.id,
     meetingData.transcripts.length,
     isPostCallRecording,
-    postCallDoneFor,
+    postCallReady,
     summaryGeneration.handleGenerateSummary,
     onAutoGenerateComplete,
   ]);
@@ -607,7 +613,7 @@ export default function PageContent({
         meetingId={meeting.id}
         meetingFolderPath={meeting.folder_path}
         onRefetchTranscripts={onRefetchTranscripts}
-        onComplete={() => setPostCallDoneFor(meeting.id)}
+        onComplete={revision => setPostCallDoneFor({ id: meeting.id, revision })}
       />
     </motion.div>
   );

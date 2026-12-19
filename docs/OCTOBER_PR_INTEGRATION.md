@@ -107,19 +107,12 @@ text, row IDs, and timing. These are synthetic/UI and in-memory SQLite checks.
 
 ## Post-call #31/#35
 
-`PostCallJobsContext` now owns the handoff worker above navigation. Pages attach
-as views; detached pages are not refreshed, and completion/dirty state is consumed
-on return. Jobs are presented serially because native retranscription is global
-single-flight. “Keep live transcript” skips enhancement and diarization; Escape
-also dismisses the prompt. Active cancellation targets the meeting and retains
-ownership until the native step settles. Native diarization is not preemptible:
-cancellation during it prevents later steps after it returns, rather than falsely
-claiming resources are already free. WebView reload durability is not established
-by this frontend owner; app reload/exit remains a separate lifecycle limit.
-
-The native retranscription guard owns the active meeting ID under a mutex.
-Optional meeting-scoped cancellation cannot cancel another meeting after a race;
-legacy callers without a meeting ID retain global cancellation behavior.
+The original October workflow moved ownership above navigation and made
+“Keep live transcript” and Escape skip both passes. The
+[#80 queue](RETRANSCRIPTION_QUEUE.md) moves ownership into Rust, replaces
+per-meeting cancellation with job-ID controls, and keeps the same Keep behavior.
+The frontend now observes native snapshots and refreshes the matching meeting
+after a commit.
 
 ## Markdown export #27
 

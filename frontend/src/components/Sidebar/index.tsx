@@ -38,6 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import { useSidebar, type CurrentMeeting } from './SidebarProvider';
+import { RetranscriptionQueue } from './RetranscriptionQueue';
 import { SIDEBAR_DEFAULT } from '@/hooks/useCompactChrome';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
@@ -453,6 +454,8 @@ const Sidebar: React.FC = () => {
               )}
             </div>
           )}
+
+          <RetranscriptionQueue expanded={expanded} />
 
           {/* Search / command bar */}
           <RailTip show={!expanded} label="Search or run a command" shortcut="Ctrl K">

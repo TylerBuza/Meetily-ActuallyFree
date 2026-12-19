@@ -59,12 +59,14 @@ export function usePaginatedTranscripts({
     const isLoadingRef = useRef(false);
     const lastLoadTimeRef = useRef(0); // Debounce protection
     const requestGenerationRef = useRef(0);
+    const latestRefreshRef = useRef<{ meetingId: string; generation: number; done: Promise<void> } | null>(null);
     const activeMeetingIdRef = useRef(meetingId);
     activeMeetingIdRef.current = meetingId;
 
     // Reset state when meeting changes
     const reset = useCallback(() => {
         requestGenerationRef.current += 1;
+        latestRefreshRef.current = null;
         setMetadata(null);
         setTranscripts([]);
         setTotalCount(0);
@@ -188,25 +190,34 @@ export function usePaginatedTranscripts({
 
     // Force refetch of data (e.g., after retranscription)
     const refetch = useCallback(async () => {
-        if (!meetingId) return;
+        if (!meetingId || meetingId !== activeMeetingIdRef.current) return;
 
-        const expectedGeneration = requestGenerationRef.current + 1;
-        requestGenerationRef.current = expectedGeneration;
+        const generation = ++requestGenerationRef.current;
         setIsLoading(true);
-        try {
-            const refreshedMetadata = await loadMetadata(true, false, expectedGeneration);
-            if (!refreshedMetadata || requestGenerationRef.current !== expectedGeneration) return;
-            await loadTranscriptsAtOffset(0, false, true, false, expectedGeneration);
-        } finally {
-            if (requestGenerationRef.current === expectedGeneration) {
-                setIsLoading(false);
+        const done = (async () => {
+            try {
+                const refreshedMetadata = await loadMetadata(true, false, generation);
+                if (requestGenerationRef.current === generation && activeMeetingIdRef.current === meetingId) {
+                    if (!refreshedMetadata) throw new Error('Meeting metadata unavailable');
+                    await loadTranscriptsAtOffset(0, false, true, false, generation);
+                }
+            } finally {
+                if (requestGenerationRef.current === generation) setIsLoading(false);
             }
-        }
+
+            // A simultaneous title or speaker refresh may have superseded us.
+            // It now owns the read that opens the page's auto-summary gate.
+            const next = latestRefreshRef.current;
+            if (next?.meetingId === meetingId && next.generation > generation) return next.done;
+        })();
+        latestRefreshRef.current = { meetingId, generation, done };
+        await done;
     }, [meetingId, loadMetadata, loadTranscriptsAtOffset]);
 
     // Initial load
     useEffect(() => {
         if (!meetingId) {
+            loadedMeetingIdRef.current = null;
             reset();
             return;
         }

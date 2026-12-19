@@ -359,6 +359,10 @@ function handle(cmd: string, args: Args): unknown {
       };
     case 'get_pending_crash_report':
       return null;
+    case 'retranscription_queue':
+      return { revision: 0, recording: false, capacity: 32, residentLimit: 2, jobs: [] };
+    case 'start_retranscription_command':
+      throw new Error('Transcription requires the desktop app.');
     case 'get_cuda_reconfiguration_status':
       return { reconfigurationRequired: false, compiledBackend: 'cpu', setupDownloadUrl: null };
     case 'check_first_launch':

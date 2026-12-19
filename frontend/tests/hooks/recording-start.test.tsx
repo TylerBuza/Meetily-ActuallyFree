@@ -127,6 +127,7 @@ mock.module('sonner', () => ({ toast: Object.assign(() => {}, { error, message }
 mock.module('framer-motion', () => ({ AnimatePresence: childrenOnly, motion: { div: childrenOnly } }));
 mock.module('@tauri-apps/plugin-store', () => ({ Store: { load: async () => ({ get: noop }) } }));
 mock.module('@/contexts/PostCallJobsContext', () => ({ PostCallJobsProvider: childrenOnly }));
+mock.module('@/components/Sidebar/RetranscriptionQueue', () => ({ RetranscriptionQueue: () => null }));
 mock.module('@/contexts/ImportDialogContext', () => ({ useImportDialog: () => ({}) }));
 mock.module('@/contexts/WorkspaceContext', () => ({ useWorkspace: () => ({ groups: [], groupById: noop }) }));
 mock.module('@/lib/workspace-api', () => ({ announceChange: noop, onWorkspaceChange: () => noop, saveMeetingNotes: noop }));

@@ -219,15 +219,13 @@ Nemotron is Auto-detect only; manual counts belong to Pyannote. Rerunning speake
 identification must preserve transcript text, row identity, and timestamps.
 Read [PR34_NEMOTRON.md](PR34_NEMOTRON.md) before changing that contract.
 
-Frontend post-call sequencing lives in
-`frontend/src/components/MeetingDetails/PostCallProcessingWorker.tsx`, owned above
-navigation by `frontend/src/contexts/PostCallJobsContext.tsx`. The page's
-`PostCallProcessingDialog.tsx` registers/detaches only its view. Completion and
-transcript refresh target the matching mounted meeting; inactive meetings refresh
-on return. See [OCTOBER_PR_INTEGRATION.md](OCTOBER_PR_INTEGRATION.md) for cancellation
-ownership and lifecycle limits. Related
-speaker/retranscription dialogs. `useDiarizationEngine.ts` refreshes selected-engine
-state for dialogs, including native activation events and stale-response guards.
+The [retranscription queue](RETRANSCRIPTION_QUEUE.md) owns manual and post-call
+work in Rust. `audio/retranscription.rs` admits and publishes jobs;
+`audio/retranscription/queue.rs` owns scheduling and live priority. Frontend
+`PostCallJobsContext.tsx` observes native snapshots above navigation, the sidebar
+controls individual jobs, and `PostCallProcessingDialog.tsx` refreshes the
+matching meeting. `useDiarizationEngine.ts` refreshes the engine choice for
+speaker dialogs, including native activation events and stale-response guards.
 
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
@@ -236,7 +234,8 @@ preference, recording lock and startup synchronization.
 
 ### Switching a resident transcription model
 
-Import and retranscription use `audio/common.rs`'s batch lease, but direct
+Import and retranscription use `audio/batch.rs` and `audio/common.rs`'s batch
+lease, but direct
 load commands also reach `whisper_engine/whisper_engine.rs` and
 `parakeet_engine/parakeet_engine.rs`. Each engine serializes load/unload
 independently. `load_model` snapshots the name before clearing the old model:

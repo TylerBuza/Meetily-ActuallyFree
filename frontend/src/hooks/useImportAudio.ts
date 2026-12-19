@@ -53,7 +53,7 @@ export interface UseImportAudioReturn {
     model?: string | null,
     provider?: string | null
   ) => Promise<void>;
-  cancelImport: () => Promise<void>;
+  cancelImport: () => Promise<boolean>;
   reset: () => void;
 }
 
@@ -248,13 +248,16 @@ export function useImportAudio({
 
   // Cancel ongoing import
   const cancelImport = useCallback(async () => {
-    isCancelledRef.current = true;
     try {
       await invoke('cancel_import_command');
+      isCancelledRef.current = true;
       setStatus('idle');
       setProgress(null);
+      return true;
     } catch (err: any) {
-      console.error('Failed to cancel import:', err);
+      // Saving may have won the race. Keep listening for its completion.
+      toast.error('Could not cancel import', { description: String(err) });
+      return false;
     }
   }, []);
 
