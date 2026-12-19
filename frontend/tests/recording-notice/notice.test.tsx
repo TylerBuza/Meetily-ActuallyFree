@@ -24,6 +24,7 @@ const acknowledged = mock(() => {});
 let root: ReactTestRenderer;
 const boot = async () => {
   cached = disk;
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { setTimeout, clearTimeout } });
   await act(async () => { root = create(<RecordingNotice onAcknowledged={acknowledged} />); });
 };
 const click = async () => { await act(async () => root.root.findByType('button').props.onClick()); };

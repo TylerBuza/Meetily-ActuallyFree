@@ -99,7 +99,7 @@ interface ConfigContextType extends ReturnType<typeof useLiveDeviceSwitch> {
 const ConfigContext = createContext<ConfigContextType | undefined>(undefined);
 
 
-export function ConfigProvider({ children }: { children: ReactNode }) {
+export function ConfigProvider({ children, savedDevices }: { children: ReactNode; savedDevices: SelectedDevices | null }) {
   // Model configuration state
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
     provider: 'ollama',
@@ -133,13 +133,15 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
 
-  // Only an absent lane may be hydrated. A deliberate default is null, even
+  // Use the same snapshot that unlocks Start in the shell, on that render.
+  // A newer picker or live switch wins per lane, including an explicit null
   // while its preference write is pending or if that write fails.
   const [devices, setDevices] = useState<Partial<SelectedDevices>>({});
   const selectedDevices = useMemo<SelectedDevices>(() => ({
-    micDevice: devices.micDevice ?? null,
-    systemDevice: devices.systemDevice ?? null,
-  }), [devices]);
+    micDevice: savedDevices?.micDevice ?? null,
+    systemDevice: savedDevices?.systemDevice ?? null,
+    ...devices,
+  }), [devices, savedDevices]);
 
   const [selectedLanguage, setSelectedLanguage] = useState(() =>
     typeof window === 'undefined' ? 'auto' : localStorage.getItem('primaryLanguage') || 'auto'
@@ -382,28 +384,6 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     return () => {
       cleanup?.();
     };
-  }, []);
-
-  // Load device preferences on mount
-  useEffect(() => {
-    const loadDevicePreferences = async () => {
-      try {
-        const prefs = await configService.getRecordingPreferences();
-        if (prefs && (prefs.preferred_mic_device || prefs.preferred_system_device)) {
-          // A recovered live switch can commit while this mount read is in
-          // flight. Hydrate the other lane without undoing that choice.
-          setDevices(current => ({
-            micDevice: prefs.preferred_mic_device,
-            systemDevice: prefs.preferred_system_device,
-            ...current,
-          }));
-          console.log('Loaded device preferences:', prefs);
-        }
-      } catch (error) {
-        console.log('No device preferences found or failed to load:', error);
-      }
-    };
-    loadDevicePreferences();
   }, []);
 
   // Calculate model options based on available models

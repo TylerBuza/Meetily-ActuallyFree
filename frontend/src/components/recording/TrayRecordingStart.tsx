@@ -1,15 +1,14 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { cancelRecordingLaunch, prepareRecordingLaunch } from '@/lib/recording-launch';
 
-/** Only mounted in the main shell after startup and the recording notice. */
-export function TrayRecordingStart() {
-  const router = useRouter();
+/** Only mounted once the main shell can accept recording requests. */
+export function TrayRecordingStart({ navigate }: { navigate: (href: string) => void }) {
   const pathname = usePathname();
   const { canStart: ready } = useRecordingState();
   const gate = useRef({ ready, pathname });
@@ -26,7 +25,7 @@ export function TrayRecordingStart() {
     const take = async () => {
       if (disposed) return;
       const atClick = gate.current;
-      const start = prepareRecordingLaunch(href => router.push(href), { tray: true });
+      const start = prepareRecordingLaunch(navigate, { tray: true });
       try {
         const requested = await invoke<boolean>('take_tray_recording_start');
         if (requested && !disposed && atClick.ready && atClick === gate.current) start();
@@ -43,6 +42,6 @@ export function TrayRecordingStart() {
       cancelRecordingLaunch();
       void subscription.then(stop => stop()).catch(() => undefined);
     };
-  }, [router]);
+  }, [navigate]);
   return null;
 }

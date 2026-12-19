@@ -68,7 +68,7 @@ export const useRecordingState = () => {
   return context;
 };
 
-export function RecordingStateProvider({ children }: { children: React.ReactNode }) {
+export function RecordingStateProvider({ children, startAllowed }: { children: React.ReactNode; startAllowed: boolean }) {
   const [state, setState] = useState<RecordingState>({
     isRecording: false,
     isPaused: false,
@@ -84,7 +84,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   // A mount read or poll can resolve after a newer lifecycle or source event.
   const eventRevision = useRef(0);
-  const canStart = !state.isRecording && !state.isPaused &&
+  // Keep recovery and Stop available while notice and device reads are pending.
+  const canStart = startAllowed && !state.isRecording && !state.isPaused &&
     (state.status === RecordingStatus.IDLE || state.status === RecordingStatus.ERROR);
   const startOwner = useRef<StartAttempt | null>(null);
 

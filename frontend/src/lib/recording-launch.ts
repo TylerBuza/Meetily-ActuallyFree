@@ -62,16 +62,40 @@ export function launchRecording(navigate: (href: string) => void, options: Start
   prepareRecordingLaunch(navigate, options)();
 }
 
+// The URL can already be `/` while the recording card is still mounting.
+// Keep automatic Stop in memory until the card checks ownership and takes it.
+let automaticStop: { requestedAt: number; stillOwned: () => boolean } | null = null;
+
+export function takeRecordingStop(event?: Event) {
+  const request = automaticStop;
+  automaticStop = null;
+  if (event instanceof CustomEvent && event.detail === 'manual') return true;
+  try {
+    if (sessionStorage.getItem(STOP_REQUEST_KEY) === '1') {
+      sessionStorage.removeItem(STOP_REQUEST_KEY);
+      return true;
+    }
+  } catch {
+    // Automatic requests only use the current WebView's memory.
+  }
+  if (!request) return false;
+  const age = Date.now() - request.requestedAt;
+  return age >= 0 && age < 60_000 && request.stillOwned();
+}
+
 /** Stop and save, the same way the record card's Stop button does. */
-export function requestRecordingStop(navigate: (href: string) => void) {
+export function requestRecordingStop(navigate: (href: string) => void, stillOwned?: () => boolean) {
+  if (stillOwned) automaticStop = { requestedAt: Date.now(), stillOwned };
   if (window.location.pathname === '/') {
-    window.dispatchEvent(new CustomEvent(STOP_RECORDING_EVENT));
+    window.dispatchEvent(new CustomEvent(STOP_RECORDING_EVENT, { detail: stillOwned ? 'automatic' : 'manual' }));
     return;
   }
-  try {
-    sessionStorage.setItem(STOP_REQUEST_KEY, '1');
-  } catch {
-    // Without storage the user can still stop from the recorder.
+  if (!stillOwned) {
+    try {
+      sessionStorage.setItem(STOP_REQUEST_KEY, '1');
+    } catch {
+      // Without storage the user can still stop from the recorder.
+    }
   }
   navigate('/');
 }

@@ -6,7 +6,7 @@ branch. The attachment is a roadmap and historical inventory, not an
 implementation specification or proof that a feature is present in a release.
 The current branch already has per-app capture, live/post-call speaker editing,
 VAD silence rejection, some Whisper repetition guards, a local-user voiceprint,
-recording-relative transcript turn times, and process-based meeting prompts.
+recording-relative transcript turn times, and on-device meeting prompts.
 
 ## Where each feature lives in the app
 
@@ -35,33 +35,15 @@ used:
 
 ## Feature 1: meeting automation
 
-`meeting_detection.rs` now includes packaged Teams microphone/camera leases and
-Windows browser meeting window titles alongside the existing process and
-NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
-generation prevents duplicate loops after settings changes. The detector emits
-`meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
-missing signals. Labs auto-start acts only on an active Windows media lease;
-process-only detection still prompts. The frontend stores ownership only after
-a successful start and runs the usual stop/save workflow only for an owned
-recording. Enabling Labs meeting automation also enables the existing Detection
-monitor; switching Labs off leaves ordinary detection prompts available.
+See [Windows meeting detection](WINDOWS_MEETING_DETECTION.md) for #76, event
+ownership, tests and qualification limits. The Windows detector requires a
+live microphone session for prompts and automatic Start. A matching desktop
+playback session can keep an existing call open on mute. macOS and Linux keep
+their process-only prompts. Per-app capture remains a separate user choice.
 
-Windows [#76](https://github.com/TylerBuza/Meetily-ActuallyFree/issues/76):
-the ignore list applies to active mic/camera holders as well as running processes.
-For example, add `lghub` to Ignored apps if G HUB holds the microphone continuously.
-If Windows then reports no eligible holders, a running Teams can prompt, but
-cannot auto-start recording. If Windows explicitly reports Teams holding the
-device, automation can act. An unrelated, non-ignored holder still suppresses
-process-only prompts. The native regression uses synthetic process/lease
-snapshots, not a physical Teams call or a change to Windows privacy settings.
-
-The plan's proposal to bind the detected PID directly to per-app capture is not
-used. Browser PIDs can contain unrelated tabs, and process capture settings are
-independently selected by the user. The detector does not yet meter WASAPI
-sessions or distinguish a muted live call from an idle app with an open media
-lease. macOS and Linux have no active-media automation signal here. A detection
-event is not proof a meeting is underway; users should test the Labs action
-against their conferencing apps before relying on it.
+Enabling automation also enables detection. Turning automation off leaves
+ordinary prompts available. Only a successful automatic Start takes ownership
+for the matching end event; manual recordings stay under user control.
 
 ## Feature 3: audio and transcript seeking
 

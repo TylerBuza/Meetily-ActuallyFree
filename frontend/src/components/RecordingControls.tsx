@@ -38,7 +38,7 @@ import { useAppAudio } from '@/hooks/useAppAudio';
 import { GroupPicker } from '@/components/groups/GroupBits';
 import { Hint } from '@/components/ui/tooltip';
 import { Spinner } from '@/components/ui/spinner';
-import { STOP_RECORDING_EVENT, STOP_REQUEST_KEY } from '@/lib/recording-launch';
+import { STOP_RECORDING_EVENT, takeRecordingStop } from '@/lib/recording-launch';
 import { formatClock } from '@/lib/dates';
 
 interface RecordingControlsProps {
@@ -225,24 +225,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     await stopRecordingAction();
   }, [isRecording, isStarting, isStopping, stopRecordingAction, onStopInitiated, retireDeviceSwitches]);
 
-  // Stop pressed elsewhere in the app (recording pill, command bar, meeting
-  // automation) routes here and leaves a request, so the normal stop and save
-  // flow runs from this card.
+  // The meeting can end while navigating here. Both the wakeup and mount
+  // consume the same single-use request through the ordinary Stop/save flow.
   useEffect(() => {
-    let requested = false;
-    try {
-      requested = sessionStorage.getItem(STOP_REQUEST_KEY) === '1';
-      if (requested) sessionStorage.removeItem(STOP_REQUEST_KEY);
-    } catch {
-      requested = false;
-    }
-    if (requested && isRecording) void handleStopRecording();
-  }, [isRecording, handleStopRecording]);
-
-  // The same request while this page is open (command bar, meeting automation).
-  useEffect(() => {
-    const onStop = () => void handleStopRecording();
+    const onStop = (event?: Event) => {
+      if (takeRecordingStop(event)) void handleStopRecording();
+    };
     window.addEventListener(STOP_RECORDING_EVENT, onStop);
+    onStop();
     return () => window.removeEventListener(STOP_RECORDING_EVENT, onStop);
   }, [handleStopRecording]);
 
