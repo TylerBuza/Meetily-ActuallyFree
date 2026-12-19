@@ -98,3 +98,34 @@ Variable-height relabels and same-count replacements are separate cases.
 Changed rows, measurements or widths can still require recalculation.
 Host load affects elapsed time. These synthetic counts do not measure
 frame rates, DOM layout, GPU work or the installed WebView.
+
+## Live text and following the last turn
+
+`hooks/useTranscriptStreaming.ts` compares the last turn's ID, its last
+source line ID and the text. A new turn reveals its first five characters
+immediately, then advances by elapsed time on animation frames for up to
+about 800 ms. Replacing the array with equal values leaves the frame alone.
+A fragment added to the same turn, a correction, or a speaker edit that
+joins or splits existing lines shows the current text in full. A reveal
+cannot mask a different string, even before its effect cleans up. Pausing,
+stopping, processing, disabling streaming or requesting reduced motion ends
+the reveal. The view also respects reduced motion for row entrances,
+listening indicators and search jumps; a static ring marks a search hit.
+
+`hooks/useAutoScroll.ts` receives the viewport, inner content and a live
+enable flag from `TurnList`. A passive scroll listener remembers whether the
+reader is within 100 px of the bottom. A `ResizeObserver` on both elements
+keeps that position through merged text growth, wrapping and delayed row
+measurements, including the space for recording controls. Scrolling away
+takes effect immediately; returning near the bottom resumes following.
+No delayed scroll timer survives a pause, Stop or navigation. Search,
+speaker review and playback scrolling remain owned by `TurnList`.
+
+Run `bun test tests/hooks/transcript-streaming.test.tsx` separately from
+`bun test tests/meeting/virtualized-transcript.test.tsx`. With synthetic
+data the previous renderer kept showing “Hello” after the next fragment
+arrived; it now shows “Hello from the same speaker”. The fixtures control
+animation frames, motion preference, scroll events and resize notifications.
+They cover canceled work, a 240 px increase within one turn and crossing the
+virtualization threshold. Real WebView font wrapping, scroll anchoring and
+observer timing still need desktop qualification.

@@ -53,8 +53,8 @@ const lines = (count: number): TranscriptSegmentData[] => Array.from({ length: c
   id: `t${i}`, text: `Line ${i}`, speaker: i % 2 ? 'You' : 'Speaker 1', timestamp: i * 2, endTime: i * 2 + 1,
 }));
 let root: ReactTestRenderer;
-function show(props: VirtualizedTranscriptViewProps) {
-  viewport.scrollHeight = props.segments.length * 64;
+function show(props: VirtualizedTranscriptViewProps, height = props.segments.length * 64) {
+  viewport.scrollHeight = height;
   act(() => root.update(<VirtualizedTranscriptView disableAutoScroll {...props} />));
 }
 function scroll(top: number) {
@@ -62,7 +62,9 @@ function scroll(top: number) {
   viewport.dispatchEvent(new Event('scroll'));
 }
 let intersect: () => void;
+let resize: (() => void) | undefined;
 beforeEach(() => {
+  resize = undefined;
   Object.assign(globalThis, {
     requestAnimationFrame: (run: FrameRequestCallback) => { frames.set(++frameId, run); return frameId; },
     cancelAnimationFrame: (id: number) => frames.delete(id),
@@ -73,6 +75,11 @@ beforeEach(() => {
       observe() {}
       disconnect() {}
     },
+    ResizeObserver: class {
+      constructor(readonly notify: () => void) {}
+      observe() { resize = this.notify; }
+      disconnect() { resize = undefined; }
+    },
   });
   viewport.scrollTop = 0;
   viewport.scrollTo.mockClear();
@@ -82,7 +89,7 @@ afterEach(() => {
   act(() => root.unmount());
   frames.clear();
   heights.clear();
-  for (const key of ['requestAnimationFrame', 'cancelAnimationFrame', 'IntersectionObserver']) Reflect.deleteProperty(globalThis, key);
+  for (const key of ['requestAnimationFrame', 'cancelAnimationFrame', 'IntersectionObserver', 'ResizeObserver']) Reflect.deleteProperty(globalThis, key);
 });
 
 test('120 scroll events across 3,000 turns render once per range and measure only incoming rows', () => {
@@ -198,4 +205,50 @@ test('the active footer and a near-bottom scroll both request pages; a scroll bu
   });
   frame();
   expect(onLoadMore).toHaveBeenCalledTimes(2);
+});
+
+test('merged growth and later row measurements keep the live tail pinned until the user scrolls away', () => {
+  const live = { isRecording: true, disableAutoScroll: false, bottomInset: 150 };
+  const segments = lines(9);
+  show({ ...live, segments }, 640);
+  const merged = [...segments, { ...lines(10)[9], speaker: 'Speaker 1', text: 'More words'.repeat(40) }];
+  show({ ...live, segments: merged }, 880);
+  act(() => resize?.());
+  expect(root.root.findAllByProps({ id: 'segment-t9' })).toHaveLength(0);
+  expect(viewport.scrollTop).toBe(240);
+  // A manual scroll immediately after a write must win, even before the next frame.
+  act(() => scroll(30));
+  viewport.scrollHeight = 990;
+  act(() => resize?.());
+  expect(viewport.scrollTop).toBe(30);
+  act(() => scroll(340));
+  const next = [...merged, { ...lines(11)[10], speaker: 'You' }];
+  show({ ...live, segments: next }, 1130);
+  act(() => resize?.());
+  expect(virtualizer.options.count).toBe(10);
+  expect(viewport.scrollTop).toBe(490);
+  viewport.scrollHeight += 170;
+  act(() => resize?.());
+  expect(viewport.scrollTop).toBe(660);
+});
+
+test('pause, Stop, disabled auto-scroll and unmount disconnect live tracking and ignore late resizes', () => {
+  const segments = lines(6);
+  const live = { isRecording: true, disableAutoScroll: false, segments };
+  for (const state of [{ isPaused: true }, { isStopping: true }, { isProcessing: true }, { isRecording: false }, { disableAutoScroll: true }]) {
+    show(live, 640);
+    const late = resize;
+    expect(late).toBeDefined();
+    show({ ...live, ...state }, 840);
+    expect(resize).toBeUndefined();
+    act(() => late?.());
+    expect(viewport.scrollTop).toBe(0);
+  }
+  show(live, 640);
+  const late = resize;
+  act(() => root.update(<></>));
+  expect(resize).toBeUndefined();
+  viewport.scrollHeight = 1000;
+  act(() => late?.());
+  expect(viewport.scrollTop).toBe(0);
 });

@@ -234,11 +234,11 @@ const TurnRow = memo(function TurnRow({
         </div>
         <div
           className={cn(
-            'rounded-2xl border px-3.5 py-2 transition-[box-shadow,border-color,background-color] duration-200',
+            'rounded-2xl border px-3.5 py-2 transition-[box-shadow,border-color,background-color] duration-200 motion-reduce:transition-none',
             // Others' bubbles carry a faint wash of their colour (globals.css).
             isYou ? 'rounded-tr-md border-af-accent/25 bg-af-accent/[0.12]' : 'af-speaker-bubble rounded-tl-md',
             active && 'border-af-accent/60 shadow-[0_0_0_3px_rgb(var(--af-accent-rgb)/0.14)]',
-            flash && 'animate-af-flash',
+            flash && 'motion-safe:animate-af-flash motion-reduce:ring-2 motion-reduce:ring-af-accent/60',
           )}
           style={isYou ? undefined : ({ '--chip': speakerColorValue(speaker, colorIndex) } as React.CSSProperties)}
         >
@@ -302,6 +302,7 @@ const TurnList = memo(function TurnList({
     [givenColorIndices, turns],
   );
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const loadMoreTriggerRef = useRef<HTMLDivElement>(null);
 
   // TanStack's React adapter already renders on range changes. It rebuilds
@@ -316,17 +317,11 @@ const TurnList = memo(function TurnList({
     overscan: 10,
   });
 
-  useAutoScroll({
-    scrollRef,
-    segments: turns,
-    isRecording,
-    isPaused,
-    virtualizer,
-    virtualizationThreshold: VIRTUALIZATION_THRESHOLD,
-    disableAutoScroll,
-  });
-
-  const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(turns, isRecording, enableStreaming);
+  const live = isRecording && !isPaused && !isStopping && !isProcessing;
+  useAutoScroll({ scrollRef, contentRef, enabled: live && !disableAutoScroll });
+  const { streamingSegmentId, getDisplayText, reducedMotion } = useTranscriptStreaming(
+    turns, live, enableStreaming,
+  );
   const useVirtualization = turns.length >= VIRTUALIZATION_THRESHOLD;
   const flashIndex = useMemo(
     () => (highlightSegmentId ? turns.findIndex((turn) => turn.memberIds.includes(highlightSegmentId)) : -1),
@@ -339,10 +334,10 @@ const TurnList = memo(function TurnList({
       virtualizer.scrollToIndex(index, { align: 'center' });
     } else {
       document.getElementById(`${reviewing ? 'review' : 'segment'}-${turns[index].id}`)?.scrollIntoView({
-        block: reviewing ? 'nearest' : 'center', behavior: 'smooth',
+        block: reviewing ? 'nearest' : 'center', behavior: reducedMotion ? 'auto' : 'smooth',
       });
     }
-  }, [turns, useVirtualization, virtualizer, reviewing]);
+  }, [turns, useVirtualization, virtualizer, reviewing, reducedMotion]);
 
   const selectedId = reviewIndex === undefined ? undefined : turns[reviewIndex]?.id;
   useEffect(() => {
@@ -456,7 +451,7 @@ const TurnList = memo(function TurnList({
             <span className="text-xs text-af-warning">Paused</span>
           ) : (
             <>
-              <span className="h-2 w-2 animate-af-breathe rounded-full bg-af-accent" />
+              <span className="h-2 w-2 motion-safe:animate-af-breathe rounded-full bg-af-accent" />
               <span className="text-xs">Listening…</span>
             </>
           )}
@@ -471,12 +466,12 @@ const TurnList = memo(function TurnList({
       className="flex h-full flex-col overflow-y-auto px-4 py-3"
       style={bottomInset ? { scrollPaddingBottom: bottomInset } : undefined}
     >
-      <div className={isRecording ? 'pb-4 pt-2' : ''} style={bottomInset ? { paddingBottom: bottomInset } : undefined}>
+      <div ref={contentRef} className={isRecording ? 'pb-4 pt-2' : ''} style={bottomInset ? { paddingBottom: bottomInset } : undefined}>
         {turns.length === 0 ? (
           isRecording ? (
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="mt-16 flex flex-col items-center text-center">
+            <motion.div initial={reducedMotion ? false : { opacity: 0 }} animate={{ opacity: 1 }} className="mt-16 flex flex-col items-center text-center">
               <span className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-af-accent/[0.12] text-af-accent">
-                <Mic className={cn('h-4 w-4', !isPaused && 'animate-af-breathe')} />
+                <Mic className={cn('h-4 w-4', !isPaused && 'motion-safe:animate-af-breathe')} />
               </span>
               <p className="text-sm font-medium text-af-text">{isPaused ? 'Recording paused' : 'Listening for speech…'}</p>
               <p className="mt-1 text-xs text-af-text-3">{isPaused ? 'Resume to keep transcribing.' : 'Lines appear here as people talk.'}</p>
@@ -507,7 +502,7 @@ const TurnList = memo(function TurnList({
           <>
             <div className="space-y-1">
               {turns.map((turn, index) => (
-                <motion.div key={turn.id} initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.15 }}>
+                <motion.div key={turn.id} initial={reducedMotion ? false : { opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.15 }}>
                   {row(turn, index)}
                 </motion.div>
               ))}
