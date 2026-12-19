@@ -59,7 +59,11 @@ fn controlled_asr(
                     end_timestamp_ms: start + 200.0,
                     confidence: 1.0,
                 },
-                Some(if index == 1 { "You" } else { "Guest" }),
+                Some(if index == 1 {
+                    CaptureSource::Mic
+                } else {
+                    CaptureSource::System
+                }),
             )
         })
         .collect();
@@ -150,12 +154,12 @@ async fn retranscription_queue_real_segment_loop_releases_for_live_and_continues
         assert!(log.recv().await.is_none());
         assert_eq!(
             rows.iter()
-                .map(|s| (s.text.as_str(), s.audio_start_time, s.speaker.as_deref()))
+                .map(|s| (s.text.as_str(), s.audio_start_time, s.speaker.as_deref(), s.capture_source))
                 .collect::<Vec<_>>(),
             [
-                ("segment 1", Some(1.0), Some("You")),
-                ("segment 2", Some(2.0), Some("Guest")),
-                ("segment 3", Some(3.0), Some("Guest"))
+                ("segment 1", Some(1.0), Some("You"), Some(CaptureSource::Mic)),
+                ("segment 2", Some(2.0), Some("Guest"), Some(CaptureSource::System)),
+                ("segment 3", Some(3.0), Some("Guest"), Some(CaptureSource::System))
             ]
         );
         let snapshot = QUEUE.snapshot();

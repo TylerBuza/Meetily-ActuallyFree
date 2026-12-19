@@ -251,6 +251,7 @@ mod tests {
                 speaker: Some(if id == "mic" { "You" } else { "Guest" }.into()),
                 capture_source: Some(if id == "mic" { CaptureSource::Mic } else { CaptureSource::System }),
                 speaker_edited: false,
+                matched_person_id: None,
             })
             .collect()
     }
@@ -454,7 +455,7 @@ mod tests {
                 .unwrap()
         );
         let mut db = pool.acquire().await.unwrap();
-        target.verify(&mut db, None).await.unwrap();
+        target.verify(&mut db).await.unwrap();
         drop(db);
         protected(&pool, true).await;
     }
@@ -494,7 +495,7 @@ mod tests {
             let outcome = replace(&queue, "job", &pool, &mut target, start, &mut replacement).await;
             protected(&pool, true).await;
             let mut conn = pool.acquire().await.unwrap();
-            target.verify(&mut conn, None).await.unwrap();
+            target.verify(&mut conn).await.unwrap();
             drop(conn);
             assert_eq!(queue.snapshot().jobs[0].commit_revision, 0);
             if matches!(action, Action::Pause) {
@@ -539,7 +540,7 @@ mod tests {
         // Verify against the committed text and corrected recording start,
         // then simulate a user edit while the speaker model was running.
         let mut db = pool.acquire().await.unwrap();
-        target.verify(&mut db, None).await.unwrap();
+        target.verify(&mut db).await.unwrap();
         drop(db);
         sqlx::query("UPDATE transcripts SET speaker = 'Edited' WHERE id = 'remote'")
             .execute(&pool)
