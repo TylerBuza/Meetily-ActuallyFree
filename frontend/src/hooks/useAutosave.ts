@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { tNow } from '@/i18n/translate';
 
 export type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
 
@@ -49,15 +50,15 @@ export function useAutosave<T>(save: (value: T) => Promise<void>, delay = 800) {
   return { schedule, flush, state };
 }
 
-export function saveStateLabel(state: SaveState): string {
+export function saveStateLabel(state: SaveState, t = tNow): string {
   switch (state) {
     case 'pending':
     case 'saving':
-      return 'Saving…';
+      return t('common.saving');
     case 'saved':
-      return 'Saved';
+      return t('common.saved');
     case 'error':
-      return 'Not saved. Retrying on next edit.';
+      return t('common.notSavedRetrying');
     default:
       return '';
   }
