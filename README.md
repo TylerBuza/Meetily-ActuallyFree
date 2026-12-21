@@ -43,7 +43,7 @@ Change where audio is saved under **Settings → Recording → Save Location**. 
 
 ## What changed over time?
 
-- [**Windows v0.2.26**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.26) adds Deep Night, pin and opacity settings for the mini recorder, and a more responsive workspace. It also adds queued retranscription, default summary templates, and optional automatic exports.
+- [**Windows v0.2.26**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.26) adds Deep Night, mini recorder pin and opacity settings, and first-run device language detection with a dropdown for English, Japanese, and Simplified Chinese. It also improves the workspace and adds queued retranscription, default summary templates, and optional automatic exports.
 - [**Windows v0.2.25**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.25) adds Whisper language selection before recording, **Show lines** to review a speaker across transcript pages, and configurable summary timeouts. It improves capture checks and recording recovery.
 - [**Windows v0.2.24**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.24) improves audio device compatibility, timing at Stop, participant counts, and recovery after an interruption.
 - [**Windows v0.2.23**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.23) improves overlapping speaker labels, Markdown exports, and post-call processing.
