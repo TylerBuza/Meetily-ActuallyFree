@@ -14,7 +14,9 @@
 
 On first launch, download a transcription model, select your microphone and computer-audio source, and check the input meters. For offline summaries, download a local summary model too. Windows setup may show **Unknown publisher**; the in-app updater has its own cryptographic signature. Checksums are on each release page.
 
-![Demo meeting: a timestamped transcript with four speakers, action items with owners, and an editable summary](docs/images/v0.2.18/meeting-detail.png)
+![Meetily v0.2.26 in Midnight: a demo meeting with a timestamped speaker transcript, playback controls, assigned action items, and a summary](docs/images/v0.2.26/meeting-detail.png)
+
+**More v0.2.26 screenshots:** [Live recording in Deep Night](docs/images/v0.2.26/live-recording.png) · [Meeting library in Midnight](docs/images/v0.2.26/meeting-workspace.png). All screenshots use synthetic demo data.
 
 ## What you can do
 
@@ -25,7 +27,7 @@ On first launch, download a transcription model, select your microphone and comp
 - **Organize and find.** Group related meetings, browse a contact’s meeting history, and search meetings, people, transcripts, summaries, and tasks with **Ctrl/Cmd+K**.
 - **Export.** Save one or more meetings as **PDF, Word, Markdown, text, or JSON**. The single-meeting Markdown exporter supports YAML frontmatter and optional Obsidian links for named speakers.
 
-The workspace includes Midnight, Vanilla, and Charcoal themes. [See the live recording screen](docs/images/v0.2.18/live-recording.png) or [browse the meeting library](docs/images/v0.2.18/meeting-workspace.png) in the demo screenshots.
+Midnight is the default theme. Choose Deep Night, Vanilla, Charcoal, or System under **Settings → General → Theme**.
 
 **Platform-specific and experimental features:** Windows can capture several chosen apps; macOS supports one running app at a time. The Linux preview captures a selected output. Optional Labs settings include waveform scrubbing, Clean/Verbatim transcript views, Whisper silence filtering, and Windows Parakeet encoder acceleration via DirectML. In this source tree, [Windows meeting detection](docs/WINDOWS_MEETING_DETECTION.md) can prompt or optionally start recording when a watched app uses your microphone.
 
@@ -41,10 +43,15 @@ Change where audio is saved under **Settings → Recording → Save Location**. 
 
 ## What changed over time?
 
-- [**0.2.17**](docs/RELEASE_V0217.md) added optional Nemotron speaker labeling during and after calls.
-- [**0.2.18**](docs/RELEASE_V0218.md) brought the meeting workspace, contacts, groups, action items, multi-meeting export, per-app capture, and opt-in Labs features.
-- [**0.2.20**](docs/RELEASE_V0220.md) improved recording continuity and model setup. [**0.2.23**](docs/RELEASE_V0223.md) improved overlapping speaker labels, Markdown exports, and post-call processing.
-- [**0.2.24**](docs/RELEASE_V0224.md) improved device-format handling, audio timing at Stop, participant counts, and interrupted-recording recovery. Windows, Apple Silicon, and Linux downloads have separate release notes above.
+- [**Windows v0.2.26**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.26) adds Deep Night, pin and opacity settings for the mini recorder, and a more responsive workspace. It also adds queued retranscription, default summary templates, and optional automatic exports.
+- [**Windows v0.2.25**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.25) adds Whisper language selection before recording, **Show lines** to review a speaker across transcript pages, and configurable summary timeouts. It improves capture checks and recording recovery.
+- [**Windows v0.2.24**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.24) improves audio device compatibility, timing at Stop, participant counts, and recovery after an interruption.
+- [**Windows v0.2.23**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.23) improves overlapping speaker labels, Markdown exports, and post-call processing.
+- [**Windows v0.2.20**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.20) improves recording continuity and optional model setup.
+- [**v0.2.18**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.18) introduces the redesigned meeting workspace, contacts, groups, action items, and multi-meeting export.
+- [**v0.2.17**](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.17) adds optional Nemotron speaker labeling during and after calls.
+
+The [Apple Silicon macOS preview](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.25-macos) and [Linux preview](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v0.2.24-linux-preview.1) have separate release notes and downloads.
 
 ## Development and credits
 
