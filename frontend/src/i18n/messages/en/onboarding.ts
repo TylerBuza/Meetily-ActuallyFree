@@ -7,6 +7,12 @@ const onboarding = {
   recommended: 'Recommended',
   installedEnableIt: '· Installed; enable it',
   progressStep: 'Step {number} of {total}',
+  setupSteps: 'Setup steps',
+  stepWelcome: 'Welcome',
+  stepOverview: 'Setup overview',
+  stepDownloads: 'Downloads',
+  stepName: 'Your name',
+  stepAudio: 'Audio test',
 
   // Shared permission row
   permissionChecking: 'Checking...',
@@ -99,6 +105,7 @@ const onboarding = {
   setupStepLabel: 'Step {number} :  {title}',
   setupStepDownloadTranscription: 'Download Transcription Engine',
   setupStepDownloadSummarization: 'Download Summarization Engine',
+  setupOtherProviders: 'Other summary providers',
   setupExternalProviders:
     'You can also select external AI providers like OpenAI, Claude, or Ollama for summary generation in settings.',
   accelerationTitle: 'Transcription acceleration',
@@ -149,6 +156,7 @@ const onboarding = {
   downloadStepHeading: 'Step {step}: {title}',
   waitingForStep1: 'Waiting for Step 1',
   waiting: 'Waiting...',
+  downloaded: 'Downloaded',
   downloadError: 'Download Error',
   downloadTryAgain: 'Try Again',
   downloadRetryFailed: 'Download retry failed',
@@ -161,6 +169,7 @@ const onboarding = {
     'You can start using the app. Recording will be available once speech recognition is ready.',
   selectingRecommendedModel: 'Selecting recommended model...',
   continueWhileFinishing: 'You can continue while this finishes',
+  continueWhileSummaryDownloads: 'You can continue while the summary model downloads.',
   downloadContinuesInBackground: 'Download will continue in the background.',
   continueDownloadsBackground: 'Continue — downloads run in background',
 } as const

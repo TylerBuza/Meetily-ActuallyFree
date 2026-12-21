@@ -4,13 +4,6 @@ import { Check } from 'lucide-react';
 import { THEME_OPTIONS, useThemePreference, type AppTheme } from '@/lib/app-theme';
 import { useI18n } from '@/i18n';
 
-const themeText = {
-  midnight: ['settings.themeMidnight', 'settings.themeMidnightDescription'],
-  vanilla: ['settings.themeVanilla', 'settings.themeVanillaDescription'],
-  charcoal: ['settings.themeCharcoal', 'settings.themeCharcoalDescription'],
-  system: ['settings.themeSystem', 'settings.themeSystemDescription'],
-} as const;
-
 /** A tiny rendition of the app in the theme's own colors. */
 function ThemePreview({ theme }: { theme: AppTheme }) {
   return (
@@ -39,7 +32,7 @@ export function ThemePicker() {
     <div
       role="radiogroup"
       aria-label={t('settings.themeTitle')}
-      className="af-theme-options grid grid-cols-4 gap-3"
+      className="af-theme-options grid grid-cols-2 gap-2.5"
     >
       {THEME_OPTIONS.map((theme) => (
         <label
@@ -65,17 +58,15 @@ export function ThemePicker() {
               </>
             ) : <ThemePreview theme={theme.id} />}
           </span>
-          <span className="flex w-full min-w-0 flex-1 items-start gap-1 px-1 pb-0.5">
-            <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold text-af-text">{t(themeText[theme.id][0])}</span>
-              <span className="mt-0.5 block text-xs text-af-text-3">{t(themeText[theme.id][1])}</span>
-            </span>
+          <span className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-1 gap-y-0.5 px-0.5 pb-0.5">
+            <span className="text-sm font-semibold text-af-text">{t(theme.label)}</span>
             <span
               aria-hidden
               className="mt-0.5 grid h-[18px] w-[18px] shrink-0 place-items-center rounded-full border border-af-text-4 group-data-[state=checked]:border-af-accent group-data-[state=checked]:bg-af-accent"
             >
               {current === theme.id && <Check className="h-3 w-3 text-af-on-accent" strokeWidth={3} />}
             </span>
+            <span className="col-span-full text-xs text-af-text-3">{t(theme.description)}</span>
           </span>
         </label>
       ))}

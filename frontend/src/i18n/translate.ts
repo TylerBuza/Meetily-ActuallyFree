@@ -2,12 +2,14 @@
 import { DEFAULT_LOCALE, isLocale, type Locale } from './locales.ts'
 import { en, type MessageKey } from './messages/en/index.ts'
 import { zhCN } from './messages/zh-CN/index.ts'
+import { ja } from './messages/ja.ts'
 import { flattenMessages, type TranslateValues } from './types.ts'
 
 /** Flattened `{ "namespace.key": "text" }` dictionaries, built once at import. */
 export const MESSAGES: Record<Locale, Record<string, string>> = {
   en: flattenMessages(en),
   'zh-CN': flattenMessages(zhCN),
+  ja: flattenMessages(ja),
 }
 
 const PLACEHOLDER = /\{(\w+)\}/g
@@ -42,10 +44,12 @@ const warnedKeys = new Set<string>()
  * from a gap that slips through.
  */
 export function translate(locale: Locale, key: MessageKey, values?: TranslateValues): string {
-  const dictionary = MESSAGES[isLocale(locale) ? locale : DEFAULT_LOCALE]
+  const language = isLocale(locale) ? locale : DEFAULT_LOCALE
+  const dictionary = MESSAGES[language]
   let text = dictionary[key]
   if (text === undefined) {
-    if (process.env.NODE_ENV !== 'production' && !warnedKeys.has(key)) {
+    if (process.env.NODE_ENV !== 'production' && !warnedKeys.has(key) &&
+      (language !== 'ja' || MESSAGES.en[key] === undefined)) {
       warnedKeys.add(key)
       console.warn(`[i18n] Missing message "${key}" for "${locale}"`)
     }

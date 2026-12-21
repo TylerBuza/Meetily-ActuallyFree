@@ -9,6 +9,12 @@ const onboarding: Messages['onboarding'] = {
   recommended: '推荐',
   installedEnableIt: '· 已安装，可启用',
   progressStep: '第 {number} 步，共 {total} 步',
+  setupSteps: '初始设置步骤',
+  stepWelcome: '欢迎',
+  stepOverview: '设置概览',
+  stepDownloads: '下载',
+  stepName: '你的名字',
+  stepAudio: '音频测试',
 
   // 权限行共用
   permissionChecking: '检查中…',
@@ -91,6 +97,7 @@ const onboarding: Messages['onboarding'] = {
   setupStepLabel: '第 {number} 步：{title}',
   setupStepDownloadTranscription: '下载转写引擎',
   setupStepDownloadSummarization: '下载摘要引擎',
+  setupOtherProviders: '其他摘要服务商',
   setupExternalProviders: '你也可以在设置中选择 OpenAI、Claude 或 Ollama 等外部 AI 服务来生成摘要。',
   accelerationTitle: '转写加速',
   accelerationCudaSetupRequired: 'NVIDIA CUDA 可用 — 需要运行安装程序',
@@ -132,6 +139,7 @@ const onboarding: Messages['onboarding'] = {
   downloadStepHeading: '第 {step} 步：{title}',
   waitingForStep1: '等待第 1 步完成',
   waiting: '等待中…',
+  downloaded: '已下载',
   downloadError: '下载出错',
   downloadTryAgain: '重试',
   downloadRetryFailed: '下载重试失败',
@@ -143,6 +151,7 @@ const onboarding: Messages['onboarding'] = {
   downloadsContinueDescription: '你可以先开始使用。语音识别就绪后即可录制。',
   selectingRecommendedModel: '正在选择推荐模型…',
   continueWhileFinishing: '你可以在下载完成前继续',
+  continueWhileSummaryDownloads: '摘要模型下载期间，你可以继续设置。',
   downloadContinuesInBackground: '下载将在后台继续。',
   continueDownloadsBackground: '继续 — 下载将在后台进行',
 }

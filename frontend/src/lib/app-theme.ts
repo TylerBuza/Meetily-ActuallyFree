@@ -1,6 +1,7 @@
 'use client';
 
 import { useSyncExternalStore } from 'react';
+import type { MessageKey } from '@/i18n';
 
 /**
  * App themes. Colors live in globals.css as channel tokens under
@@ -9,40 +10,46 @@ import { useSyncExternalStore } from 'react';
  * The choice is stored in localStorage, which the main window and the minibar
  * share, so a change in Settings repaints both.
  */
-export type AppTheme = 'midnight' | 'vanilla' | 'charcoal';
+export type AppTheme = 'midnight' | 'vanilla' | 'charcoal' | 'deep-night';
 export type ThemePreference = AppTheme | 'system';
 
 export interface ThemeInfo {
   id: AppTheme;
-  label: string;
-  description: string;
+  label: MessageKey;
+  description: MessageKey;
   dark: boolean;
 }
 
 const THEMES: ThemeInfo[] = [
   {
     id: 'midnight',
-    label: 'Midnight',
-    description: 'Navy · Default',
+    label: 'settings.themeMidnight',
+    description: 'settings.themeMidnightDescription',
     dark: true,
   },
   {
     id: 'vanilla',
-    label: 'Vanilla',
-    description: 'Cream and blue',
+    label: 'settings.themeVanilla',
+    description: 'settings.themeVanillaDescription',
     dark: false,
   },
   {
     id: 'charcoal',
-    label: 'Charcoal',
-    description: 'Gray and clay',
+    label: 'settings.themeCharcoal',
+    description: 'settings.themeCharcoalDescription',
+    dark: true,
+  },
+  {
+    id: 'deep-night',
+    label: 'settings.themeDeepNight',
+    description: 'settings.themeDeepNightDescription',
     dark: true,
   },
 ];
 
 export const THEME_OPTIONS = [
   ...THEMES,
-  { id: 'system' as const, label: 'System', description: 'Light or dark' },
+  { id: 'system', label: 'settings.themeSystem', description: 'settings.themeSystemDescription' } as const,
 ];
 
 export const DEFAULT_THEME: AppTheme = 'midnight';
@@ -53,10 +60,10 @@ let paintFrame: number | undefined;
 let systemLight: MediaQueryList | undefined;
 
 function normalizeTheme(value: string | null): ThemePreference {
-  if (value === 'midnight' || value === 'vanilla' || value === 'charcoal' || value === 'system') return value;
+  if (value === 'system') return value;
   // Stored by the old light/dark toggle.
   if (value === 'light') return 'vanilla';
-  return DEFAULT_THEME;
+  return THEMES.find(({ id }) => id === value)?.id ?? DEFAULT_THEME;
 }
 
 export function themeInfo(theme: AppTheme): ThemeInfo {
@@ -74,7 +81,7 @@ export function getSavedAppTheme(): ThemePreference {
 
 const currentTheme = (): AppTheme => {
   const theme = document.documentElement.getAttribute('data-theme');
-  return theme === 'vanilla' || theme === 'charcoal' ? theme : DEFAULT_THEME;
+  return THEMES.find(({ id }) => id === theme)?.id ?? DEFAULT_THEME;
 };
 const currentPreference = () => normalizeTheme(document.documentElement.getAttribute('data-theme-preference') ?? currentTheme());
 
@@ -138,9 +145,9 @@ export const THEME_BOOT_SCRIPT = `
 (function () {
   try {
     var saved = localStorage.getItem('${THEME_STORAGE_KEY}');
-    var preference = saved === 'vanilla' || saved === 'charcoal' || saved === 'midnight' || saved === 'system'
+    var preference = ${JSON.stringify(THEME_OPTIONS.map(({ id }) => id))}.includes(saved)
       ? saved
-      : (saved === 'light' ? 'vanilla' : 'midnight');
+      : (saved === 'light' ? 'vanilla' : '${DEFAULT_THEME}');
     var theme = preference === 'system'
       ? (window.matchMedia && window.matchMedia('${SYSTEM_LIGHT}').matches ? 'vanilla' : 'midnight')
       : preference;

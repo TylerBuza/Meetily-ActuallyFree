@@ -3,7 +3,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
 import {
   I18nProvider, LOCALE_STORAGE_KEY, getCurrentLocale, getSavedLocale,
-  setCurrentLocale, tNow, useI18n, type Locale,
+  setCurrentLocale, tNow, useI18n, type Locale, type LocalePreference,
 } from '../../src/i18n'
 import { UiLanguagePicker } from '../../src/components/settings/UiLanguagePicker'
 import { installWindow } from './window'
@@ -27,16 +27,16 @@ function Draft() {
 function mount() {
   act(() => {
     root = create(<I18nProvider><UiLanguagePicker /><Draft /></I18nProvider>, {
-      createNodeMock: node => ({ focus: () => focused(node.props.lang) }),
+      createNodeMock: node => ({ focus: () => focused(node.props.value) }),
     })
   })
 }
 
-const radio = (lang: Locale) => root.root.findByProps({ role: 'radio', lang })
-const choose = (lang: Locale) => act(() => radio(lang).props.onClick())
+const radio = (value: LocalePreference) => root.root.findByProps({ role: 'radio', value })
+const choose = (value: LocalePreference) => act(() => radio(value).props.onClick())
 function keyDown(key: string, flags: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; keyCode?: number; nativeEvent?: { isComposing: boolean } } = {}) {
   const preventDefault = mock(() => {})
-  act(() => radio(active.locale).props.onKeyDown({ key, ...flags, preventDefault }))
+  act(() => radio(active.preference).props.onKeyDown({ key, ...flags, preventDefault }))
   return preventDefault
 }
 
@@ -73,20 +73,21 @@ test('static English markup hydrates the saved choice and remains reversible aft
   expect(view.storage.setItem.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'en'], [LOCALE_STORAGE_KEY, 'zh-CN']])
 })
 
-test('unknown or inaccessible preferences fall back to English without writing a default', () => {
+test('unknown or inaccessible preferences follow the device without writing a default', () => {
   view.values.set(LOCALE_STORAGE_KEY, 'zh')
+  view.changeDevice(['fr-FR', 'ja-JP'])
   setCurrentLocale('zh-CN')
   mount()
-  expect(active.locale).toBe('en')
-  expect(getCurrentLocale()).toBe('en')
+  expect(active.locale).toBe('ja')
+  expect(getCurrentLocale()).toBe('ja')
   expect(view.values.get(LOCALE_STORAGE_KEY)).toBe('zh')
-  act(() => active.setLocale('ja' as Locale))
-  expect(active.locale).toBe('en')
+  act(() => active.setLocale('fr' as Locale))
+  expect(active.locale).toBe('ja')
   expect(view.storage.setItem).not.toHaveBeenCalled()
   act(() => root.unmount())
   Object.defineProperty(window, 'localStorage', { get: () => { throw new Error('storage blocked') } })
   mount()
-  expect(active.locale).toBe('en')
+  expect(active.locale).toBe('ja')
   choose('zh-CN')
   expect(active.locale).toBe('zh-CN')
   expect(active.saveFailed).toBe(true)
@@ -112,12 +113,14 @@ test('one tab stop, native labels and keyboard navigation select and focus toget
   mount()
   expect(radio('zh-CN').children[0]).toBe('简体中文')
   expect(radio('en').children[0]).toBe('English')
+  expect(radio('ja').children[0]).toBe('日本語')
+  expect(radio('auto').props.tabIndex).toBe(0)
   for (const [key, target] of [
-    ['ArrowLeft', 'zh-CN'], ['ArrowRight', 'en'], ['ArrowDown', 'zh-CN'],
-    ['ArrowUp', 'en'], ['End', 'zh-CN'], ['Home', 'en'],
+    ['ArrowLeft', 'ja'], ['ArrowRight', 'auto'], ['ArrowDown', 'en'],
+    ['ArrowUp', 'auto'], ['End', 'auto'], ['Home', 'en'],
   ] as const) {
     expect(keyDown(key)).toHaveBeenCalledTimes(1)
-    expect(active.locale).toBe(target)
+    expect(active.preference).toBe(target)
     expect(focused.mock.calls.at(-1)).toEqual([target])
     expect(radio(target).props['aria-checked']).toBe(true)
     expect(radio(target).props.tabIndex).toBe(0)
@@ -130,6 +133,56 @@ test('one tab stop, native labels and keyboard navigation select and focus toget
   ]) expect(keyDown('ArrowLeft', flags)).not.toHaveBeenCalled()
   expect(focused).toHaveBeenCalledTimes(6)
   expect(view.storage.setItem).toHaveBeenCalledTimes(6)
+})
+
+test('explicit overrides survive restart; Auto follows the device and updates other windows without writing back', () => {
+  view.changeDevice(['zh-Hant-TW', 'ja-JP', 'en-US'])
+  mount()
+  expect(rendered).toEqual(['en', 'ja'])
+  expect(active.preference).toBe('auto')
+  expect(view.html.lang).toBe('ja')
+  expect(view.storage.setItem).not.toHaveBeenCalled()
+  choose('en')
+  act(() => view.changeDevice(['zh-SG']))
+  expect(active.locale).toBe('en')
+  act(() => root.unmount())
+  mount()
+  expect(active.preference).toBe('en')
+  choose('auto')
+  expect(active.locale).toBe('zh-CN')
+  expect(view.values.get(LOCALE_STORAGE_KEY)).toBe('auto')
+  act(() => root.unmount())
+  view.changeDevice([], 'ja-JP')
+  mount()
+  expect(active.locale).toBe('ja')
+  act(() => view.changeDevice(['zh-TW', 'de-DE']))
+  expect(active.deviceLocale).toBeNull()
+  expect(active.locale).toBe('en')
+  view.values.set(LOCALE_STORAGE_KEY, 'ja')
+  act(() => view.notify('ja'))
+  expect(active.preference).toBe('ja')
+  view.values.delete(LOCALE_STORAGE_KEY)
+  act(() => view.notify(null))
+  expect(active.preference).toBe('auto')
+  expect(active.locale).toBe('en')
+  expect(view.storage.setItem.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'en'], [LOCALE_STORAGE_KEY, 'auto']])
+})
+
+test('a failed Auto reset retries Auto itself, even if the detected language changes', () => {
+  view.values.set(LOCALE_STORAGE_KEY, 'en')
+  view.changeDevice(['ja'])
+  mount()
+  view.storage.setItem.mockImplementationOnce(() => { throw new Error('full') })
+  choose('auto')
+  expect(active.locale).toBe('ja')
+  expect(getSavedLocale()).toBe('en')
+  act(() => view.changeDevice(['zh-Hans-HK']))
+  expect(active.locale).toBe('zh-CN')
+  expect(active.saveFailed).toBe(true)
+  act(() => root.root.findByProps({ role: 'status' }).findByType('button').props.onClick())
+  expect(getSavedLocale()).toBe('auto')
+  expect(view.storage.setItem.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'auto'], [LOCALE_STORAGE_KEY, 'auto']])
+  expect(active.saveFailed).toBe(false)
 })
 
 test('a failed storage event read keeps the local draft and choice until the store is readable again', () => {

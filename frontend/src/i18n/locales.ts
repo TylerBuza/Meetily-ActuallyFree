@@ -10,12 +10,14 @@
 export const LOCALES = [
   { id: 'en', label: 'English', nativeLabel: 'English' },
   { id: 'zh-CN', label: 'Chinese (Simplified)', nativeLabel: '简体中文' },
+  { id: 'ja', label: 'Japanese', nativeLabel: '日本語' },
 ] as const
 
 export type Locale = (typeof LOCALES)[number]['id']
+export const AUTO_LOCALE = 'auto'
+export type LocalePreference = Locale | typeof AUTO_LOCALE
 
-/** English stays the default so existing behaviour is unchanged until a user
- *  picks another language. */
+/** Static markup and unsupported device languages use English. */
 export const DEFAULT_LOCALE: Locale = 'en'
 
 export const LOCALE_STORAGE_KEY = 'meetily_ui_locale'
@@ -24,20 +26,47 @@ export function isLocale(value: unknown): value is Locale {
   return typeof value === 'string' && LOCALES.some((locale) => locale.id === value)
 }
 
-/** Reads the saved locale, or the default when it is unset or unreadable. */
-export function getSavedLocale(): Locale {
-  if (typeof window === 'undefined') return DEFAULT_LOCALE
+export function isLocalePreference(value: unknown): value is LocalePreference {
+  return value === AUTO_LOCALE || isLocale(value)
+}
+
+/** Match the first supported WebView preference, skipping unsupported tags. */
+export function detectLocale(languages: readonly string[]): Locale | null {
+  for (const tag of languages) {
+    try {
+      const { language, script, region } = new Intl.Locale(tag)
+      if (language === 'en' || language === 'ja') return language
+      // An explicit script takes precedence over region. Never map Hant to Hans.
+      if (language === 'zh' && (script ? script === 'Hans' : !region || region === 'CN' || region === 'SG')) {
+        return 'zh-CN'
+      }
+    } catch {
+      // A malformed preference must not hide the next supported language.
+    }
+  }
+  return null
+}
+
+export function getDeviceLocale(): Locale | null {
+  if (typeof window === 'undefined' || !window.navigator) return null
+  const { languages, language } = window.navigator
+  return detectLocale(languages?.length ? languages : [language])
+}
+
+/** Existing explicit choices stay valid; absent or invalid entries follow the device. */
+export function getSavedLocale(): LocalePreference {
+  if (typeof window === 'undefined') return AUTO_LOCALE
   try {
     const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY)
-    return isLocale(saved) ? saved : DEFAULT_LOCALE
+    return isLocalePreference(saved) ? saved : AUTO_LOCALE
   } catch {
-    return DEFAULT_LOCALE
+    return AUTO_LOCALE
   }
 }
 
 /** A failed write leaves the language usable in this window. */
-export function saveLocale(locale: Locale): boolean {
-  if (typeof window === 'undefined' || !isLocale(locale)) return false
+export function saveLocale(locale: LocalePreference): boolean {
+  if (typeof window === 'undefined' || !isLocalePreference(locale)) return false
   try {
     window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
     return true

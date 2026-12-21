@@ -178,6 +178,59 @@
   --af-c-pink: #f09ac0;
 }
 
+/* Deep Night uses the v0.2.25 near-black surfaces with higher-contrast controls. */
+:root[data-theme='deep-night'],
+[data-af-preview='deep-night'] {
+  color-scheme: dark;
+  --af-bg-rgb: 10 12 16;
+  --af-panel-rgb: 15 18 24;
+  --af-panel-2-rgb: 21 25 34;
+  --af-elevated-rgb: 24 29 39;
+  --af-hover-rgb: 29 35 46;
+  --af-active-rgb: 39 49 65;
+  --af-raised-rgb: 47 57 74;
+  --af-border-rgb: 48 56 70;
+  --af-border-strong-rgb: 94 108 129;
+  --af-text-rgb: 230 237 245;
+  --af-text-2-rgb: 183 195 213;
+  --af-text-3-rgb: 158 174 197;
+  --af-text-4-rgb: 147 162 185;
+  --af-accent-rgb: 121 171 248;
+  --af-accent-hover-rgb: 153 193 255;
+  --af-on-accent-rgb: 13 28 51;
+  --af-record-rgb: 255 122 132;
+  --af-danger-rgb: 255 138 133;
+  --af-on-danger-rgb: 52 18 20;
+  --af-success-rgb: 106 211 156;
+  --af-warning-rgb: 246 192 98;
+  --af-shadow-rgb: 0 0 0;
+  --af-soft: 0.15;
+  --af-scrim: 0.68;
+  --background: 220 23% 8%;
+  --foreground: 212 43% 93%;
+  --popover: 220 24% 12%;
+  --primary: 216 90% 72%;
+  --primary-foreground: 216 59% 13%;
+  --secondary: 222 24% 11%;
+  --muted-foreground: 215 25% 70%;
+  --accent: 217 25% 20%;
+  --destructive: 2 100% 76%;
+  --destructive-foreground: 356 49% 14%;
+  --border: 218 19% 23%;
+  --input: 216 16% 44%;
+
+  --af-c-slate: #94a3b8;
+  --af-c-red: #ff8885;
+  --af-c-orange: #fb923c;
+  --af-c-amber: #fbbf24;
+  --af-c-green: #4ade80;
+  --af-c-teal: #2dd4bf;
+  --af-c-sky: #38bdf8;
+  --af-c-blue: #60a5fa;
+  --af-c-violet: #bda4ff;
+  --af-c-pink: #f472b6;
+}
+
 /* Colors derived from the active theme's channels. */
 :root {
   --card: var(--background);
@@ -492,8 +545,13 @@ html[data-sidebar-drag] .af-rail > * {
   }
 }
 
-@container themes (max-width: 37rem) {
-  .af-theme-options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@container themes (min-width: 30rem) {
+  .af-theme-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container themes (min-width: 39rem) {
+  .af-theme-options { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+}
+@container themes (width < 39rem) {
   .af-theme-swatch { height: 60px; }
   .af-theme-preview > span { padding: 7px; gap: 4px; }
 }
@@ -650,6 +708,35 @@ html.minibar-window body {
   border: 0 !important;
   box-shadow: none !important;
   overflow: hidden;
+}
+/* The HWND's rounded region and the WebView pixel grid round separately at
+   fractional DPI. Keep the whole CSS outline inside the native clip. */
+.af-minibar-frame {
+  position: fixed;
+  inset: 3px;
+  /* Composite the fill, outline and controls together over the desktop. */
+  opacity: var(--af-minibar-opacity, 1);
+  background-color: var(--af-elevated);
+  background-clip: padding-box;
+  border-color: color-mix(in srgb, var(--af-text) 50%, var(--af-elevated));
+}
+.af-minibar-frame[data-paused='true'] {
+  border-color: color-mix(in srgb, var(--af-warning) 75%, var(--af-elevated));
+}
+.af-minibar-status {
+  --af-minibar-status-color: var(--af-record);
+  /* Small text needs more contrast as the desktop shows through the fill. */
+  --af-minibar-status-ink: calc((1 - var(--af-minibar-opacity, 1)) * 300%);
+  color: color-mix(in srgb, var(--af-minibar-status-color), var(--af-text) var(--af-minibar-status-ink));
+}
+.af-minibar-frame[data-paused='true'] .af-minibar-status {
+  --af-minibar-status-color: var(--af-warning);
+}
+.af-minibar-warn {
+  background: color-mix(in srgb, var(--af-warning) 15%, var(--af-elevated));
+}
+.af-minibar-warn:hover {
+  background: color-mix(in srgb, var(--af-warning) 25%, var(--af-elevated));
 }
 
 /* Selectable option cards (diarization, STT models, …) */

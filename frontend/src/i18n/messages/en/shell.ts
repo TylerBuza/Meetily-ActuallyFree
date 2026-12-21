@@ -165,6 +165,10 @@ const shell = {
   crashPrepareFailed: 'Could not prepare the crash report',
 
   // Download progress toast
+  backgroundDownloads: 'Background downloads',
+  downloadCount: '{count} downloads',
+  enablingModelLabel: 'Enabling model',
+  downloadingModelLabel: 'Downloading',
   enablingModel: 'Enabling model…',
   downloadFailed: 'Download failed',
   downloadComplete: 'Download complete',

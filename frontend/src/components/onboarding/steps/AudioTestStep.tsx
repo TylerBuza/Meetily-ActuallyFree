@@ -385,7 +385,7 @@ export function AudioTestStep() {
           onClick={() => void finish()}
           className="h-11 w-full"
         >
-          {micHeard || sysHeard ? 'Continue' : 'Skip for now'}
+          {t(micHeard || sysHeard ? 'onboarding.continue' : 'onboarding.skipForNow')}
         </Button>
       </div>
     </OnboardingContainer>

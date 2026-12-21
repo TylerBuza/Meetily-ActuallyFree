@@ -113,6 +113,14 @@ test('switching languages inside the blocking notice never acknowledges, reloads
   saveFails = true;
   await click();
   expect(cached).toBe(false);
+  choose('ja');
+  const japanese = JSON.stringify(root.toJSON());
+  expect(japanese).toContain('関係者全員に録音することを伝え');
+  expect(japanese).toContain('法律で必要な同意を得てください');
+  expect(japanese).toContain('同意を得たりすることはありません');
+  expect(acknowledgeButton().props['aria-label']).toBe('録音の注意事項を確認する');
+  expect(root.root.findByProps({ role: 'alert' }).children[0]).toContain('今回のみ続行');
+  expect(root.root.findByType('input').props.checked).toBe(true);
   choose('zh-CN');
   expect(root.root.findByProps({ role: 'alert' }).children[0]).toContain('仅在本次使用中继续');
   expect(get).toHaveBeenCalledTimes(1);

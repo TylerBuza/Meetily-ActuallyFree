@@ -2,7 +2,7 @@ import React from 'react';
 import { runInNewContext } from 'node:vm';
 import { act, create } from 'react-test-renderer';
 import { expect, test } from 'bun:test';
-import { applyAppTheme, getSavedAppTheme, THEME_BOOT_SCRIPT, useAppTheme, useThemePreference, type AppTheme } from '@/lib/app-theme';
+import { applyAppTheme, getSavedAppTheme, themeInfo, THEME_BOOT_SCRIPT, useAppTheme, useThemePreference, type AppTheme } from '@/lib/app-theme';
 import { scrollBehavior } from '@/lib/motion';
 
 function webview(saved: string | null, blocked = false, light = false) {
@@ -66,7 +66,7 @@ function webview(saved: string | null, blocked = false, light = false) {
 
 test('the pre-paint script and runtime agree on stored, legacy, absent and invalid preferences', () => {
   for (const [saved, expected] of [
-    ['midnight', 'midnight'], ['charcoal', 'charcoal'], ['vanilla', 'vanilla'],
+    ['midnight', 'midnight'], ['charcoal', 'charcoal'], ['vanilla', 'vanilla'], ['deep-night', 'deep-night'],
     ['light', 'vanilla'], ['dark', 'midnight'], [null, 'midnight'], ['unknown', 'midnight'],
   ] as const) {
     const page = webview(saved);
@@ -82,14 +82,15 @@ test('only the latest switch restores transitions, even when switching between p
   expect(page.current()).toEqual(['vanilla', false]);
   page.frame();
   applyAppTheme('midnight', true);
-  applyAppTheme('charcoal', true);
+  applyAppTheme('deep-night', true);
   page.frame();
   expect(page.changing()).toBe(true);
   page.frame();
   expect(page.changing()).toBe(false);
-  expect(page.current()).toEqual(['charcoal', true]);
-  expect(page.stored()).toBe('charcoal');
-  applyAppTheme('charcoal');
+  expect(page.current()).toEqual(['deep-night', true]);
+  expect(page.stored()).toBe('deep-night');
+  expect(themeInfo('deep-night').dark).toBe(true);
+  applyAppTheme('deep-night');
   expect(page.changing()).toBe(false);
 });
 
@@ -115,11 +116,13 @@ test('System follows appearance from first paint, while a pinned palette ignores
   expect(painted()).toBe('midnight');
   expect(page.current()).toEqual(['midnight', true]);
   expect(page.stored()).toBe('system');
-  // The effective palette is unchanged but both pickers must show Midnight.
+  // The effective palette is unchanged, but the selected option must update.
   act(() => { page.storage('meetily_theme', 'midnight'); });
   expect(selected()).toBe('midnight');
+  act(() => { page.storage('meetily_theme', 'deep-night'); });
+  expect(selected()).toBe('deep-night');
   act(() => { page.systemLight(true); });
-  expect(painted()).toBe('midnight');
+  expect(painted()).toBe('deep-night');
   act(() => { applyAppTheme('system', true); });
   expect(painted()).toBe('vanilla');
   expect(page.stored()).toBe('system');

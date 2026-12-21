@@ -122,6 +122,13 @@ const home: Messages['home'] = {
   finishing: '正在完成…',
   paused: '已暂停',
   recording: '录制中',
+  compactBarSettings: '浮动录制栏设置',
+  compactBarPin: '始终置顶',
+  compactBarOpacity: '录制栏不透明度',
+  compactBarOpacityValue: '{percent}%',
+  compactBarPinFailed: '无法更改置顶状态，请重试。',
+  compactBarPinUnavailable: '无法读取置顶状态。',
+  compactBarOpacityFailed: '无法保存不透明度，请重试。',
 
   // 实时音频电平表。
   microphone: '麦克风',

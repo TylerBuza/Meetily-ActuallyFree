@@ -359,7 +359,7 @@ export function DownloadProgressStep() {
             </span>
           )}
           {state.status === 'completed' && (
-            <div className="flex h-6 w-6 items-center justify-center rounded-full bg-af-success/10" role="img" aria-label="Downloaded">
+            <div className="flex h-6 w-6 items-center justify-center rounded-full bg-af-success/10" role="img" aria-label={t('onboarding.downloaded')}>
               <Check className="w-4 h-4 text-af-success" />
             </div>
           )}
@@ -427,7 +427,7 @@ export function DownloadProgressStep() {
           {renderDownloadCard(
             2,
             'onboarding.summaryEngine',
-            selectedSummaryModel || recommendedSummaryModel || 'Selecting recommended model...',
+            selectedSummaryModel || recommendedSummaryModel || t('onboarding.selectingRecommendedModel'),
             <Sparkles className="w-5 h-5 text-af-text-2" />,
             summaryState,
             getSummaryModelSizeLabel(selectedSummaryModel || recommendedSummaryModel),
@@ -441,7 +441,7 @@ export function DownloadProgressStep() {
         {parakeetDownloaded && !summaryModelDownloaded && (
           <p role="status" className="flex w-full max-w-lg items-center gap-3 rounded-lg bg-af-success/10 p-4 text-sm text-af-success">
             <Download className="h-4 w-4 shrink-0" />
-            You can continue while the summary model downloads.
+            {t('onboarding.continueWhileSummaryDownloads')}
           </p>
         )}
 

@@ -63,7 +63,10 @@ afterEach(() => act(() => root.unmount()));
 
 test('General offers themes while preferences load and preserves separate notification flags on read', async () => {
   await act(async () => { root = create(<PreferenceSettings />); });
-  expect(root.root.findAllByProps({ type: 'radio' })).toHaveLength(4);
+  const themes = root.root.findAllByProps({ type: 'radio' });
+  expect(themes.map(({ props }) => props.value)).toEqual(['midnight', 'vanilla', 'charcoal', 'deep-night', 'system']);
+  expect(themes.filter(({ props }) => props.checked).map(({ props }) => props.value)).toEqual(['midnight']);
+  expect(root.root.findAllByProps({ 'data-af-preview': 'deep-night' })).toHaveLength(1);
   expect(root.root.findAllByType(Switch)).toHaveLength(0);
   expect(root.root.findByType('strong').children).toEqual(['Jay (You)']);
   const nameChanged = mock(() => {});

@@ -10,8 +10,10 @@
 - Preserve microphone/system provenance and manual speaker edits through
   retranscription. Improve Windows recording prompts, interrupted transcript
   recovery, and the audio import destination.
-- Add partial Simplified Chinese interface coverage, based on GNyx0’s #79.
-  See [candidate notes](docs/RELEASE_V0226.md) for credits and limits.
+- Detect the device language during first-run setup, with a dropdown for
+  English, Japanese, Simplified Chinese, and Auto. Japanese covers setup and
+  recording consent; Simplified Chinese also covers parts of the main app,
+  based on GNyx0’s #79. See [candidate notes](docs/RELEASE_V0226.md).
 
 - macOS stability candidate (0.2.22, not yet published): fix idle tap startup,
   keep microphone recording during a system-tap stall, refresh Audio Capture

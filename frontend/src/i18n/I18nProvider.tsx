@@ -4,21 +4,23 @@
  * Interface-language provider.
  *
  * The initial render uses English so the hydrating client markup matches the
- * static export; the saved preference is applied in an effect immediately after
+ * static export; the saved preference or device locale is applied immediately after
  * mount. Rendering `html` content in the saved language during hydration would
  * otherwise produce a mismatch, because the exported HTML is built once in
  * English.
  */
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { MessageKey } from './messages/en'
 import {
-  DEFAULT_LOCALE,
+  AUTO_LOCALE, DEFAULT_LOCALE,
   LOCALE_STORAGE_KEY,
   applyDocumentLocale,
+  getDeviceLocale,
   getSavedLocale,
-  isLocale,
+  isLocalePreference,
   saveLocale,
   type Locale,
+  type LocalePreference,
 } from './locales'
 import { setCurrentLocale, translate } from './translate'
 import type { TranslateValues } from './types'
@@ -26,8 +28,10 @@ import type { TranslateValues } from './types'
 export interface I18nContextValue {
   /** Active interface language. */
   locale: Locale
+  preference: LocalePreference
+  deviceLocale: Locale | null
   /** Applies immediately. The picker offers a retry if this window cannot persist it. */
-  setLocale: (locale: Locale) => void
+  setLocale: (locale: LocalePreference) => void
   saveFailed: boolean
   t: (key: MessageKey, values?: TranslateValues) => string
 }
@@ -38,6 +42,8 @@ export interface I18nContextValue {
  */
 const fallbackValue: I18nContextValue = {
   locale: DEFAULT_LOCALE,
+  preference: AUTO_LOCALE,
+  deviceLocale: null,
   setLocale: () => undefined,
   saveFailed: false,
   t: (key, values) => translate(DEFAULT_LOCALE, key, values),
@@ -46,19 +52,26 @@ const fallbackValue: I18nContextValue = {
 const I18nContext = createContext<I18nContextValue>(fallbackValue)
 
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocaleState] = useState<Locale>(DEFAULT_LOCALE)
+  const [preference, setPreference] = useState<LocalePreference>(AUTO_LOCALE)
+  const [deviceLocale, setDeviceLocale] = useState<Locale | null>(null)
   const [saveFailed, setSaveFailed] = useState(false)
+  const currentPreference = useRef(preference)
+  const locale = preference === AUTO_LOCALE ? deviceLocale ?? DEFAULT_LOCALE : preference
 
-  const apply = useCallback((next: Locale, failed = false) => {
-    setLocaleState(next)
-    setSaveFailed(failed)
-    setCurrentLocale(next)
-    applyDocumentLocale(next)
+  const apply = useCallback((next: LocalePreference, failed?: boolean) => {
+    const detected = getDeviceLocale()
+    const effective = next === AUTO_LOCALE ? detected ?? DEFAULT_LOCALE : next
+    currentPreference.current = next
+    setPreference(next)
+    setDeviceLocale(detected)
+    if (failed !== undefined) setSaveFailed(failed)
+    setCurrentLocale(effective)
+    applyDocumentLocale(effective)
   }, [])
 
   const setLocale = useCallback(
-    (next: Locale) => {
-      if (isLocale(next)) apply(next, !saveLocale(next))
+    (next: LocalePreference) => {
+      if (isLocalePreference(next)) apply(next, !saveLocale(next))
     },
     [apply],
   )
@@ -79,21 +92,28 @@ export function I18nProvider({ children }: { children: ReactNode }) {
           return
         }
       }
-      apply(isLocale(value) ? value : DEFAULT_LOCALE)
+      apply(isLocalePreference(value) ? value : AUTO_LOCALE, false)
     }
+    const onLanguageChange = () => apply(currentPreference.current)
     window.addEventListener('storage', onStorage)
+    window.addEventListener('languagechange', onLanguageChange)
     apply(getSavedLocale())
-    return () => window.removeEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('languagechange', onLanguageChange)
+    }
   }, [apply])
 
   const value = useMemo<I18nContextValue>(
     () => ({
       locale,
+      preference,
+      deviceLocale,
       setLocale,
       saveFailed,
       t: (key, values) => translate(locale, key, values),
     }),
-    [locale, setLocale, saveFailed],
+    [locale, preference, deviceLocale, setLocale, saveFailed],
   )
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>

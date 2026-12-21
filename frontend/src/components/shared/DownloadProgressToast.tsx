@@ -283,6 +283,7 @@ export function useDownloadProgressToast() {
 // Keep the target fixed when several transfers report progress together.
 // Only the details expand; the title strip and the page stay in place.
 function BackgroundDownloads({ downloads }: { downloads: DownloadProgress[] }) {
+  const { t } = useI18n();
   const [state, setState] = useState<'closed' | 'preview' | 'open'>('closed');
   const open = state !== 'closed';
   const first = downloads[0];
@@ -313,15 +314,15 @@ function BackgroundDownloads({ downloads }: { downloads: DownloadProgress[] }) {
         <ArrowBigDownDash size={15} />
         {downloads.length === 1 ? (
           <>
-            {first.status === 'activating' ? 'Enabling model' : 'Downloading'}
+            {t(first.status === 'activating' ? 'shell.enablingModelLabel' : 'shell.downloadingModelLabel')}
             <span className="min-w-9 text-right">{Math.round(first.progress)}%</span>
           </>
-        ) : `${downloads.length} downloads`}
+        ) : t('shell.downloadCount', { count: downloads.length })}
       </button>
       <div
         id="background-downloads"
         role="region"
-        aria-label="Background downloads"
+        aria-label={t('shell.backgroundDownloads')}
         hidden={!open}
         className="af-appear absolute right-0 top-full max-h-[calc(100vh-3rem)] w-[22rem] divide-y divide-af-border overflow-y-auto overscroll-contain rounded-xl border border-af-border-strong bg-af-elevated shadow-lg"
       >

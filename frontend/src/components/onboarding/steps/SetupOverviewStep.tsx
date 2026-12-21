@@ -133,7 +133,7 @@ export function SetupOverviewStep() {
                             <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
-                                <button type="button" aria-label="Other summary providers" className="rounded-sm text-af-text-4 hover:text-af-text-2">
+                                <button type="button" aria-label={t('onboarding.setupOtherProviders')} className="rounded-sm text-af-text-4 hover:text-af-text-2">
                                     <Info className="w-4 h-4" />
                                 </button>
                                 </TooltipTrigger>
@@ -222,7 +222,7 @@ export function SetupOverviewStep() {
         )}
 
         <div className="w-full max-w-lg space-y-3 rounded-xl border border-af-border bg-af-panel p-4 text-af-text">
-          <h3 className="text-sm font-medium">Optional upgrades</h3>
+          <h3 className="text-sm font-medium">{t('onboarding.optionalUpgrades')}</h3>
           <label className="flex cursor-pointer items-start gap-3 text-sm">
             <Checkbox checked={installWhisper} onCheckedChange={checked => setInstallWhisper(checked === true)} className="mt-0.5" />
             <span>{t('onboarding.whisperOption')}{' '}<span className="rounded-full bg-af-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-af-accent">{t('onboarding.recommended')}</span> <span className="text-af-text-3">{jobs.whisper.status === 'ready' ? t('onboarding.installedEnableIt') : '· ~547 MB'}</span>

@@ -2,7 +2,7 @@
 //!
 //! While a meeting is being recorded the full window is mostly in the way â€” the
 //! user is working in other apps. Compact mode hides it and shows a small
-//! frameless, always-on-top bar with just the timer, input meters and the
+//! frameless, optionally pinned bar with the timer, input meters and the
 //! pause/stop controls, so recording stays visible and controllable without
 //! occupying the screen.
 //!
@@ -11,6 +11,8 @@
 //! its own state and layout untouched, so expanding again is instant and
 //! nothing has to be re-mounted or re-fetched.
 
+use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
@@ -21,11 +23,12 @@ use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 const MINIBAR_LABEL: &str = "minibar";
 const MINIBAR_WIDTH: f64 = 680.0;
-// Matches the bar's rendered height. The window is clipped to this rounded
-// rectangle so Windows does not draw a square frame around it.
+// The WebView paints its border slightly inside this rounded window.
 const MINIBAR_HEIGHT: f64 = 72.0;
+#[cfg(target_os = "windows")]
 const MINIBAR_RADIUS: f64 = 24.0;
 const IPC_CLOSE_DELAY: Duration = Duration::from_millis(500);
+const PIN_PREFERENCE: &str = "compact_bar_pin";
 
 // Serialize window lifecycle changes so a queued minimize request cannot race a
 // recording stop and recreate the bar after native shutdown hid it.
@@ -33,11 +36,94 @@ static MINIBAR_LIFECYCLE: Mutex<()> = Mutex::new(());
 static MAIN_HIDDEN_BY_MINIBAR: AtomicBool = AtomicBool::new(false);
 static MINIBAR_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+fn read_pin(path: &Path) -> bool {
+    // Only the exact value staged by this app opts out of the default.
+    let mut value = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(6).read_to_end(&mut value))
+        .is_err()
+        || value != b"false"
+}
+
+fn stage_pin(folder: &Path, pinned: bool) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+    staged.write_all(if pinned { b"true" } else { b"false" })?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+fn current_pin<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<bool> {
+    // Drain the runtime window queue before checking the actual Win32 flag.
+    let reported = window.is_always_on_top()?;
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST,
+        };
+        let hwnd = window.hwnd()?.0;
+        let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let _ = reported;
+        return Ok(topmost & WS_EX_TOPMOST as isize != 0);
+    }
+    #[cfg(not(target_os = "windows"))]
+    Ok(reported)
+}
+
+/// Only the issuing compact window can change its pin. Never resolve a new
+/// window by label here: a command may be in flight when its window closes.
+#[tauri::command]
+pub async fn compact_bar_pin<R: Runtime>(
+    window: tauri::WebviewWindow<R>,
+    pinned: Option<bool>,
+) -> Result<bool, String> {
+    if window.label() != MINIBAR_LABEL {
+        return Err("Only the compact recorder can change its pin".into());
+    }
+    let generation = MINIBAR_GENERATION.load(Ordering::SeqCst);
+    // Prepare and flush the write before taking the lifecycle lock. Only
+    // the atomic replacement needs to be ordered with window recreation.
+    let save = pinned
+        .map(|pinned| {
+            let folder = crate::paths::install_data_root();
+            let staged = stage_pin(&folder, pinned)?;
+            Ok::<_, std::io::Error>((pinned, staged, folder.join(PIN_PREFERENCE)))
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let _lifecycle = MINIBAR_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if generation != MINIBAR_GENERATION.load(Ordering::SeqCst)
+        || !window.is_visible().unwrap_or(false)
+    {
+        return Err("Compact recorder is closed".into());
+    }
+    let previous = current_pin(&window).map_err(|e| e.to_string())?;
+    let Some((pinned, staged, path)) = save else {
+        return Ok(previous);
+    };
+    window
+        .set_always_on_top(pinned)
+        .map_err(|e| e.to_string())?;
+    // Save only a confirmed change. On a failed write, restore the previous
+    // window flag and let the UI reread it, even if restoration also fails.
+    let result = (|| {
+        if current_pin(&window).map_err(|e| e.to_string())? != pinned {
+            return Err("Could not change window stacking".into());
+        }
+        staged.persist(path).map(|_| ()).map_err(|e| e.to_string())
+    })();
+    if let Err(error) = result {
+        let _ = window.set_always_on_top(previous);
+        return Err(error);
+    }
+    Ok(pinned)
+}
+
 /// Drop the square window frame and clip the HWND to the bar's rounded rect.
 fn fit_minibar_shape<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER, WS_CAPTION,
@@ -48,14 +134,24 @@ fn fit_minibar_shape<R: Runtime>(window: &tauri::WebviewWindow<R>) {
             return;
         };
         let hwnd = handle.0;
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let width = (MINIBAR_WIDTH * scale).round() as i32;
-        let height = (MINIBAR_HEIGHT * scale).round() as i32;
-        let radius = (MINIBAR_RADIUS * scale).round() as i32;
 
+        // Register before measuring: the physical clip is tied to the new
+        // client size when the bar moves to a monitor with a different DPI.
+        let handle = hwnd as usize;
+        window.on_window_event(move |event| {
+            if let tauri::WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                new_inner_size,
+                ..
+            } = event
+            {
+                set_minibar_region(handle as _, *new_inner_size, *scale_factor);
+            }
+        });
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let cleaned = style & !(WS_CAPTION as isize | WS_THICKFRAME as isize | WS_BORDER as isize);
+            let cleaned =
+                style & !(WS_CAPTION as isize | WS_THICKFRAME as isize | WS_BORDER as isize);
             SetWindowLongPtrW(hwnd, GWL_STYLE, cleaned);
             SetWindowPos(
                 hwnd,
@@ -66,17 +162,43 @@ fn fit_minibar_shape<R: Runtime>(window: &tauri::WebviewWindow<R>) {
                 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            // Right and bottom edges are exclusive.
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-            if !region.is_null() {
-                SetWindowRgn(hwnd, region, 1);
-            }
+        }
+        if let Ok(size) = window.inner_size() {
+            set_minibar_region(hwnd, size, window.scale_factor().unwrap_or(1.0));
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = window;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_minibar_region(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    size: tauri::PhysicalSize<u32>,
+    scale: f64,
+) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+
+    let diameter = (2.0 * MINIBAR_RADIUS * scale).round() as i32;
+    unsafe {
+        // Keep the extra trailing pixel for GDI's exclusive right/bottom
+        // edges, but start from the actual client size instead of rounding
+        // the nominal logical size a second time.
+        let region = CreateRoundRectRgn(
+            0,
+            0,
+            size.width as i32 + 1,
+            size.height as i32 + 1,
+            diameter,
+            diameter,
+        );
+        if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+            // Windows owns the region only after a successful SetWindowRgn.
+            DeleteObject(region);
+        }
     }
 }
 
@@ -223,7 +345,9 @@ pub async fn enter_compact_mode<R: Runtime>(
                 .resizable(false)
                 .decorations(false) // frameless: the bar draws its own chrome
                 .transparent(true) // lets the rounded corners read as rounded
-                .always_on_top(true) // the point of compact mode
+                .always_on_top(read_pin(
+                    &crate::paths::install_data_root().join(PIN_PREFERENCE),
+                ))
                 .skip_taskbar(true) // it's an overlay, not a second app entry
                 .shadow(false)
                 .visible(false) // reveal only after main is hidden
@@ -311,4 +435,31 @@ pub async fn stop_recording_from_minibar<R: Runtime>(app: AppHandle<R>) -> Resul
     schedule_close_after_ipc(app);
 
     Ok(outcome? == crate::audio::recording_commands::StopOutcome::Completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_pin_defaults_on_and_only_reads_a_committed_preference() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(PIN_PREFERENCE);
+        assert!(read_pin(&path));
+        std::fs::write(&path, "false-invalid").unwrap();
+        assert!(read_pin(&path));
+
+        let staged = stage_pin(folder.path(), false).unwrap();
+        assert!(read_pin(&path));
+        staged.persist(&path).unwrap();
+        assert!(!read_pin(&path));
+
+        drop(stage_pin(folder.path(), true).unwrap());
+        assert!(!read_pin(&path));
+        stage_pin(folder.path(), true)
+            .unwrap()
+            .persist(&path)
+            .unwrap();
+        assert!(read_pin(&path));
+    }
 }

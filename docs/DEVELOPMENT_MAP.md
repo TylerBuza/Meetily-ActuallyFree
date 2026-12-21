@@ -252,8 +252,9 @@ Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
 See [Whisper transcription language](WHISPER_LANGUAGE.md) for the shared Whisper
 preference, recording lock and startup synchronization.
-See [Interface language](I18N.md) for the independent English and Simplified
-Chinese display preference, owner in each window and live-switch tests.
+See [Interface language](I18N.md) for automatic device-language detection,
+English, Simplified Chinese, Japanese setup and live-switch tests. The
+display preference is independent of transcription and summary languages.
 
 ### Switching a resident transcription model
 
@@ -552,14 +553,42 @@ Frontend paths here are relative to `frontend/src/`.
   workspace can hold a 480px transcript and a 340px panel. Its compact overlay
   makes the covered transcript inert and returns focus to the toggle on Escape.
 - **Appearance.** `lib/app-theme.ts` reads `meetily_theme` before paint.
-  `useThemePreference` exposes the selected option to General and command
-  search. `useAppTheme` gives BlockNote and notifications the resolved
-  palette. Midnight is the default; Vanilla and Charcoal remain explicit
-  choices. System follows the OS (Vanilla in light mode, Midnight in dark)
-  and passes `null` to the native window theme. One storage listener per
-  window syncs the minibar and main window. `app/globals.css` owns color
-  channels, focus, atomic theme changes and reduced motion. Use
+  General and command search share the English/Simplified Chinese option
+  labels through `useThemePreference`. `useAppTheme` gives BlockNote and
+  notifications the resolved palette. Midnight remains the default; Vanilla,
+  Charcoal, and Deep Night are explicit choices. Deep Night uses the cool
+  near-black surfaces from Windows v0.2.25 (`47a8494e`) with updated contrast.
+  System follows the OS (Vanilla in light mode, Midnight in dark) and passes
+  `null` to the native window theme. One storage listener per window syncs the
+  minibar and main window. `app/globals.css` owns both the live and preview
+  palette colors, focus, atomic theme changes and reduced motion. Use
   `lib/motion.ts` for imperative scrolling.
+- **Compact recorder frame.** Native `minibar.rs` creates a transparent
+  680×72 logical-pixel window and sets a rounded Win32 region using the
+  physical client dimensions after stripping the window frame. It refits
+  with the size and scale from Windows DPI-change events. `app/minibar/page.tsx`
+  draws the entire recording or paused border 3 CSS pixels inside that clip
+  to leave room for CSS and Win32 edges rounding to different physical pixels.
+  Drag remains on the bar surface; recording commands, polling and native
+  window ownership are as described in [capture startup](CAPTURE_STARTUP.md).
+- **Compact recorder settings.** The gear replaces the visible audio lanes
+  inside the existing frame. Stop, Pause/Resume, Expand and the timer stay
+  available; hidden meters remain mounted. Escape closes settings and returns
+  focus to the gear. **Bar opacity** stores 70–100% in 5% steps (default 100%)
+  under `meetily_compact_bar_opacity` in the WebView's local storage.
+  `app/globals.css` applies it once to `.af-minibar-frame`, so the solid theme
+  fill, outline, status, controls and keyboard focus composite together over
+  the desktop. At lower opacity, the small Recording and Paused labels blend
+  toward the theme's main text color for contrast within the same layer. The
+  page remains transparent. The knob and controls do not start a window drag.
+  English and Simplified Chinese use the same controls and preference keys.
+  `minibar.rs` owns **Always on top**. New windows take the locally stored
+  flag before showing (default on). `compact_bar_pin` is scoped to the issuing
+  compact WebView and checks the lifecycle generation. It confirms the native
+  change before atomically replacing `compact_bar_pin` in the install-local
+  data directory. A failed save restores the previous flag; the frontend
+  rereads the actual value and shows the failure. Other recording operations
+  do not read these settings.
 - **Settings.** General keeps appearance and the local display name available
   during native reads. `ConfigContext.loadPreferences()` caches notification
   settings and `recordingsLocation` separately; a retry skips successful
@@ -606,6 +635,44 @@ remain visible in the narrow card. Stress checks
 include 265 paged transcript lines and 1,000 meetings. These checks do not
 exercise physical capture, model inference, native window decoration or
 installed WebView performance.
+
+For appearance and the compact frame, run `tests/hooks/{app-theme,minibar-state}.test.tsx`,
+`tests/settings/preferences.test.tsx` and `tests/i18n/{minibar,provider,messages}.test.*`
+as separate Bun processes. The production-export Chrome fixture checks the
+localized picker/search, persisted selection before paint, dark BlockNote,
+and a sibling context changing the compact palette while paused. It checks
+recording and paused states at 100%, 125%, 150% and 175% device scale, including
+contrast, keyboard focus, and drag IPC. The separate Windows WebView2 fixture
+loads the export with simulated recording state and uses the production HWND
+shape code. A synthetic 125% → 150% → 125% DPI message sequence verifies both
+the client and region resize. Desktop Window Manager captures show that
+occluding two physical pixels removes the baseline bottom border at 125%.
+The inset bottom border and all four rounded corners passed pixel checks
+while recording and paused at 100%, 125%, 150% and 175% WebView raster scale.
+The unoccluded baseline kept its bottom border on this setup. These fixtures do
+not install the app, move it between actual mixed-DPI monitors, or exercise
+capture or audio hardware.
+
+For the compact settings, the Bun minibar tests cover localized controls,
+remembered opacity, rejected storage, a pending pin and a failed save.
+Chrome checks focus return, pointer and keyboard slider input, drag IPC and
+mocked Stop/Pause.
+The isolated native fixture verifies that a normal window covers the unpinned
+bar, the pinned bar stays above it, and a recreated window uses the saved
+setting and rejects stale requests. It also exercises rollback after a
+failed preference replacement. The whole-bar opacity check compares matched
+production exports on bright, dark and striped synthetic desktops. At 70%
+and 125%/150% Chrome scale across the four palettes, sampled contrast was at
+least 4.76:1 for Recording/Paused text, 4.99:1 for the timer, 3.28:1 for the
+Stop square, and 3.37:1 for the Stop keyboard focus outline. These are
+composited pixel samples against the adjacent bar or button surface; contrast
+still varies with the desktop behind the bar. In 29 matched Deep Night
+WebView2/DWM pairs at 100%, 125%, 150% and 175% raster scale, every sampled
+bottom-outline column and all four rounded corners were present, including
+with two physical pixels of clipping at 125%.
+The native unit test covers the default, malformed values and replacement of
+the pin file. Linux window managers may interpret the stacking request as a
+hint; compositor behavior outside Windows is not qualified here.
 
 ### Local meeting access over MCP
 

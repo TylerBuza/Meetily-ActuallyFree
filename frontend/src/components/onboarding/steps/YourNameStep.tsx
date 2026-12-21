@@ -74,7 +74,7 @@ export function YourNameStep() {
           onClick={saveAndNext}
           className="mt-6 h-11 w-full"
         >
-          Continue
+          {t('onboarding.continue')}
         </Button>
       </div>
     </OnboardingContainer>

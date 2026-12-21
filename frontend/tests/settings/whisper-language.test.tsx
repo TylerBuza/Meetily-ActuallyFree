@@ -255,7 +255,7 @@ test('General changes the interface during a recording without unlocking or sync
     expect(nameInput()).toBe(name);
     expect(name.props.value).toBe('林 {name} $&');
     const theme = root.root.findByProps({ role: 'radiogroup', 'aria-label': lang === 'zh-CN' ? '主题' : 'Theme' });
-    expect(theme.findAllByType('input').map(node => node.props.checked)).toEqual([false, true, false, false]);
+    expect(theme.findAllByType('input').filter(node => node.props.checked).map(node => node.props.value)).toEqual(['vanilla']);
   }
   expect(commands).toEqual(initialCommands);
   expect(save.mock.calls).toEqual([[LOCALE_STORAGE_KEY, 'zh-CN'], [LOCALE_STORAGE_KEY, 'en']]);

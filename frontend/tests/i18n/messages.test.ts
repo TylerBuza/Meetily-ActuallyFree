@@ -4,7 +4,7 @@
  * fall back to English in a packaged build.
  */
 import { expect, test } from 'bun:test'
-import { LOCALES, DEFAULT_LOCALE } from '../../src/i18n/locales'
+import { LOCALES, DEFAULT_LOCALE, detectLocale } from '../../src/i18n/locales'
 import type { MessageKey } from '../../src/i18n/messages/en'
 import { MESSAGES, interpolate, translate } from '../../src/i18n/translate'
 
@@ -14,11 +14,36 @@ const zhKeys = Object.keys(MESSAGES['zh-CN']).sort()
 const placeholders = (text: string): string[] =>
   [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort()
 
-test('the locale registry offers English and Simplified Chinese with English as default', () => {
-  expect(LOCALES.map((locale) => locale.id)).toEqual(['en', 'zh-CN'])
+test('the locale registry offers English, Simplified Chinese and Japanese with English as the fallback', () => {
+  expect(LOCALES.map((locale) => locale.id)).toEqual(['en', 'zh-CN', 'ja'])
   expect(DEFAULT_LOCALE).toBe('en')
 })
 
+test('device matching follows preference order and respects Chinese script before region', () => {
+  expect(detectLocale(['fr-FR', 'not_a_tag', 'JA-jp', 'en-GB'])).toBe('ja')
+  expect(detectLocale(['es-419', 'en-GB', 'ja-JP'])).toBe('en')
+  for (const tag of ['zh', 'zh-CN', 'zh-SG', 'zh-Hans', 'zh-Hans-TW', 'zh-Hans-HK', 'zh-CN-u-nu-hanidec']) {
+    expect(detectLocale([tag])).toBe('zh-CN')
+  }
+  for (const tag of ['zh-TW', 'zh-HK', 'zh-MO', 'zh-Hant', 'zh-Hant-CN', 'yue-HK', 'fr-FR']) {
+    expect(detectLocale([tag])).toBeNull()
+    expect(detectLocale([tag, 'ja'])).toBe('ja')
+  }
+  expect(detectLocale([])).toBeNull()
+})
+
+test('Japanese covers the entire setup namespace and falls back to English elsewhere', () => {
+  expect(Object.keys(MESSAGES.ja).filter(key => key.startsWith('onboarding.')).sort())
+    .toEqual(enKeys.filter(key => key.startsWith('onboarding.')))
+  for (const [key, text] of Object.entries(MESSAGES.ja)) {
+    expect(text.trim()).not.toBe('')
+    if (key.startsWith('onboarding.')) expect(text).toMatch(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u)
+    expect(placeholders(text)).toEqual(placeholders(MESSAGES.en[key]))
+  }
+  expect(translate('ja', 'recording.noticeNoConsent')).toContain('同意')
+  expect(translate('ja', 'settings.uiLanguageTitle')).toBe('表示言語')
+  expect(translate('ja', 'autoExport.title')).toBe(MESSAGES.en['autoExport.title'])
+})
 test('both locales are populated', () => {
   expect(enKeys.length).toBeGreaterThan(100)
   expect(zhKeys.length).toBe(enKeys.length)

@@ -118,9 +118,9 @@ export function WelcomeStep() {
             disabled={saving || checkUpdates === null}
             className="h-11 w-full"
           >
-            {saving ? 'Saving…' : 'Get Started'}
+            {saving ? t('common.saving') : t('onboarding.welcomeGetStarted')}
           </Button>
-          <p className="text-xs text-center text-af-text-3">Takes less than 3 minutes</p>
+          <p className="text-xs text-center text-af-text-3">{t('onboarding.welcomeTimeEstimate')}</p>
         </div>
       </div>
     </OnboardingContainer>

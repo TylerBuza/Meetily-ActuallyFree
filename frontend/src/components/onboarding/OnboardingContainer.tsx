@@ -54,7 +54,7 @@ export function OnboardingContainer({
         className,
       )}>
         <div className="mb-3 flex shrink-0 justify-center">
-          <UiLanguagePicker compact />
+          <UiLanguagePicker compact dropdown />
         </div>
         {/* Progress Indicator with Navigation - Fixed */}
         {step && !hideProgress && (

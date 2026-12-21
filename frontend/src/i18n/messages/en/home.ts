@@ -122,6 +122,13 @@ const home = {
   finishing: 'Finishing…',
   paused: 'Paused',
   recording: 'Recording',
+  compactBarSettings: 'Compact recorder settings',
+  compactBarPin: 'Always on top',
+  compactBarOpacity: 'Bar opacity',
+  compactBarOpacityValue: '{percent}%',
+  compactBarPinFailed: 'Could not change pin. Try again.',
+  compactBarPinUnavailable: 'Could not read pin status.',
+  compactBarOpacityFailed: 'Could not save opacity. Try again.',
 
   // Live audio level meter.
   microphone: 'Microphone',

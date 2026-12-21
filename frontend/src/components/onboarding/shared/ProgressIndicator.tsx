@@ -9,36 +9,36 @@ interface ProgressIndicatorProps {
 }
 
 const steps = [
-  { label: 'Welcome', icon: Lock },
-  { label: 'Setup overview', icon: BrainCircuit },
-  { label: 'Downloads', icon: Download },
-  { label: 'Your name', icon: User },
-  { label: 'Audio test', icon: Mic },
-];
+  { label: 'onboarding.stepWelcome', icon: Lock },
+  { label: 'onboarding.stepOverview', icon: BrainCircuit },
+  { label: 'onboarding.stepDownloads', icon: Download },
+  { label: 'onboarding.stepName', icon: User },
+  { label: 'onboarding.stepAudio', icon: Mic },
+] as const;
 
 export function ProgressIndicator({ current, total, onStepClick }: ProgressIndicatorProps) {
   const { t } = useI18n();
   const visibleSteps = Array.from({ length: total }, (_, i) => i + 1);
 
   return (
-    <div role="group" aria-label="Setup steps">
+    <div role="group" aria-label={t('onboarding.setupSteps')}>
       <div className="flex items-center justify-center gap-2">
         {visibleSteps.map((step, index) => {
           const isActive = step === current;
           const isCompleted = step < current;
           const isClickable = isCompleted && onStepClick;
           const StepIcon = steps[index]?.icon ?? Check;
-          const name = steps[index]?.label ?? `Step ${step}`;
+          const label = t('onboarding.progressStep', { number: step, total });
 
           return (
             <React.Fragment key={step}>
               {/* Step Circle */}
               <button
-                aria-label={t('onboarding.progressStep', { number: step, total })}
+                aria-label={label}
                 aria-current={isActive ? 'step' : undefined}
                 onClick={() => isClickable && onStepClick(step)}
                 disabled={!isClickable}
-                title={name}
+                 title={steps[index] ? t(steps[index].label) : label}
                 className={`flex h-8 w-8 items-center justify-center rounded-full ${
                   isCompleted
                     ? 'bg-af-success/10 text-af-success'

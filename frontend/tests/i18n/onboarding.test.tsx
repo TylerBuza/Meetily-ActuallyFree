@@ -1,7 +1,7 @@
 import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
-import { I18nProvider, LOCALE_STORAGE_KEY, type Locale } from '../../src/i18n'
+import { I18nProvider, LOCALE_STORAGE_KEY, type LocalePreference } from '../../src/i18n'
 import { installWindow } from './window'
 
 const goNext = mock(() => {})
@@ -55,7 +55,8 @@ mock.module('@/contexts/OptionalModelDownloadsContext', () => ({
 const Wrap = ({ children }: { children: React.ReactNode }) => <>{children}</>
 const Select = ({ children }: { children: React.ReactNode }) => <div>{children}</div>
 mock.module('@/components/ui/select', () => ({
-  Select, SelectTrigger: Wrap, SelectValue: () => null, SelectItem: Wrap, SelectContent: Wrap,
+  Select, SelectTrigger: (props: React.ComponentProps<'button'>) => <button {...props} role="combobox" />,
+  SelectValue: Wrap, SelectItem: (props: React.ComponentProps<'div'>) => <div {...props} role="option" />, SelectContent: Wrap,
 }))
 mock.module('@/components/ui/tooltip', () => ({
   Tooltip: Wrap, TooltipContent: Wrap, TooltipProvider: Wrap, TooltipTrigger: Wrap,
@@ -66,7 +67,8 @@ const { OnboardingFlow } = await import('../../src/components/onboarding/Onboard
 let view: ReturnType<typeof installWindow>
 let root: ReactTestRenderer
 const text = () => JSON.stringify(root.toJSON())
-const choose = (lang: Locale) => act(() => root.root.findByProps({ role: 'radio', lang }).props.onClick())
+const picker = () => root.root.findAllByType(Select)[0]
+const choose = (lang: LocalePreference) => act(() => picker().props.onValueChange(lang))
 const button = (label: string) => root.root.findAllByType('button').find(node => node.children.includes(label))!
 async function mount(number: number) {
   step = number
@@ -84,9 +86,16 @@ afterEach(async () => {
   expect(listeners.size).toBe(0)
 })
 
-test('a first launch offers Chinese before the update choice and keeps the chosen boolean', async () => {
+test('a first launch offers all four language choices and switching preserves the update choice', async () => {
   await mount(1)
   expect(text()).toContain('Welcome to Meetily')
+  expect(text()).toContain('Detected automatically')
+  expect(picker().props.value).toBe('auto')
+  expect(root.root.findAllByProps({ role: 'option' }).map(option => option.props.value))
+    .toEqual(['en', 'zh-CN', 'ja', 'auto'])
+  for (const label of ['English', '简体中文', '日本語', 'Auto (system language)']) expect(text()).toContain(label)
+  expect(button('Get Started').props.disabled).toBe(true)
+  expect(view.storage.setItem).not.toHaveBeenCalled()
   expect(text()).toContain('Cloud providers are optional.')
   expect(text()).toContain('Even with local models, assistants can send approved content to other services.')
   choose('zh-CN')
@@ -94,8 +103,18 @@ test('a first launch offers Chinese before the update choice and keeps the chose
   expect(text()).toContain('云服务商')
   expect(text()).toContain('你授权的助手客户端')
   expect(text()).toContain('不会发送任何分析或使用数据')
-  expect(button('开始使用')).toBeUndefined()
+  expect(button('开始使用').props.disabled).toBe(true)
+  expect(text()).toContain('用时不到 3 分钟')
   act(() => button('否，我自己检查').props.onClick())
+  choose('ja')
+  expect(text()).toContain('Meetily へようこそ')
+  expect(text()).toContain('アクセスを許可された内容を外部サービス')
+  expect(text()).toContain('分析データや利用状況は送信されません')
+  expect(text()).toContain('所要時間は 3 分未満です')
+  expect(button('いいえ、手動で確認する').props['aria-pressed']).toBe(true)
+  expect(button('はじめる').props.disabled).toBe(false)
+  choose('auto')
+  expect(text()).toContain('Detected automatically')
   choose('en')
   expect(button("No, I'll check manually").props['aria-pressed']).toBe(true)
   expect(goNext).not.toHaveBeenCalled()
@@ -103,6 +122,24 @@ test('a first launch offers Chinese before the update choice and keeps the chose
   await act(async () => button('Get Started').props.onClick())
   expect(invoke.mock.calls).toEqual([['set_check_updates_on_launch', { enabled: false }]])
   expect(goNext).toHaveBeenCalledTimes(1)
+})
+
+test('on a Japanese device the dropdown identifies Auto and can override and restore it without leaving Welcome', async () => {
+  view.changeDevice(['zh-Hant-TW', 'ja-JP', 'en-US'])
+  await mount(1)
+  expect(text()).toContain('Meetily へようこそ')
+  expect(text()).toContain('自動検出')
+  expect(picker().props.value).toBe('auto')
+  expect(view.values.has(LOCALE_STORAGE_KEY)).toBe(false)
+  choose('en')
+  expect(text()).toContain('Selected manually')
+  expect(view.values.get(LOCALE_STORAGE_KEY)).toBe('en')
+  choose('auto')
+  expect(text()).toContain('Meetily へようこそ')
+  expect(view.values.get(LOCALE_STORAGE_KEY)).toBe('auto')
+  expect(button('はじめる').props.disabled).toBe(true)
+  expect(goNext).not.toHaveBeenCalled()
+  expect(invoke).not.toHaveBeenCalled()
 })
 
 test('setup retains optional model choices and the full driver warning across a live change', async () => {
@@ -113,10 +150,16 @@ test('setup retains optional model choices and the full driver warning across a 
   expect(text()).toContain('第 2 步：下载摘要引擎')
   expect(text()).toContain('无法验证 CUDA 支持')
   expect(text()).toContain('在重新运行安装程序前，当前后端将保持选中。')
+  expect(text()).toContain('可选升级')
+  choose('ja')
+  expect(text()).toContain('初期設定の概要')
+  expect(text()).toContain('追加機能（任意）')
+  expect(text()).toContain('CUDA に対応しているか確認できませんでした')
+  expect(text()).toContain('現在の方式が使われます')
   expect(root.root.findAllByType('input').map(node => node.props.checked)).toEqual([false, true])
   expect(invoke.mock.calls).toEqual([['get_local_stack_status'], ['get_cuda_reconfiguration_status']])
   expect(startDownload).not.toHaveBeenCalled()
-  act(() => button('开始吧').props.onClick())
+  act(() => button('次へ進む').props.onClick())
   expect(startDownload.mock.calls).toEqual([['nemotron']])
   expect(goNext).toHaveBeenCalledTimes(1)
 })
@@ -133,10 +176,14 @@ test('changing the retry headings leaves download requests, listeners and retry 
   expect(text()).toContain('第 2 步：摘要引擎')
   expect(text()).toContain('fixture A')
   expect(text()).toContain('fixture B')
+  choose('ja')
+  expect(text()).toContain('準備中')
+  expect(text()).toContain('文字起こしエンジン')
+  expect(text()).toContain('ダウンロードエラー')
   expect(listen).toHaveBeenCalledTimes(4)
   expect(startBackgroundDownloads.mock.calls).toEqual([[{ includeParakeet: true, includeSummary: false }]])
   expect(invoke).not.toHaveBeenCalled()
-  await act(async () => button('重试').props.onClick())
+  await act(async () => button('再試行').props.onClick())
   choose('en')
   await act(async () => button('Try Again').props.onClick())
   expect(invoke.mock.calls).toEqual([
@@ -154,18 +201,20 @@ test('language changes and composing Enter preserve the exact display-name draft
   expect(input().placeholder).toBe('你的名字')
   act(() => input().onChange({ target: { value: name } }))
   act(() => input().onKeyDown({ key: 'Enter', nativeEvent: { isComposing: true } }))
-  choose('en')
+  choose('ja')
+  expect(input().placeholder).toBe('お名前')
+  expect(text()).toContain('（自分）')
   expect(input().value).toBe(name)
   expect(goNext).not.toHaveBeenCalled()
   expect(view.values.has('meetily_user_name')).toBe(false)
-  act(() => button('Continue').props.onClick())
+  act(() => button('続ける').props.onClick())
   expect(view.values.get('meetily_user_name')).toBe(name)
   expect(goNext).toHaveBeenCalledTimes(1)
 })
 
 test('live switching keeps the selected microphone, audio levels and monitor subscription', async () => {
   await mount(5)
-  const mic = () => root.root.findAllByType(Select)[0].props
+  const mic = () => root.root.findAllByType(Select)[1].props
   await act(async () => mic().onValueChange('Mic B {device}'))
   act(() => listeners.get('audio-levels')!({ payload: { levels: [{ device_type: 'input', rms_level: 0.1 }] } }))
   expect(invoke.mock.calls.at(-1)).toEqual(['start_audio_level_monitoring', { deviceNames: ['Mic B {device}', '播放设备'] }])
@@ -174,6 +223,10 @@ test('live switching keeps the selected microphone, audio levels and monitor sub
   expect(text()).toContain('正在监听 · Mic B {device}')
   expect(text()).toContain('已听到你的声音')
   expect(mic().value).toBe('Mic B {device}')
+  choose('ja')
+  expect(text()).toContain('音声を確認中 · Mic B {device}')
+  expect(text()).toContain('声を検出しました')
+  expect(button('続ける')).toBeDefined()
   choose('en')
   expect(text()).toContain('Listening · Mic B {device}')
   expect(invoke).toHaveBeenCalledTimes(before)
@@ -191,6 +244,9 @@ test('macOS missing audio warning updates without another permission request', a
   choose('zh-CN')
   expect(text()).toContain('未检测到系统音频')
   expect(text()).toContain('请授予音频采集权限')
+  choose('ja')
+  expect(text()).toContain('システム音声を検出できませんでした')
+  expect(text()).toContain('オーディオ収録を許可して')
   expect(verified).toHaveBeenCalledWith('verified', 'false')
   expect(verified).toHaveBeenCalledTimes(1)
   expect(invoke).toHaveBeenCalledTimes(before)
