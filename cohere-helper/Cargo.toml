@@ -1,0 +1,21 @@
+[package]
+name = "cohere-helper"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+sha2 = "0.10"
+transcribe-cpp = { version = "=0.6.0", default-features = false }
+
+[features]
+default = []
+metal = ["transcribe-cpp/metal"]
+cuda = ["transcribe-cpp/cuda"]
+vulkan = ["transcribe-cpp/vulkan"]
+
+[dev-dependencies]
+tempfile = "3"

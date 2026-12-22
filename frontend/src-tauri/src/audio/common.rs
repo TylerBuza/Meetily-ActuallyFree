@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use log::{debug, info};
 use once_cell::sync::Lazy;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -12,6 +12,30 @@ use uuid::Uuid;
 
 static ENGINE_LIFECYCLE_LOCK: Lazy<Arc<AsyncMutex<()>>> =
     Lazy::new(|| Arc::new(AsyncMutex::new(())));
+
+/// App-owned cancellation shared with the batch worker and helper process.
+#[derive(Clone, Default)]
+pub(crate) struct BatchCancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl BatchCancelToken {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+}
 
 // A queued meeting can start while the previous meeting is being summarized.
 // Take this before the engine lock. Live Start takes only the engine lock and
@@ -163,6 +187,16 @@ pub(super) async fn unload_both_stt_engines() {
             if e.is_model_loaded().await {
                 e.unload_model().await;
                 info!("Unloaded Whisper model");
+            }
+        }
+    }
+    {
+        let engine = crate::cohere_engine::COHERE_ENGINE.clone();
+        if engine.is_loaded() {
+            match tokio::task::spawn_blocking(move || engine.unload_blocking()).await {
+                Ok(Ok(())) => info!("Unloaded Cohere model"),
+                Ok(Err(error)) => log::error!("Could not unload Cohere model: {error}"),
+                Err(error) => log::error!("Cohere unload task failed: {error}"),
             }
         }
     }

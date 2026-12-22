@@ -199,6 +199,25 @@ function Build-Variant([string]$Name, [string]$TargetDir, [string[]]$Features) {
   return $binary
 }
 
+function Build-CohereHelper([string]$Name, [string]$TargetDir, [string[]]$Features) {
+  Write-Host ""
+  Write-Host "=== Building Cohere helper $Name variant ==="
+  $env:CARGO_TARGET_DIR = $TargetDir
+  Push-Location $repo
+  try {
+    $featureList = $Features -join ","
+    if ($featureList) {
+      & cargo build --release -p cohere-helper --no-default-features --features $featureList
+    } else {
+      & cargo build --release -p cohere-helper --no-default-features
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Cohere helper $Name build failed" }
+  } finally { Pop-Location }
+  $binary = Join-Path $TargetDir "release\cohere-helper.exe"
+  if (-not (Test-Path $binary)) { throw "Cohere helper binary missing: $binary" }
+  return $binary
+}
+
 $cpuBinary = Build-Variant "CPU" $cpuTarget @()
 
 $env:VULKAN_SDK = $VulkanSdk
@@ -221,7 +240,11 @@ $env:CMAKE_CUDA_ARCHITECTURES = "75;80;86;89;90;100;120"
 $env:NVCC_APPEND_FLAGS = "-std=c++17 -Xcompiler=/Zc:preprocessor -DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING"
 $cudaBinary = Build-Variant "CUDA" $cudaTarget @("cuda")
 
-foreach ($sidecar in @("llama-helper-x86_64-pc-windows-msvc.exe", "ffmpeg-x86_64-pc-windows-msvc.exe")) {
+$cpuCohereHelper = Build-CohereHelper "CPU" $cpuTarget @()
+$vulkanCohereHelper = Build-CohereHelper "Vulkan" $vulkanTarget @("vulkan")
+$cudaCohereHelper = Build-CohereHelper "CUDA" $cudaTarget @("cuda")
+
+foreach ($sidecar in @("llama-helper-x86_64-pc-windows-msvc.exe", "ffmpeg-x86_64-pc-windows-msvc.exe", "cohere-helper-x86_64-pc-windows-msvc.exe")) {
   $sidecarPath = Join-Path $tauri "binaries\$sidecar"
   if (-not (Test-Path $sidecarPath)) { throw "Required sidecar missing: $sidecarPath" }
 }
@@ -230,6 +253,10 @@ New-Item -ItemType Directory -Force -Path $variants | Out-Null
 Copy-Item $cpuBinary (Join-Path $variants "meetily-cpu.exe") -Force
 Copy-Item $vulkanBinary (Join-Path $variants "meetily-vulkan.exe") -Force
 Copy-Item $cudaBinary (Join-Path $variants "meetily-cuda.exe") -Force
+Copy-Item $cpuCohereHelper (Join-Path $variants "cohere-helper-cpu.exe") -Force
+Copy-Item $vulkanCohereHelper (Join-Path $variants "cohere-helper-vulkan.exe") -Force
+Copy-Item $cudaCohereHelper (Join-Path $variants "cohere-helper-cuda.exe") -Force
+Copy-Item $cpuCohereHelper (Join-Path $tauri "binaries\cohere-helper-x86_64-pc-windows-msvc.exe") -Force
 Copy-Item $vulkanProbeBinary (Join-Path $variants "meetily-vulkan-probe.exe") -Force
 
 & (Join-Path $PSScriptRoot "stage-runtime-deps.ps1") -BuildOutput @(
@@ -243,7 +270,7 @@ foreach ($binary in Get-ChildItem $variants -Filter "*.exe") {
   & $sign -FilePath $binary.FullName
 }
 } else {
-  foreach ($variant in @("meetily-cpu.exe", "meetily-vulkan.exe", "meetily-cuda.exe")) {
+  foreach ($variant in @("meetily-cpu.exe", "meetily-vulkan.exe", "meetily-cuda.exe", "cohere-helper-cpu.exe", "cohere-helper-vulkan.exe", "cohere-helper-cuda.exe")) {
     $variantPath = Join-Path $variants $variant
     if (-not (Test-Path $variantPath)) { throw "Staged variant missing: $variantPath" }
   }

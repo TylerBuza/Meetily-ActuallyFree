@@ -38,7 +38,7 @@ function Add-ProgressFile([string]$RelativePath, [string]$SourcePath) {
   }
 }
 Add-ProgressFile "meetily.exe" $ProgressMainBinary
-foreach ($name in @(".gitkeep", "meetily-cpu.exe", "meetily-cuda.exe", "meetily-vulkan-probe.exe", "meetily-vulkan.exe", "universal.marker")) {
+foreach ($name in @(".gitkeep", "meetily-cpu.exe", "meetily-cuda.exe", "meetily-vulkan-probe.exe", "meetily-vulkan.exe", "cohere-helper-cpu.exe", "cohere-helper-cuda.exe", "cohere-helper-vulkan.exe", "universal.marker")) {
   Add-ProgressFile "installer-variants\$name" (Join-Path $tauri "installer-variants\$name")
 }
 foreach ($name in @("parakeet-rs-LICENSE.txt", "segmentation-3.0-fp16.onnx", "wespeaker-resnet34-LM.onnx", "xvec_transform.npz")) {
@@ -55,6 +55,10 @@ Get-ChildItem (Join-Path $tauri "templates") -Filter "*.json" | Sort-Object Name
 }
 Add-ProgressFile "ffmpeg.exe" (Join-Path $tauri "binaries\ffmpeg-x86_64-pc-windows-msvc.exe")
 Add-ProgressFile "llama-helper.exe" (Join-Path $tauri "binaries\llama-helper-x86_64-pc-windows-msvc.exe")
+Add-ProgressFile "cohere-helper.exe" (Join-Path $tauri "binaries\cohere-helper-x86_64-pc-windows-msvc.exe")
+foreach ($name in @("NOTICE.md", "LICENSE-Apache-2.0.txt", "LICENSE-transcribe-cpp-MIT.txt", "THIRD-PARTY-LICENSES.md")) {
+  Add-ProgressFile "resources\cohere\$name" (Join-Path $tauri "resources\cohere\$name")
+}
 $progressEntries = ($progressFiles | ForEach-Object {
   $escaped = $_.RelativePath.Replace("\", "\\").Replace('"', '\"')
   "  { L`"$escaped`", $($_.Length)ULL },"

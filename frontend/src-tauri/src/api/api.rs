@@ -842,6 +842,9 @@ pub async fn api_save_transcript_config<R: Runtime>(
         "api_save_transcript_config called (native) for provider '{}'",
         &provider
     );
+    if provider == "cohere-local" {
+        return Err("Cohere Transcribe 2 is only available for Post-Call/Retranscription".into());
+    }
     let pool = state.db_manager.pool();
 
     if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model).await {
@@ -884,7 +887,7 @@ pub async fn api_save_post_call_transcript_config(
     provider: String,
     model: String,
 ) -> Result<(), String> {
-    if !matches!(provider.as_str(), "live" | "whisper" | "parakeet") {
+    if !matches!(provider.as_str(), "live" | "whisper" | "parakeet" | "cohere-local") {
         return Err("Invalid post-call transcription provider".to_string());
     }
     if provider != "live" && model.trim().is_empty() {

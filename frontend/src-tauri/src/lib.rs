@@ -40,6 +40,7 @@ pub mod audio;
 mod auto_export;
 pub mod claude_cli;
 pub mod config;
+pub mod cohere_engine;
 pub mod console_utils;
 pub mod crash_report;
 pub mod diagnostics;
@@ -709,6 +710,16 @@ pub fn run() {
             whisper_engine::commands::whisper_download_model,
             whisper_engine::commands::whisper_cancel_download,
             whisper_engine::commands::whisper_delete_corrupted_model,
+            // Local Cohere Transcribe 2 post-call model commands
+            cohere_engine::commands::cohere_get_available_models,
+            cohere_engine::commands::cohere_get_models_directory,
+            cohere_engine::commands::cohere_download_model,
+            cohere_engine::commands::cohere_cancel_download,
+            cohere_engine::commands::cohere_load_model,
+            cohere_engine::commands::cohere_validate_model_ready,
+            cohere_engine::commands::cohere_unload_model,
+            cohere_engine::commands::cohere_is_model_loaded,
+            cohere_engine::commands::cohere_get_current_model,
             // Parakeet engine commands
             parakeet_engine::commands::parakeet_init,
             parakeet_engine::labs::get_parakeet_gpu_enabled,

@@ -13,13 +13,20 @@ import { PostCallHandoffCard } from '@/components/PostCallHandoffCard';
 import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
 import { isVisibleParakeetModel } from '@/lib/parakeet';
 
+const COHERE_LANGUAGES = new Set(['en', 'zh', 'de', 'es', 'ko', 'fr', 'ja', 'pt', 'pl', 'nl', 'ar', 'it', 'vi', 'el']);
+
+function cohereLanguage(language: string | null): string | null {
+  if (!language || language === 'auto' || !COHERE_LANGUAGES.has(language)) return null;
+  return language;
+}
+
 interface ModelChoice {
-  provider: 'whisper' | 'parakeet';
+  provider: 'whisper' | 'parakeet' | 'cohere-local';
   name: string;
 }
 
 interface PostCallTranscriptConfig {
-  provider: 'live' | 'whisper' | 'parakeet';
+  provider: 'live' | 'whisper' | 'parakeet' | 'cohere-local';
   model: string;
 }
 
@@ -27,9 +34,10 @@ async function resolveEnhancementModel(
   configuredProvider?: string,
   configuredModel?: string,
 ): Promise<ModelChoice> {
-  const [whisperModels, parakeetModels] = await Promise.all([
+  const [whisperModels, parakeetModels, cohereModels] = await Promise.all([
     invoke<RawModelInfo[]>('whisper_get_available_models').catch(() => []),
     invoke<RawModelInfo[]>('parakeet_get_available_models').catch(() => []),
+    invoke<RawModelInfo[]>('cohere_get_available_models').then((models) => models ?? []).catch(() => []),
   ]);
   const available: ModelChoice[] = [
     ...parakeetModels
@@ -38,6 +46,9 @@ async function resolveEnhancementModel(
     ...whisperModels
       .filter((model) => model.status === 'Available')
       .map((model) => ({ provider: 'whisper' as const, name: model.name })),
+    ...cohereModels
+      .filter((model) => model.status === 'Available')
+      .map((model) => ({ provider: 'cohere-local' as const, name: model.name })),
   ];
   const normalizedProvider = configuredProvider === 'localWhisper'
     ? 'whisper'
@@ -46,6 +57,9 @@ async function resolveEnhancementModel(
     (model) => model.provider === normalizedProvider && model.name === configuredModel,
   );
   if (configured) return configured;
+  if (normalizedProvider === 'cohere-local') {
+    throw new Error('The selected Cohere model is not installed. Install it before enhancement.');
+  }
   if (normalizedProvider === 'whisper' || normalizedProvider === 'parakeet') {
     const sameProvider = available.find((model) => model.provider === normalizedProvider);
     if (sameProvider) return sameProvider;
@@ -102,7 +116,9 @@ export function PostCallProcessingWorker({
         }
         return {
           meetingFolderPath, model: model?.name ?? null, provider: model?.provider ?? null,
-          language: model?.provider === 'whisper' && selectedLanguage !== 'auto' ? selectedLanguage || null : null,
+          language: model?.provider === 'cohere-local'
+            ? cohereLanguage(selectedLanguage)
+            : model?.provider === 'whisper' && selectedLanguage !== 'auto' ? selectedLanguage || null : null,
           postCall: { engine, numSpeakers: count, speakersOnly },
         };
       });

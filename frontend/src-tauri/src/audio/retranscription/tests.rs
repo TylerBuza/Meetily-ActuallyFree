@@ -1,4 +1,5 @@
 use super::*;
+use crate::audio::batch::BatchTranscript;
 use crate::audio::{common::create_transcript_segments, constants::AUDIO_EXTENSIONS};
 
 #[derive(Debug)]
@@ -16,18 +17,24 @@ impl BatchEngine for ControlledEngine {
         samples: Vec<f32>,
         language: Option<String>,
         vocabulary: Option<&str>,
-    ) -> Result<(String, f32)> {
+        _cancel: Option<crate::audio::common::BatchCancelToken>,
+    ) -> Result<BatchTranscript> {
         assert_eq!(language.as_deref(), Some("en"));
         assert_eq!(vocabulary, Some("Meetily"));
         let segment = (samples[0] * 10.0).round() as u8;
         let (complete, completed) = tokio::sync::oneshot::channel();
         self.0.send(Call::Infer(segment, complete)).unwrap();
         ensure!(completed.await?, "controlled inference error");
-        Ok((format!("segment {segment}"), 1.0))
+        Ok(BatchTranscript {
+            text: format!("segment {segment}"),
+            confidence: Some(1.0),
+            words: Vec::new(),
+        })
     }
 
-    async fn unload(self) {
+    async fn unload(&self) -> Result<()> {
         self.0.send(Call::Unload).unwrap();
+        Ok(())
     }
 }
 

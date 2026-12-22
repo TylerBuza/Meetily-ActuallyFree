@@ -109,11 +109,13 @@
         "resources": [
             "templates/*.json",
             "resources/diarization/*",
+            "resources/cohere/*",
             "runtime-deps/*",
             "installer-variants/*"
         ],
         "externalBin": [
             "binaries/llama-helper",
+            "binaries/cohere-helper",
             "binaries/ffmpeg"
         ],
         "macOS": {

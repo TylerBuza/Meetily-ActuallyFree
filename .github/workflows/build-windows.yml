@@ -647,6 +647,7 @@ jobs:
           Write-Host "Building llama-helper sidecar (CPU-only)..."
 
           cargo build --release -p llama-helper
+          cargo build --release -p cohere-helper
 
           if ($LASTEXITCODE -ne 0) {
             Write-Error "Failed to build llama-helper"
@@ -656,8 +657,9 @@ jobs:
           # Copy binary to binaries directory
           New-Item -ItemType Directory -Force -Path "frontend/src-tauri/binaries" | Out-Null
           Copy-Item "target/release/llama-helper.exe" -Destination "frontend/src-tauri/binaries/llama-helper-x86_64-pc-windows-msvc.exe"
+          Copy-Item "target/release/cohere-helper.exe" -Destination "frontend/src-tauri/binaries/cohere-helper-x86_64-pc-windows-msvc.exe"
 
-          Write-Host "Copied llama-helper to frontend/src-tauri/binaries/"
+          Write-Host "Copied llama-helper and cohere-helper to frontend/src-tauri/binaries/"
           Get-ChildItem "frontend/src-tauri/binaries/"
 
       - name: Build NSIS overall-progress plugin

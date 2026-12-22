@@ -364,6 +364,9 @@ async fn run_import<R: Runtime>(
         title, source_path, language, model, provider
     );
 
+    if provider.as_deref() == Some("cohere-local") {
+        return Err(anyhow!("Cohere Transcribe 2 is only available for Post-Call/Retranscription, not audio import"));
+    }
     // Both local engines use the saved glossary: Whisper as an initial prompt,
     // Parakeet as token-level contextual biasing.
     let use_parakeet = provider.as_deref() == Some("parakeet");
@@ -598,8 +601,10 @@ async fn run_import<R: Runtime>(
         }
 
         // Transcribe
-        let (text, conf) = batch.transcribe(segment.samples, language.clone(), vocabulary.as_deref())
+        let result = batch.transcribe(segment.samples, language.clone(), vocabulary.as_deref())
             .await.map_err(|e| anyhow!("Transcription failed on segment {}: {}", i + 1, e))?;
+        let text = result.text;
+        let conf = result.confidence.unwrap_or(0.0);
 
         let trimmed = text.trim();
         if !trimmed.is_empty() {

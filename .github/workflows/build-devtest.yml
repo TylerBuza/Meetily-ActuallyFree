@@ -355,6 +355,7 @@ jobs:
 
           # Build llama-helper from workspace root
           cargo build --release -p llama-helper $LLAMA_FEATURES
+          cargo build --release -p cohere-helper $LLAMA_FEATURES
 
           # Determine binary extension
           EXT=""
@@ -365,8 +366,9 @@ jobs:
           # Copy binary to binaries directory
           mkdir -p frontend/src-tauri/binaries
           cp target/release/llama-helper${EXT} frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}
+          cp target/release/cohere-helper${EXT} frontend/src-tauri/binaries/cohere-helper-${{ matrix.target }}${EXT}
 
-          echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}"
+          echo "Copied llama-helper and cohere-helper to frontend/src-tauri/binaries/"
           ls -la frontend/src-tauri/binaries/
 
       - name: Build Windows NSIS overall-progress plugin

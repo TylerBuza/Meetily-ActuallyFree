@@ -135,6 +135,14 @@ jobs:
             "frontend/src-tauri/binaries/llama-helper-$TARGET"
           chmod +x "frontend/src-tauri/binaries/llama-helper-$TARGET"
 
+      - name: Build Apple Silicon Cohere helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --package cohere-helper --target "$TARGET" --features metal
+          cp "target/$TARGET/release/cohere-helper" "frontend/src-tauri/binaries/cohere-helper-$TARGET"
+          chmod +x "frontend/src-tauri/binaries/cohere-helper-$TARGET"
+
       - name: Build unsigned DMG
         if: ${{ !inputs.sign-and-notarize }}
         working-directory: frontend

@@ -16,6 +16,7 @@ import { RecordingPreferences } from './RecordingSettings';
 import { patchRecordingPreferences } from '@/lib/recording-preferences';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
+import { CohereModelManager } from './CohereModelManager';
 import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
 import { isVisibleParakeetModel } from '@/lib/parakeet';
 import { useLabs } from '@/hooks/useLabs';
@@ -38,12 +39,12 @@ interface VocabularyConfig {
 }
 
 interface PostCallTranscriptConfig {
-    provider: 'live' | 'whisper' | 'parakeet';
+    provider: 'live' | 'whisper' | 'parakeet' | 'cohere-local';
     model: string;
 }
 
 interface InstalledModel {
-    provider: 'whisper' | 'parakeet';
+    provider: 'whisper' | 'parakeet' | 'cohere-local';
     name: string;
 }
 
@@ -53,7 +54,7 @@ const DEFAULT_POST_CALL_CONFIG: PostCallTranscriptConfig = {
 };
 
 interface ProviderCardProps {
-    name: 'Parakeet' | 'Whisper';
+    name: 'Parakeet' | 'Whisper' | 'Cohere';
     purpose: 'live' | 'post-call';
     selected: boolean;
     busy: boolean;
@@ -171,9 +172,10 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     };
 
     const refreshInstalledModels = useCallback(async () => {
-        const [whisperModels, parakeetModels] = await Promise.all([
+        const [whisperModels, parakeetModels, cohereModels] = await Promise.all([
             invoke<RawModelInfo[]>('whisper_get_available_models').catch(() => []),
             invoke<RawModelInfo[]>('parakeet_get_available_models').catch(() => []),
+            invoke<RawModelInfo[]>('cohere_get_available_models').then((models) => models ?? []).catch(() => []),
         ]);
         setInstalledModels([
             ...parakeetModels
@@ -182,6 +184,9 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             ...whisperModels
                 .filter((model) => model.status === 'Available')
                 .map((model) => ({ provider: 'whisper' as const, name: model.name })),
+            ...cohereModels
+                .filter((model) => model.status === 'Available')
+                .map((model) => ({ provider: 'cohere-local' as const, name: model.name })),
         ]);
     }, []);
 
@@ -323,6 +328,18 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         return saved;
     };
 
+    const handleCohereModelSelect = async (modelName: string) => {
+        if (!modelName) {
+            if (postCallConfig.provider === 'cohere-local') {
+                return savePostCallConfig(DEFAULT_POST_CALL_CONFIG);
+            }
+            return true;
+        }
+        const saved = await savePostCallConfig({ provider: 'cohere-local', model: modelName });
+        void refreshInstalledModels();
+        return saved;
+    };
+
     const saveVocabulary = async () => {
         setIsSavingVocabulary(true);
         setVocabularySaved(false);
@@ -357,6 +374,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         : postCallConfig.model;
     const postCallWhisperModel = installedWhisperModels.find((model) => model.name === effectivePostCallModel)
         || installedWhisperModels[0];
+    const postCallCohereModel = installedModels.find((model) => model.provider === 'cohere-local' && model.name === effectivePostCallModel)
+        || installedModels.find((model) => model.provider === 'cohere-local');
     const openWhisperManager = () => {
         setWhisperManagerOpen(true);
         window.setTimeout(() => postCallSectionRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }), 50);
@@ -486,6 +505,22 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     description="Finish sooner with fewer resources. Uses both global and meeting vocabulary to recognize names and terms."
                 >
                     {!installedParakeetModel && <p className="text-xs text-af-text-3">Install Parakeet above</p>}
+                </ProviderCard>
+
+                <ProviderCard
+                    name="Cohere"
+                    purpose="post-call"
+                    selected={effectivePostCallProvider === 'cohere-local'}
+                    busy={isLoadingPostCall || isSavingPostCall}
+                    onSelect={postCallCohereModel && (() => void handleCohereModelSelect(postCallCohereModel.name))}
+                    badge="Local · Post-call only"
+                    description="Higher-quality local transcription with word timestamps. No live capture, cloud API, or audio upload."
+                >
+                    <CohereModelManager
+                        selectedModel={effectivePostCallProvider === 'cohere-local' ? effectivePostCallModel : undefined}
+                        onModelSelect={(model) => void handleCohereModelSelect(model)}
+                        saving={isSavingPostCall}
+                    />
                 </ProviderCard>
 
                 <div role="status" className="min-h-5 text-xs [overflow-wrap:anywhere]">

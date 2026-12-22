@@ -312,6 +312,31 @@ Var MeetilyCudaNotice
     StrCpy $R5 "$INSTDIR\installer-variants\meetily-cpu.exe"
   ${EndIf}
 
+  ; Keep the helper matched to the selected app backend. If its variant is
+  ; missing, fall back to the CPU app and helper together.
+  ${If} $MeetilyBackend != "bundled"
+    ${If} $MeetilyBackend == "cuda"
+      StrCpy $R7 "$INSTDIR\installer-variants\cohere-helper-cuda.exe"
+    ${ElseIf} $MeetilyBackend == "vulkan"
+      StrCpy $R7 "$INSTDIR\installer-variants\cohere-helper-vulkan.exe"
+    ${Else}
+      StrCpy $R7 "$INSTDIR\installer-variants\cohere-helper-cpu.exe"
+    ${EndIf}
+    ${IfNot} ${FileExists} "$R7"
+      DetailPrint "      Cohere helper missing for selected backend — falling back to CPU."
+      StrCpy $MeetilyBackend "cpu"
+      StrCpy $R5 "$INSTDIR\installer-variants\meetily-cpu.exe"
+      StrCpy $R7 "$INSTDIR\installer-variants\cohere-helper-cpu.exe"
+    ${EndIf}
+    ${IfNot} ${FileExists} "$R7"
+      StrCpy $2 "Windows could not find the matching Cohere helper. Close Meetily and retry setup."
+      DetailPrint "$2"
+      MessageBox MB_ICONSTOP|MB_OK "$2" /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  ${EndIf}
+
   ${If} $MeetilyBackend != "bundled"
     DetailPrint "      Selected transcription backend: $MeetilyBackend"
     ; Both files are in the install tree. A single same-volume replace avoids
@@ -326,6 +351,14 @@ Var MeetilyCudaNotice
       ${Else}
         MessageBox MB_ICONSTOP|MB_OK "$2" /SD IDOK
       ${EndIf}
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+    System::Call 'kernel32::MoveFileExW(w "$R7", w "$INSTDIR\cohere-helper-x86_64-pc-windows-msvc.exe", i 1)i.r0 ?e'
+    Pop $1
+    ${If} $0 == 0
+      StrCpy $2 "Windows could not activate the matching Cohere helper (error $1). Close Meetily and retry setup."
+      DetailPrint "$2"
       SetErrorLevel 1
       Abort
     ${EndIf}
