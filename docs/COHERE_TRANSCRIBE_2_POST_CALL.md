@@ -14,6 +14,8 @@ The helper supports Metal, CUDA, and Vulkan through its feature set. It uses `Ba
 
 The helper keeps stdout reserved for versioned JSON lines. Native diagnostics go to stderr. Requests have a protocol version and request ID, and only one request is outstanding at a time. Load responses include architecture, variant, and actual backend. Transcription responses contain text and transient word rows relative to the input PCM segment. Errors do not include partial transcripts.
 
+On Windows, `HelperClient::start()` passes `CREATE_NO_WINDOW` (`0x08000000`) when spawning the helper so its console-subsystem binary does not create a visible console. This changes process creation only; the JSON protocol and local-only data flow are unchanged.
+
 The parent writes a unique private little-endian f32, 16 kHz mono PCM file, closes it before sending the request, and retains it until the matching response or helper reap. The helper only reads that file. Cancellation kills and waits for the helper before temporary files are removed. A late response cannot be published after cancellation.
 
 ## Model artifacts
@@ -111,4 +113,5 @@ A Rust/frontend change requires the full universal Windows build, not `-PackageO
 - Word timestamps are transient in this lane; durable word rows and word-based speaker re-splitting are separate designs.
 - Cohere does not replace the existing Pyannote/WeSpeaker/Nemotron attribution stage.
 - Real-meeting accuracy, 2B memory use, physical GPU behavior, installed-app offline inference, and Windows CUDA/Vulkan behavior still require qualification.
+- Windows helper console suppression requires validation on a Windows host; it has not been runtime-tested in this macOS worktree.
 - Default local macOS builds are ad-hoc signed. Notarization and publication require separate credentials and approval. A local build is not a GitHub release.

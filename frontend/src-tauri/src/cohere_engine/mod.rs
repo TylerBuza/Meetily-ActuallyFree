@@ -301,13 +301,22 @@ struct HelperClient {
 
 impl HelperClient {
     fn start() -> Result<Self> {
-        let mut child = Command::new(helper_binary_path()?)
+        let mut command = Command::new(helper_binary_path()?);
+        command
             .arg("serve")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("start cohere-helper")?;
+            .stderr(Stdio::inherit());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = command.spawn().context("start cohere-helper")?;
         let stdin = child.stdin.take().context("helper stdin unavailable")?;
         let stdout = child.stdout.take().context("helper stdout unavailable")?;
         let (sender, responses) = std::sync::mpsc::channel();
