@@ -247,6 +247,9 @@ work in Rust. `audio/retranscription.rs` admits and publishes jobs;
 controls individual jobs, and `PostCallProcessingDialog.tsx` refreshes the
 matching meeting. `useDiarizationEngine.ts` refreshes the engine choice for
 speaker dialogs, including native activation events and stale-response guards.
+The post-recording action layout belongs to `PostCallProcessingWorker.tsx` and
+`PostCallHandoffCard.tsx`; the queue note records the synthetic layout and
+handoff checks for keeping the live transcript or queuing Nemotron auto-detect.
 
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
@@ -414,6 +417,14 @@ verifier requires `notes` to be a string. This was caught during v0.2.18 draft
 preparation; the manifest/checksums were regenerated and reverified without
 changing the signed executable payloads.
 
+The local Windows v0.2.27 candidate uses [RELEASE_V0227.md](RELEASE_V0227.md)
+for the GitHub and updater notes. For source scope and focused Windows checks,
+see [desktop database upgrades](../ARCHITECTURE.md#desktop-database-upgrades)
+for #87, [crash reports](../ARCHITECTURE.md#crash-reports) for #88, and the
+[Parakeet download follow-up](OPEN_REPORTS_AND_UPSTREAM_2026_11.md#december-25-follow-up-parakeet-downloads).
+The full candidate gate and signed payload verification are separate from those
+focused tests.
+
 `frontend/src/components/UpdateDialog.tsx` is shared by `UpdateCheckProvider`
 and About. Radix portals the dialog to `body`, where it inherits the theme
 set on `html` by `lib/app-theme.ts`. Keep updater colors and focus overrides
@@ -545,6 +556,8 @@ Frontend paths here are relative to `frontend/src/`.
   `Sidebar/index.tsx` keeps the blue **Meetily · Actually Free** text button
   (About) separate from Collapse. The prior 16px wordmark and installed Windows
   checks were for v0.2.18; the current UI has browser-only qualification.
+  Native [database upgrades](../ARCHITECTURE.md#desktop-database-upgrades)
+  run before the WebView can open the library.
 - **Layout.** `useSidebarSize` in `Sidebar/SidebarProvider.tsx` publishes
   `--af-sidebar-width` without updating meeting-list consumers on every drag.
   `useCompactChrome.ts` reserves room for the record card. `MainContent` defines

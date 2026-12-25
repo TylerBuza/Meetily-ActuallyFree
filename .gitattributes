@@ -1,16 +1,4 @@
 *.sh text eol=lf
-# Historical migrations have platform-specific released checksums. Do not
-# normalize them retroactively; add every new migration here before release.
-frontend/src-tauri/migrations/20260811000000_add_people.sql text eol=lf
-frontend/src-tauri/migrations/20260822000000_add_whisper_vocabulary.sql text eol=lf
-frontend/src-tauri/migrations/20260823000000_add_post_call_transcription.sql text eol=lf
-frontend/src-tauri/migrations/20260830000000_add_title_provenance.sql text eol=lf
-frontend/src-tauri/migrations/20260914000000_add_claude_cli_path.sql text eol=lf
-frontend/src-tauri/migrations/20260914010000_add_summary_max_tokens.sql text eol=lf
-frontend/src-tauri/migrations/20260926010000_add_groups.sql text eol=lf
-frontend/src-tauri/migrations/20260928000000_unified_workspace.sql text eol=lf
-frontend/src-tauri/migrations/20260928010000_reset_placeholder_titles.sql text eol=lf
-frontend/src-tauri/migrations/20261214000000_summary_requests.sql text eol=lf
-frontend/src-tauri/migrations/20261219172900_transcript_capture_source.sql text eol=lf
-frontend/src-tauri/migrations/20261219173000_auto_export.sql text eol=lf
-frontend/src-tauri/migrations/20261219183130_auto_export_publication.sql text eol=lf
+# SQLx hashes the checked-out bytes. Desktop startup accepts the exact old
+# CRLF checksums where those variants were shipped.
+frontend/src-tauri/migrations/*.sql text eol=lf

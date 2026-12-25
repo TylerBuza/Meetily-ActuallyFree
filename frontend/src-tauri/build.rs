@@ -4,6 +4,8 @@ mod ffmpeg;
 mod onnxruntime;
 
 fn main() {
+    check_migration_line_endings();
+
     // GPU Acceleration Detection and Build Guidance
     detect_and_report_gpu_capabilities();
 
@@ -22,6 +24,25 @@ fn main() {
     onnxruntime::ensure_onnxruntime_runtime();
 
     tauri_build::build()
+}
+
+fn check_migration_line_endings() {
+    // A checkout made before the LF attribute was added can still have CRLF
+    // files that look clean in Git. Check the same raw bytes SQLx will hash.
+    println!("cargo:rerun-if-changed=migrations");
+    for entry in std::fs::read_dir("migrations").expect("read SQLite migration directory") {
+        let path = entry.expect("read SQLite migration entry").path();
+        if path.extension().is_some_and(|extension| extension == "sql") {
+            let sql = std::fs::read(&path).unwrap_or_else(|error| {
+                panic!("Could not read SQLite migration {}: {error}", path.display())
+            });
+            assert!(
+                !sql.contains(&b'\r'),
+                "SQLite migration {} must use LF line endings; save it as LF and rebuild",
+                path.display()
+            );
+        }
+    }
 }
 
 /// Detects GPU acceleration capabilities and provides build guidance

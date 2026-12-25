@@ -2,18 +2,17 @@
 
 ## Unreleased
 
-### v0.2.26 candidate
+### v0.2.27 Windows candidate
 
-- Refresh the desktop UI and improve transcript navigation and live scrolling.
-- Add opt-in automatic export, local assistant access through MCP, default summary
-  templates, and a retranscription queue that pauses for live capture.
-- Preserve microphone/system provenance and manual speaker edits through
-  retranscription. Improve Windows recording prompts, interrupted transcript
-  recovery, and the audio import destination.
-- Detect the device language during first-run setup, with a dropdown for
-  English, Japanese, Simplified Chinese, and Auto. Japanese covers setup and
-  recording consent; Simplified Chinese also covers parts of the main app,
-  based on GNyx0’s #79. See [candidate notes](docs/RELEASE_V0226.md).
+- Recover startup on Windows libraries with the known migration checksum mismatch (#87).
+- Add crash-report stages around recording Stop and built-in summary generation.
+  The reported exits (#88) remain unexplained.
+- Restore working Parakeet download sources for v3 and Compact v2.
+- Center and stack the post-recording speaker actions, with room for longer button labels.
+
+See [release notes](docs/RELEASE_V0227.md) for upgrade instructions and credits.
+
+### Other entries
 
 - macOS stability candidate (0.2.22, not yet published): fix idle tap startup,
   keep microphone recording during a system-tap stall, refresh Audio Capture
@@ -28,6 +27,19 @@
 - Apply configured vocabulary hints to Parakeet live/import/post-call transcription (#10).
 - Add opt-in Linux source-build ROCm helper mapping and SDK discovery (#8; AMD hardware validation pending).
 - Distinguish macOS system-tap inactivity/end errors from a closed processing channel (#42 diagnostics).
+
+## v0.2.26 — Windows x64
+
+- Refresh the desktop UI and improve transcript navigation and live scrolling.
+- Add opt-in automatic export, local assistant access through MCP, default summary
+  templates, and a retranscription queue that pauses for live capture.
+- Preserve microphone/system provenance and manual speaker edits through
+  retranscription. Improve Windows recording prompts, interrupted transcript
+  recovery, and the audio import destination.
+- Detect the device language during first-run setup, with a dropdown for
+  English, Japanese, Simplified Chinese, and Auto. Japanese covers setup and
+  recording consent; Simplified Chinese also covers parts of the main app,
+  based on GNyx0’s #79. See [release notes](docs/RELEASE_V0226.md).
 
 ## v0.2.20 — Windows recording reliability and setup improvements
 

@@ -1268,14 +1268,18 @@ pub async fn api_save_transcript<R: Runtime>(
         .and_then(recording_started_at_from_folder);
     let recording_started_at = metadata_recording_start.or(supplied_recording_start);
 
-    // Now, call the repository with the correctly typed data.
-    match TranscriptsRepository::save_transcript(
-        pool,
-        &meeting_title,
-        &transcripts_to_save,
-        folder_path,
-        recording_started_at,
-        initial_notes,
+    // Native audio save is a separate stage; this records the SQLite commit
+    // requested by the WebView after Stop.
+    match crate::diagnostics::track(
+        crate::diagnostics::Stage::RecordingTranscriptCommit,
+        TranscriptsRepository::save_transcript(
+            pool,
+            &meeting_title,
+            &transcripts_to_save,
+            folder_path,
+            recording_started_at,
+            initial_notes,
+        ),
     )
     .await
     {

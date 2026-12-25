@@ -1,19 +1,19 @@
 use sqlx::{
-    migrate::{MigrateDatabase, MigrateError, Migrator},
+    migrate::{Migrate, MigrateDatabase, MigrateError, Migrator},
     Connection, Result, Sqlite, SqliteConnection, SqlitePool, Transaction,
 };
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+mod migration_checksums;
+use migration_checksums::RELEASED_LINE_ENDING_CHECKSUMS;
+
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 const PEOPLE_MIGRATION_VERSION: i64 = 20260811000000;
-const PEOPLE_MIGRATION_LF_CHECKSUM: &str =
-    "3722B8A73598E02E31D989430BF2E756539BA575BC4C4A7D981BEE4FB218E549AB36C93071EAA73C006E14CF6CF58B1B";
-const PEOPLE_MIGRATION_CRLF_CHECKSUM: &str =
-    "75A90F5D84A2D6E6FE0AF8ABC583FEE66A10816AA39916AE2CB73AA728BD5F9FAB199C62CFEDD1F5D1083D795BD09B57";
 // 20260928000000_unified_workspace adds these to `people` with ALTER TABLE.
 // SQLite appends them to the stored definition, in this order.
 const PEOPLE_WORKSPACE_COLUMNS: &str = ", email TEXT, company TEXT, role TEXT, phone TEXT, \
@@ -65,7 +65,7 @@ impl DatabaseManager {
             None => SqliteConnection::connect(tauri_db_path).await?,
         };
         let migrated = async {
-            Self::run_migrations(&mut migration).await?;
+            Self::run_migrations(&mut migration, &MIGRATOR).await?;
             if import.is_some() {
                 crate::auto_export::reset_imported_library(&mut migration).await?;
                 // Only the main file is published. Check the reset made it
@@ -105,37 +105,94 @@ impl DatabaseManager {
         })
     }
 
-    async fn run_migrations(connection: &mut SqliteConnection) -> Result<()> {
-        match MIGRATOR.run_direct(connection).await {
-            Ok(()) => Ok(()),
-            Err(MigrateError::VersionMismatch(PEOPLE_MIGRATION_VERSION)) => {
-                Self::repair_people_migration_checksum(connection).await?;
-                MIGRATOR.run_direct(connection).await.map_err(Into::into)
-            }
-            Err(error) => Err(error.into()),
+    async fn run_migrations(connection: &mut SqliteConnection, migrator: &Migrator) -> Result<()> {
+        // SQLx's SQLite migration lock is a no-op. Acquire the writer before
+        // reading history; SQLx applies pending migrations with nested savepoints.
+        // Keep both history repairs and pending SQL in this rollback boundary.
+        let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        let result = async {
+            let repaired = Self::reconcile_migration_checksums(&mut transaction, migrator).await?;
+            migrator.run_direct(&mut *transaction).await?;
+            Ok::<_, sqlx::Error>(repaired)
         }
+        .await;
+        let repaired = match result {
+            Ok(repaired) => repaired,
+            Err(error) => {
+                transaction.rollback().await?;
+                return Err(error);
+            }
+        };
+        transaction.commit().await?;
+        if !repaired.is_empty() {
+            log::warn!("Repaired known Windows CRLF migration checksums: {repaired:?}");
+        }
+        Ok(())
     }
 
-    async fn repair_people_migration_checksum(connection: &mut SqliteConnection) -> Result<()> {
-        let mut transaction = connection.begin().await?;
-        let stored_checksum = sqlx::query_scalar::<_, String>(
-            "SELECT upper(hex(checksum)) FROM _sqlx_migrations WHERE version = ? AND success = 1",
+    async fn reconcile_migration_checksums(
+        connection: &mut SqliteConnection,
+        migrator: &Migrator,
+    ) -> Result<Vec<i64>> {
+        connection.ensure_migrations_table().await?;
+        let applied = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
+            "SELECT version, success = 1, checksum FROM _sqlx_migrations ORDER BY version",
         )
-        .bind(PEOPLE_MIGRATION_VERSION)
-        .fetch_optional(&mut *transaction)
+        .fetch_all(&mut *connection)
         .await?;
-
-        let Some(stored_checksum) = stored_checksum else {
-            return Err(sqlx::Error::Protocol(
-                "People migration checksum mismatch has no successful migration record".to_string(),
-            ));
-        };
-        if stored_checksum != PEOPLE_MIGRATION_LF_CHECKSUM
-            && stored_checksum != PEOPLE_MIGRATION_CRLF_CHECKSUM
-        {
-            return Err(MigrateError::VersionMismatch(PEOPLE_MIGRATION_VERSION).into());
+        if let Some((version, _, _)) = applied.iter().find(|(_, success, _)| !*success) {
+            return Err(MigrateError::Dirty(*version).into());
         }
 
+        let mut repaired = Vec::new();
+        for (version, _, checksum) in applied {
+            let migration = migrator
+                .iter()
+                .find(|migration| {
+                    migration.version == version && !migration.migration_type.is_down_migration()
+                })
+                .ok_or(MigrateError::VersionMissing(version))?;
+            if migration.checksum.as_ref() == checksum.as_slice() {
+                continue;
+            }
+            let stored = Self::checksum_hex(&checksum);
+            let embedded = Self::checksum_hex(&migration.checksum);
+            // Never bless modified SQL by deriving the alias from whatever is
+            // embedded in this build. Both endpoints must match shipped bytes.
+            if !RELEASED_LINE_ENDING_CHECKSUMS
+                .iter()
+                .any(|&(known, lf, crlf)| known == version && crlf == stored && lf == embedded)
+            {
+                return Err(MigrateError::VersionMismatch(version).into());
+            }
+            if version == PEOPLE_MIGRATION_VERSION {
+                Self::validate_people_schema(connection).await?;
+            }
+            let result = sqlx::query(
+                "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND success = 1 AND checksum = ?",
+            )
+            .bind(migration.checksum.as_ref())
+            .bind(version)
+            .bind(checksum)
+            .execute(&mut *connection)
+            .await?;
+            if result.rows_affected() != 1 {
+                return Err(MigrateError::VersionMismatch(version).into());
+            }
+            repaired.push(version);
+        }
+        Ok(repaired)
+    }
+
+    fn checksum_hex(bytes: &[u8]) -> String {
+        let mut checksum = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(checksum, "{byte:02X}").expect("writing to a String cannot fail");
+        }
+        checksum
+    }
+
+    async fn validate_people_schema(connection: &mut SqliteConnection) -> Result<()> {
         let schema_objects = sqlx::query_as::<_, (String, String, String)>(
             r#"
             SELECT type, name, sql
@@ -149,7 +206,7 @@ impl DatabaseManager {
             ORDER BY type, name
             "#,
         )
-        .fetch_all(&mut *transaction)
+        .fetch_all(connection)
         .await?;
         let expected_schema = [
             (
@@ -208,29 +265,6 @@ impl DatabaseManager {
             ));
         }
 
-        let current_migration = MIGRATOR
-            .iter()
-            .find(|migration| migration.version == PEOPLE_MIGRATION_VERSION)
-            .ok_or_else(|| MigrateError::VersionNotPresent(PEOPLE_MIGRATION_VERSION))?;
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND success = 1 AND upper(hex(checksum)) = ?",
-        )
-        .bind(current_migration.checksum.as_ref())
-        .bind(PEOPLE_MIGRATION_VERSION)
-        .bind(&stored_checksum)
-        .execute(&mut *transaction)
-        .await?;
-        if result.rows_affected() != 1 {
-            return Err(sqlx::Error::Protocol(
-                "Failed to repair the people migration checksum".to_string(),
-            ));
-        }
-        transaction.commit().await?;
-
-        log::warn!(
-            "Repaired migration {} checksum after the known Windows LF/CRLF packaging mismatch",
-            PEOPLE_MIGRATION_VERSION
-        );
         Ok(())
     }
 
@@ -244,7 +278,11 @@ impl DatabaseManager {
         }
         name == "people"
             && expected.strip_suffix(')').is_some_and(|columns| {
-                actual == format!("{columns}{})", Self::normalize_schema_sql(PEOPLE_WORKSPACE_COLUMNS))
+                actual
+                    == format!(
+                        "{columns}{})",
+                        Self::normalize_schema_sql(PEOPLE_WORKSPACE_COLUMNS)
+                    )
             })
     }
 
@@ -428,6 +466,9 @@ impl DatabaseManager {
 }
 
 #[cfg(test)]
+mod migration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -443,7 +484,7 @@ mod tests {
         .await
         .unwrap();
 
-        DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+        DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap(), &MIGRATOR)
             .await
             .unwrap();
 
@@ -475,7 +516,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap(), &MIGRATOR)
             .await
             .unwrap_err();
         assert!(error
@@ -503,7 +544,7 @@ mod tests {
         .await
         .unwrap();
 
-        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap(), &MIGRATOR)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("schema differs"));
@@ -525,7 +566,7 @@ mod tests {
         .await
         .unwrap();
 
-        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap())
+        let error = DatabaseManager::run_migrations(&mut pool.acquire().await.unwrap(), &MIGRATOR)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("schema differs"));

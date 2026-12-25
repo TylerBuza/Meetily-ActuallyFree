@@ -13,6 +13,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, RwLock};
 
 use super::models;
+use crate::diagnostics::{track, Span, Stage};
 
 // ============================================================================
 // Sidecar State Management
@@ -350,8 +351,9 @@ impl SidecarManager {
         // Track active request
         let _guard = RequestGuard::new(self.active_request_count.clone());
 
-        // Write request to stdin
-        {
+        // Distinguish writing stdin from waiting on the separate helper's
+        // stdout; a live reply span does not identify the faulting process.
+        track(Stage::BuiltinHelperWrite, async {
             let mut stdin_lock = self.stdin_writer.lock().await;
             let stdin = stdin_lock
                 .as_mut()
@@ -365,11 +367,16 @@ impl SidecarManager {
                 .write_all(b"\n")
                 .await
                 .context("Failed to write newline")?;
-            stdin.flush().await.context("Failed to flush stdin")?;
-        }
+            stdin.flush().await.context("Failed to flush stdin")
+        })
+        .await?;
 
         // Read response from stdout with timeout
-        match tokio::time::timeout(timeout, self.read_response()).await {
+        let reply_diagnostic = Span::start(Stage::BuiltinHelperReply);
+        let reply = tokio::time::timeout(timeout, self.read_response()).await;
+        let replied = matches!(&reply, Ok(Ok(_)));
+        reply_diagnostic.result(&replied.then_some(()).ok_or(()));
+        match reply {
             Ok(Ok(response)) => {
                 self.update_activity().await;
                 Ok(response)
@@ -663,5 +670,93 @@ impl Drop for SidecarManager {
         // Note: Actual cleanup happens in shutdown() method
         // We can't do async work in Drop, so this is best-effort
         log::debug!("SidecarManager dropped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn wait_for_reply_evidence(root: &std::path::Path, field: &str, outcome: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snapshot) = crate::diagnostics::recover(root, "helper-fixture") {
+                    let snapshot = serde_json::to_value(snapshot).unwrap();
+                    let events = snapshot[field].as_array().unwrap();
+                    if events.iter().any(|event| {
+                        event["stage"] == "builtin_helper_reply" && event["outcome"] == outcome
+                    }) {
+                        assert!(!snapshot.to_string().contains("PRIVATE_FIXTURE_PROMPT"));
+                        assert!(snapshot["events"].as_array().unwrap().iter().any(|event| {
+                            event["stage"] == "builtin_helper_write" && event["outcome"] == "completed"
+                        }));
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("diagnostic worker did not persist the helper reply stage");
+    }
+
+    #[tokio::test]
+    async fn helper_exit_during_reply_is_observed_without_ending_the_parent() {
+        // A model-free subprocess accepts a line and keeps its stdout open
+        // while waiting for another. Only this fixture's child is terminated.
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[void][Console]::ReadLine(); [void][Console]::ReadLine()",
+            ]);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "read -r request; read -r request"]);
+            command
+        };
+        let mut child = command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let manager = SidecarManager {
+            child_process: Default::default(),
+            stdin_writer: Arc::new(Mutex::new(child.stdin.take())),
+            stdout_reader: Arc::new(Mutex::new(child.stdout.take().map(BufReader::new))),
+            last_activity: Arc::new(RwLock::new(Instant::now())),
+            is_healthy: Arc::new(AtomicBool::new(true)),
+            should_shutdown: Default::default(),
+            active_request_count: Default::default(),
+            helper_binary_path: PathBuf::new(),
+            current_model_path: Default::default(),
+            idle_timeout_secs: 0,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        crate::diagnostics::start(root.path(), "helper-fixture");
+        let request = tokio::spawn(async move {
+            manager
+                .send_request(
+                    r#"{"type":"generate","prompt":"PRIVATE_FIXTURE_PROMPT"}"#.into(),
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        wait_for_reply_evidence(root.path(), "active", "started").await;
+        child.kill().await.unwrap();
+        let failure = request.await.unwrap().unwrap_err();
+        assert!(failure.to_string().contains("Sidecar closed stdout"));
+        wait_for_reply_evidence(root.path(), "events", "failed").await;
+        crate::diagnostics::finish();
     }
 }

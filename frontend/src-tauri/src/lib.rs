@@ -215,9 +215,12 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
             // Show recording stopped notification through NotificationManager
             // This respects user's notification preferences
             let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_stopped_notification(
-                &app,
-                &notification_manager_state,
+            if let Err(e) = diagnostics::track(
+                diagnostics::Stage::RecordingStopNotification,
+                notifications::commands::show_recording_stopped_notification(
+                    &app,
+                    &notification_manager_state,
+                ),
             )
             .await
             {

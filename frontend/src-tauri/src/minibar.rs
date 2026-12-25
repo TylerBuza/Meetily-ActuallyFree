@@ -259,7 +259,11 @@ pub fn schedule_close_after_ipc<R: Runtime>(app: AppHandle<R>) {
         {
             return;
         }
-        if let Err(error) = close_minibar_locked(&app) {
+        let diagnostic =
+            crate::diagnostics::Span::start(crate::diagnostics::Stage::RecordingCompactCleanup);
+        let result = close_minibar_locked(&app);
+        diagnostic.result(&result);
+        if let Err(error) = result {
             log::warn!("Failed to clean up compact recording bar: {}", error);
         }
     });

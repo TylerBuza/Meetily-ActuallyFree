@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::models;
 use super::sidecar::SidecarManager;
+use crate::diagnostics::{track, Stage};
 
 // ============================================================================
 // Request/Response Types
@@ -179,7 +180,11 @@ pub async fn generate_with_builtin(
     };
 
     // Ensure sidecar is running with this model
-    manager.ensure_running(model_path.clone()).await?;
+    track(
+        Stage::BuiltinHelperCheck,
+        manager.ensure_running(model_path.clone()),
+    )
+    .await?;
 
     // Check cancellation after sidecar startup
     if let Some(token) = cancellation_token {

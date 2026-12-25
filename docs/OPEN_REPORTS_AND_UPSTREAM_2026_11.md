@@ -72,6 +72,7 @@ released November 14, commit `9e50dc2`. The previous published version was
   Verified the Hugging Face tree metadata for all eight INT8 artifacts against
   the fork's expected byte counts. The v3 fork mirror, cancellation/resume and
   existing model storage are retained. No model binaries downloaded in this check.
+  Both pins later stopped resolving; see the [December follow-up](#december-25-follow-up-parakeet-downloads).
 - **Diagnostics (#755):** compare upstream bounded local log retention with the
   fork’s existing allowlisted crash journal. They are not identical. No blanket
   adoption of general logs into shared crash ZIPs.
@@ -97,3 +98,41 @@ CMake cache recorded `CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE`. No physical
 capture or model inference ran in this pass. This branch needs an Apple Silicon
 build and a physical selected-app capture test before Mac qualification. No
 upstream/fork PR was closed or merged on GitHub as part of this review.
+
+## December 25 follow-up: Parakeet downloads
+
+The two November revisions now return HTTP 404 for all eight files.
+`parakeet_download_model` still takes the exact model ID and delegates to
+`ParakeetEngine` in `frontend/src-tauri/src/parakeet_engine/parakeet_engine.rs`.
+`parakeet-tdt-0.6b-v3-int8` now tries the
+[fork's GitHub release assets](https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/parakeet-tdt-0.6b-v3-onnx)
+first and uses the upstream v3 bucket as a per-file fallback.
+Legacy Compact (`parakeet-tdt-0.6b-v2-int8`) uses only the upstream v2 bucket.
+The bucket bases come from [upstream PR #996](https://github.com/Zackriya-Solutions/meetily/pull/996).
+
+Redirect-following HEAD returned HTTP 200 for all four files at each of the
+three configured sources (12/12). The final lengths match the existing catalog:
+
+| File | v2 bucket (bytes) | v3 fork and bucket (bytes) |
+| --- | ---: | ---: |
+| `encoder-model.int8.onnx` | 652,184,014 | 652,183,999 |
+| `decoder_joint-model.int8.onnx` | 8,998,286 | 18,202,004 |
+| `nemo128.onnx` | 139,764 | 139,764 |
+| `vocab.txt` | 9,384 | 93,939 |
+
+The ONNX bucket Xet hashes match the pinned historical
+[v2 tree](https://huggingface.co/api/models/istupakov/parakeet-tdt-0.6b-v2-onnx/tree/adf8a747f5575a5305f17542fba5c695b2adea18)
+and [v3 tree](https://huggingface.co/api/models/istupakov/parakeet-tdt-0.6b-v3-onnx/tree/96a516af41686ac16739edcdf3f3292d8cab5789).
+The v3 tree also reports LFS SHA-256 digests that match all three GitHub
+release ONNX digests. Bounded GETs of `vocab.txt` matched the respective pinned
+references byte for byte, including across the two v3 hosts. This comparison
+uses publisher metadata for ONNX; it does not re-hash downloaded model bytes.
+
+The offline Windows CPU build passed all 11 targeted native tests, including
+`v2_download_uses_only_the_compact_bucket` and
+`v3_download_prefers_fork_mirror_with_upstream_bucket_fallback`. Exact-size
+validation used synthetic files; the four `parakeet_engine::download_response`
+tests used local HTTP responses for range handling, retry and cancellation. The
+URL change feeds the same per-file transfer loop and completion still requires
+directory validation. The opt-in full download test was excluded; live failover
+and model activation or inference were not exercised.

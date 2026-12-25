@@ -7,6 +7,12 @@ selected speaker engine. **Keep live transcript** skips both. The sidebar
 per-job Pause, Resume, Cancel, and Dismiss. Closing the window leaves work
 running in the tray. Quitting discards unfinished work; saved transcripts remain.
 
+In the post-recording speaker prompt, `PostCallProcessingWorker` puts the
+existing secondary and primary actions in that order in a centered column
+below the full card content. The column shrinks with the card, up to 16rem
+wide; the buttons share its width, are at least 44px high and can wrap long
+labels. `PostCallHandoffCard` reserves header space for the close control.
+
 ## Native ownership
 
 - `audio/retranscription/queue.rs` admits up to 32 pending meetings, deduplicates
@@ -54,6 +60,17 @@ running in the tray. Quitting discards unfinished work; saved transcripts remain
   waits for any publication before closing the database.
 
 ## Verification and integration
+
+The post-recording prompt was checked in a Midnight production export on
+`/meeting-details?id=…&source=recording` with synthetic meeting and queue IPC.
+At 1280×760 and 700×520, both buttons measured 256×44 CSS pixels, with
+64px card gutters and 8px between them. At 320×520 both shrank to 246px
+wide; injected longer labels wrapped without overflow or crowding the close
+control. Keyboard focus stayed on the existing tab order. Keep, Escape and
+close dismissed without queuing; the primary action queued one Nemotron job
+with automatic speaker count. The isolated `post-call-jobs` and
+`hooks/recording-start` groups exercised the existing queue and recording
+handoffs. These checks use no real capture or models.
 
 The focused Rust fixture passed 105 tests. It compiled production queue, ASR iterator, publication,
 shared speaker path, decoder, import, and selected recording/summary helpers

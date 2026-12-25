@@ -288,6 +288,20 @@ active in the last persisted snapshot. Completed/failed outcomes reflect Results
 Native runtime checks, Parakeet/Whisper init/load, STT memory preparation, both
 recording start paths, lifecycle-lock waits, device/model checks, live diarization,
 capture startup/shutdown, final transcription drain and audio save are instrumented.
+For [#88](https://github.com/TylerBuza/Meetily-ActuallyFree/issues/88), the timeline
+also covers the post-Stop SQLite commit in `api_save_transcript`
+(`recording_transcript_commit`), the main-window Stop notification path
+(`recording_stop_notification`, including a disabled notification), and the
+deferred compact recorder close request (`recording_compact_cleanup`). The last
+marker only covers the Tauri request, not completion inside WebView2.
+Built-in generation records `builtin_helper_check` (reuse or launch the child),
+`builtin_helper_write` (write and flush its stdin), and `builtin_helper_reply`
+(await one stdout line). A completed check does not confirm model load. A
+completed reply means a line reached the desktop, before JSON validation and
+summary commit. A failed reply records a read error, EOF or timeout; one still
+active at the last sample can include time spent waiting for inference. Neither
+identifies which process failed or the reason for a desktop exit.
+
 Snapshots are session-keyed and folded into pending.json before a new session starts.
 Only prune old journals after replacing the session marker: an interrupted launch
 can retry recovery from the same marker. A local-only SHA-256 digest of the
@@ -316,8 +330,20 @@ exists while suspended. See [qualification and interpretation](docs/DEVELOPMENT_
 
 Coverage: native tests exercise bounded retention/overflow, slow and unfinished
 operations, session isolation, stale-session ZIP recovery, schema-1 compatibility,
-and rejection of unknown stage strings. Persistence is best effort: abrupt exit
-can lose queued events, disk/thread failures can leave no journal, and frontend-only
+and rejection of unknown stage strings. The #88 fixtures exercise an unfinished
+helper reply and completed post-Stop stages in a stale-session ZIP, discarding
+an unexpected payload field. A model-free subprocess fixture checks that leaving
+the parent waiting on stdout is visible in the journal and terminating only the
+child records a failed reply while the parent receives the ordinary I/O error.
+The focused Windows CPU library run passed 77 tests (one opt-in simulated-clock
+test ignored), including those fixtures, the capture/Stop saver checks, transcript
+commit tests, and recovery of a pending summary with its previous result retained.
+The reported v0.2.26 desktop exits are still unattributed: the first report shows
+completed native recording shutdown and intact SQLite rows; the second's stderr
+ends during helper generation, without a desktop panic, exit code or dump.
+The fixtures do not reproduce either installed-app exit or qualify Vulkan,
+WebView2, capture hardware or model inference. Persistence is best effort: abrupt
+exit can lose queued events, disk/thread failures can leave no journal, and frontend-only
 hangs or uninstrumented work remain outside this timeline. These diagnostics do
 not establish the cause of #67 or fix its reported freeze. The ZIP still
 never includes ordinary logs, recordings, checkpoints, transcript/summary data,
@@ -504,17 +530,6 @@ people(id, display_name, normalized_name, notes, created_at, updated_at)
 person_speakers(person_id, meeting_id, speaker_label)
 ```
 
-Migration files are immutable byte-for-byte after release. SQLx hashes the raw
-SQL, including line endings. Historical migrations through 2025 intentionally
-retain their platform checkout behavior because Windows and macOS releases
-embedded different line endings; never normalize those files retroactively.
-Every new migration must instead receive an explicit LF entry in
-`.gitattributes` before release. Windows `0.2.5` and `0.2.6` accidentally
-embedded LF and CRLF variants of the same people migration. Database startup
-may repair only those two known hashes, and only after verifying the exact
-people table/index definitions; never generalize that exception to arbitrary
-migration mismatches.
-
 Identity is explicit through `person_speakers`; never infer one person from
 `Speaker N`, capture-source placeholders (`mic`, `system`, etc.), `Guest`, `You`,
 or combined overlap labels. Existing custom labels are backfilled and exact
@@ -535,6 +550,40 @@ summaries for those meetings, is capped conservatively at about 24,000
 characters, treats source text as untrusted, and asks for meeting/date/time
 citations. Cloud model selections receive that selected context, which the
 profile UI discloses; local providers keep it on-device.
+
+### Desktop database upgrades
+
+SQLx hashes the raw SQL bytes. Issue [#87](https://github.com/TylerBuza/Meetily-ActuallyFree/issues/87)
+reported that Windows v0.2.26 embedded LF for all ten 2025 migrations while
+some older Windows libraries recorded the CRLF variants. The two full
+SHA-384 checksums for each version match the v0.2.26 source with only the line
+endings varied; stock SQLx stops at `20250916100000` on that history.
+
+Keep released SQL immutable. `.gitattributes` pins every desktop migration to LF,
+and the desktop build rejects CRLF left over in older checkouts or introduced
+by an editor. Refresh those files to LF before rebuilding. New migrations use
+the same rule without individual attribute entries.
+
+Existing databases, fresh setup, and staged legacy imports all pass through
+`DatabaseManager::new` in `frontend/src-tauri/src/database/manager.rs`. It
+validates the applied history inside an immediate SQLite transaction and
+accepts alternate checksums only for the exact, version-specific pairs in
+`manager/migration_checksums.rs`: the ten 2025 migrations and the previously
+supported `20260811000000_add_people`. For the people alias it also checks the
+released table/index definitions, including the later workspace columns.
+It updates only the checksum fields for those known pairs. SQLx then runs
+its normal validation and pending migrations. A dirty history, unrecognized
+version or mismatched checksum aborts startup. A pending migration failure
+rolls back the repairs as well as the pending SQL. The MCP reader remains
+read-only and does not perform this upgrade.
+
+The Windows CPU native run passed all 33 selected tests (11 database manager
+and 22 automatic export/import tests). The manager fixtures use disposable
+SQLite databases and synthetic data. They cover the original SQLx error,
+CRLF/LF/mixed release histories, fresh and repeat startup, staged import
+without changing its source, preservation of meeting data/history, and
+refusal or rollback on unexpected history, schema, or SQL. These fixtures do
+not launch an installed application or exercise a reporter's database.
 
 ### Automatic post-call pipeline
 

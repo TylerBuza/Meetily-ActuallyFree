@@ -573,10 +573,19 @@ mod tests {
         let temp = tempdir().unwrap();
         write_json_atomic(&session_path(temp.path()), &session("stale")).unwrap();
         let journal = serde_json::json!({
-            "events": [{"operationId": 1, "stage": "whisper_load", "outcome": "started", "atMs": 100, "elapsedMs": 0}],
-            "active": [{"operationId": 1, "stage": "whisper_load", "outcome": "slow", "atMs": 100, "elapsedMs": 20000}],
+            "events": [
+                {"operationId": 1, "stage": "recording_transcript_commit", "outcome": "completed", "atMs": 50, "elapsedMs": 25, "payload": "PRIVATE_FIXTURE_TRANSCRIPT"},
+                {"operationId": 2, "stage": "recording_stop_notification", "outcome": "completed", "atMs": 56, "elapsedMs": 8},
+                {"operationId": 3, "stage": "recording_compact_cleanup", "outcome": "completed", "atMs": 70, "elapsedMs": 1},
+                {"operationId": 4, "stage": "builtin_helper_check", "outcome": "completed", "atMs": 90, "elapsedMs": 20},
+                {"operationId": 5, "stage": "builtin_helper_write", "outcome": "completed", "atMs": 99, "elapsedMs": 1},
+                {"operationId": 6, "stage": "builtin_helper_reply", "outcome": "started", "atMs": 100, "elapsedMs": 0}
+            ],
+            "active": [{"operationId": 6, "stage": "builtin_helper_reply", "outcome": "slow", "atMs": 100, "elapsedMs": 20000}],
             "elapsedMs": 20100, "droppedEvents": 0, "evictedEvents": 0
         });
+        let mut expected = journal.clone();
+        expected["events"][0].as_object_mut().unwrap().remove("payload");
         let journal_path = temp
             .path()
             .join(format!("diagnostics-{:x}.json", Sha256::digest(b"stale")));
@@ -588,7 +597,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::to_value(report.diagnostics.as_ref().unwrap()).unwrap(),
-            journal
+            expected
         );
         let destination = temp.path().join("report.zip");
         write_report_zip(&destination, &report).unwrap();
@@ -600,9 +609,10 @@ mod tests {
             .read_to_string(&mut json)
             .unwrap();
         let exported: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(exported["diagnostics"], journal);
+        assert_eq!(exported["diagnostics"], expected);
         assert!(!json.contains("stale"));
         assert!(!json.contains("current"));
+        assert!(!json.contains("PRIVATE_FIXTURE_TRANSCRIPT"));
     }
 
     #[test]

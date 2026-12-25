@@ -23,6 +23,8 @@ interface PostCallTranscriptConfig {
   model: string;
 }
 
+const handoffActionClass = 'h-auto min-h-11 whitespace-normal px-5 py-2.5 [overflow-wrap:anywhere]';
+
 async function resolveEnhancementModel(
   configuredProvider?: string,
   configuredModel?: string,
@@ -186,13 +188,13 @@ export function PostCallProcessingWorker({
           </>
         )}
         {(error || jobs.error) && <p role="alert" className="text-sm text-af-danger">{error || jobs.error}</p>}
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button variant="ghost" onClick={keep}>
+        <div className="mx-auto grid w-full max-w-64 gap-2">
+          <Button variant="ghost" className={handoffActionClass} onClick={keep}>
             {speakersOnly ? 'Keep saved transcript' : 'Keep live transcript'}
           </Button>
           {jobs.error
-            ? <Button onClick={() => void jobs.refresh()}>Retry connection</Button>
-            : <Button disabled={!engine} onClick={() => void start()}>{submitLabel}</Button>}
+            ? <Button className={handoffActionClass} onClick={() => void jobs.refresh()}>Retry connection</Button>
+            : <Button className={handoffActionClass} disabled={!engine} onClick={() => void start()}>{submitLabel}</Button>}
         </div>
       </div>}
     </PostCallHandoffCard>

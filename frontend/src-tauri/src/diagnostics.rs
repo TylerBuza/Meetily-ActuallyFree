@@ -36,6 +36,12 @@ pub enum Stage {
     CaptureStop,
     TranscriptionDrain,
     RecordingSave,
+    RecordingTranscriptCommit,
+    RecordingStopNotification,
+    RecordingCompactCleanup,
+    BuiltinHelperCheck,
+    BuiltinHelperWrite,
+    BuiltinHelperReply,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

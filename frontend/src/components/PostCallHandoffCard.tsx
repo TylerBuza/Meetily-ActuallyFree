@@ -39,7 +39,7 @@ export function PostCallHandoffCard({
           onEscapeKeyDown={(event) => { if (!onDismiss) event.preventDefault(); }}
           onPointerDownOutside={(event) => event.preventDefault()}
         >
-          <div className="flex items-start gap-3">
+          <div className={cn("flex items-start gap-3", onDismiss && "pr-8")}>
             <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-af-accent/[0.12] text-af-accent">
               {busy ? <Spinner size={18} /> : icon ?? <Users size={18} strokeWidth={1.75} />}
             </span>

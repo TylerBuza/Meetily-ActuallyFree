@@ -137,11 +137,12 @@ pub struct ParakeetEngine {
 impl ParakeetEngine {
     fn download_base_urls(model_name: &str) -> Vec<&'static str> {
         if model_name.contains("-v2-") {
-            vec!["https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85"]
+            vec!["https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v2-onnx-bucket/resolve"]
         } else {
+            // Resume may cross hosts, so both sources must serve the same export.
             vec![
-                "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
                 "https://github.com/TylerBuza/Meetily-ActuallyFree/releases/download/parakeet-tdt-0.6b-v3-onnx",
+                "https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v3-onnx-bucket/resolve",
             ]
         }
     }
@@ -588,7 +589,7 @@ impl ParakeetEngine {
         }
     }
 
-    /// Download a Parakeet model from HuggingFace (backward-compatible wrapper)
+    /// Download a Parakeet model from its configured sources (backward-compatible wrapper)
     pub async fn download_model(
         &self,
         model_name: &str,
@@ -681,9 +682,6 @@ impl ParakeetEngine {
             }
         }
 
-        // Both v3 sources contain the same compatible ONNX export. Prefer the
-        // established Hugging Face repository and fail over to this fork's
-        // release assets when one CDN is temporarily unavailable.
         let base_urls = Self::download_base_urls(model_name);
 
         // Determine which files to download based on quantization
@@ -1111,13 +1109,21 @@ mod tests {
     }
 
     #[test]
-    fn v3_download_prefers_hugging_face_with_github_fallback() {
+    fn v3_download_prefers_fork_mirror_with_upstream_bucket_fallback() {
         assert_eq!(
             ParakeetEngine::download_base_urls("parakeet-tdt-0.6b-v3-int8"),
             vec![
-                "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
                 "https://github.com/TylerBuza/Meetily-ActuallyFree/releases/download/parakeet-tdt-0.6b-v3-onnx",
+                "https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v3-onnx-bucket/resolve",
             ]
+        );
+    }
+
+    #[test]
+    fn v2_download_uses_only_the_compact_bucket() {
+        assert_eq!(
+            ParakeetEngine::download_base_urls("parakeet-tdt-0.6b-v2-int8"),
+            vec!["https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v2-onnx-bucket/resolve"]
         );
     }
 
