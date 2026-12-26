@@ -251,6 +251,11 @@ The post-recording action layout belongs to `PostCallProcessingWorker.tsx` and
 `PostCallHandoffCard.tsx`; the queue note records the synthetic layout and
 handoff checks for keeping the live transcript or queuing Nemotron auto-detect.
 
+See [Cohere Transcribe 2 post-call](COHERE_TRANSCRIBE_2_POST_CALL.md) for the
+local-only helper-process architecture, model pins, batch lifecycle, transient
+word timestamps, packaging, and remaining limits. Cohere is not available for
+live capture, import, or cloud transcription.
+
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
 See [Whisper transcription language](WHISPER_LANGUAGE.md) for the shared Whisper

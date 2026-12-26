@@ -40,7 +40,7 @@ interface VocabularyConfig {
 }
 
 interface PostCallTranscriptConfig {
-  provider: 'live' | 'whisper' | 'parakeet';
+  provider: 'live' | 'whisper' | 'parakeet' | 'cohere-local';
   model: string;
 }
 
@@ -71,6 +71,7 @@ export function RetranscribeDialog({
     loadingModels,
     hasWhisperModel,
     hasParakeetModel,
+    hasCohereModel,
     fetchModels,
     resetSelection,
   } = useTranscriptionModels(transcriptModelConfig);
@@ -95,12 +96,20 @@ export function RetranscribeDialog({
     return availableModels.find(m => m.provider === provider && m.name === name);
   }, [selectedModelKey, availableModels]);
   const isParakeetModel = selectedModelDetails?.provider === 'parakeet';
+  const isCohereModel = selectedModelDetails?.provider === 'cohere-local';
+  const cohereLanguages = new Set(['en', 'zh', 'de', 'es', 'ko', 'fr', 'ja', 'pt', 'pl', 'nl', 'ar', 'it', 'vi', 'el']);
+  const languageOptions = isCohereModel
+    ? LANGUAGES.filter((lang) => lang.code === 'auto' || cohereLanguages.has(lang.code))
+    : LANGUAGES;
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
       setSelectedLang('auto');
     }
-  }, [isParakeetModel, selectedLang]);
+    if (isCohereModel && selectedLang !== 'auto' && !cohereLanguages.has(selectedLang)) {
+      setSelectedLang('auto');
+    }
+  }, [isParakeetModel, isCohereModel, selectedLang]);
 
   // Reset state only when dialog transitions from closed to open
   // This prevents re-initialization when config changes while dialog is already open
@@ -151,7 +160,7 @@ export function RetranscribeDialog({
         language: languageToSend,
         model: selectedModelDetails?.name || null,
         provider: selectedModelDetails?.provider || null,
-        vocabularyTerms: vocabularyTerms.trim() || null,
+        vocabularyTerms: isCohereModel ? null : vocabularyTerms.trim() || null,
         vocabularyScope,
       });
       onOpenChange(false);
@@ -228,7 +237,7 @@ export function RetranscribeDialog({
                     <SelectValue placeholder={t('meeting.selectLanguage')} />
                   </SelectTrigger>
                   <SelectContent className="max-h-60">
-                    {LANGUAGES.map((lang) => (
+                    {languageOptions.map((lang) => (
                       <SelectItem key={lang.code} value={lang.code}>
                         {t(lang.labelKey)}
                       </SelectItem>
@@ -320,12 +329,34 @@ export function RetranscribeDialog({
                       </Button>
                     )}
                   </div>
+                  <div className="rounded-md border border-border bg-muted/30 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">Cohere Transcribe 2</span>
+                      <span className={hasCohereModel ? 'text-af-success' : 'text-muted-foreground'}>
+                        {hasCohereModel ? 'Installed' : 'Local only'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-muted-foreground">
+                      Local Post-Call/Retranscription only. No live capture or cloud transcription.
+                    </p>
+                    {!hasCohereModel && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="mt-2 h-7 w-full text-xs"
+                        onClick={openWhisperSettings}
+                      >
+                        Install Cohere
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
           )}
 
-          {!isProcessing && !error && (
+          {!isProcessing && !error && !isCohereModel && (
             <div className="space-y-3 rounded-lg border border-border p-3">
               <div className="flex items-center gap-2">
                 <BookOpen className="h-4 w-4 text-muted-foreground" />

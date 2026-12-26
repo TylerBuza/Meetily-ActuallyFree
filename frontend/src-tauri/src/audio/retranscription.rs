@@ -6,7 +6,7 @@ mod persistence;
 mod queue;
 pub(crate) mod speakers;
 
-use super::batch::{Batch, BatchEngine, Control};
+use super::batch::{Batch, BatchEngine, BatchProvider, BatchModelRef, BatchTranscript, Control};
 use super::capture_source::{CaptureSource, RecordingAudio};
 use super::common::{create_transcript_segment, split_segment_at_silence, write_transcripts_json};
 use super::decoder::decode_checked;
@@ -14,7 +14,7 @@ use super::vad::{get_speech_chunks_checked, SpeechSegment};
 use crate::api::TranscriptSegment;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::state::AppState;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use once_cell::sync::Lazy;
@@ -88,8 +88,7 @@ pub struct RetranscriptionStarted {
 struct Request {
     target: Target,
     language: Option<String>,
-    model: String,
-    parakeet: bool,
+    model_ref: BatchModelRef,
     vocabulary: Option<String>,
     post_call: Option<PostCall>,
 }
@@ -106,11 +105,14 @@ pub async fn start_retranscription_command<R: Runtime>(
     vocabulary_scope: Option<String>,
     post_call: Option<PostCall>,
 ) -> Result<RetranscriptionStarted, String> {
-    let parakeet = match provider.as_deref().unwrap_or("whisper") {
-        "parakeet" => true,
-        "whisper" | "localWhisper" => false,
-        _ => return Err("Unknown transcription provider.".into()),
-    };
+    let provider = provider.as_deref().unwrap_or("whisper");
+    if provider == "cohere-local" {
+        crate::cohere_engine::validate_language(language.as_deref())
+            .map_err(|error| error.to_string())?;
+        if vocabulary_terms.as_deref().is_some_and(|terms| !terms.trim().is_empty()) {
+            return Err("Cohere Transcribe 2 does not support custom vocabulary.".into());
+        }
+    }
     if let Some(pass) = &post_call {
         if !matches!(pass.engine.as_str(), "pyannote" | "nemotron")
             || pass
@@ -132,12 +134,18 @@ pub async fn start_retranscription_command<R: Runtime>(
     let model = match model {
         Some(name) => name,
         None if post_call.as_ref().is_some_and(|pass| pass.speakers_only) => String::new(),
+        None if provider == "cohere-local" => {
+            return Err("A local Cohere model is required for retranscription.".into());
+        }
         None => {
-            super::import::get_configured_model(&app, if parakeet { "parakeet" } else { "whisper" })
+            let configured_provider = if provider == "parakeet" { "parakeet" } else { "whisper" };
+            super::import::get_configured_model(&app, configured_provider)
                 .await
                 .map_err(|e| e.to_string())?
         }
     };
+    let model_ref = BatchModelRef::from_provider(provider, model)
+        .map_err(|error| error.to_string())?;
     // The vocabulary form also saves a user preference. Reject duplicates,
     // deleted meetings and overflow before editing either vocabulary.
     if let Some(terms) = vocabulary_terms.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -147,9 +155,15 @@ pub async fn start_retranscription_command<R: Runtime>(
             _ => return Err("Invalid vocabulary scope".into()),
         };
     }
-    let vocabulary = VocabularyRepository::get_effective(&pool, Some(&meeting_id))
-        .await
-        .map_err(|e| e.to_string())?;
+    let vocabulary = if model_ref.provider == BatchProvider::Cohere {
+        // Cohere has no custom-vocabulary contract. Do not apply or rewrite the
+        // Whisper/Parakeet glossary for this operation.
+        None
+    } else {
+        VocabularyRepository::get_effective(&pool, Some(&meeting_id))
+            .await
+            .map_err(|e| e.to_string())?
+    };
     let job_id = Uuid::new_v4().to_string();
     let kind = match &post_call {
         None => Kind::Manual,
@@ -160,8 +174,7 @@ pub async fn start_retranscription_command<R: Runtime>(
     let request = Request {
         target,
         language,
-        model,
-        parakeet,
+        model_ref,
         vocabulary,
         post_call,
     };
@@ -222,6 +235,24 @@ struct AcceptedTurn {
     start_ms: f64,
     end_ms: f64,
     capture_source: Option<CaptureSource>,
+}
+
+fn validate_transient_words(
+    result: &BatchTranscript,
+    start_timestamp_ms: f64,
+    end_timestamp_ms: f64,
+) -> Result<()> {
+    let segment_start = start_timestamp_ms.round() as i64;
+    let segment_end = end_timestamp_ms.round() as i64;
+    for word in &result.words {
+        let start = segment_start.saturating_add(word.start_ms);
+        let end = segment_start.saturating_add(word.end_ms);
+        ensure!(
+            start >= segment_start && end >= start && end <= segment_end,
+            "Cohere word timestamp falls outside the source segment"
+        );
+    }
+    Ok(())
 }
 
 fn create_source_labeled_segments(
@@ -351,10 +382,14 @@ async fn transcribe(
         if rms < 0.005 && peak < 0.01 {
             continue;
         }
-        let (text, _) = batch
+        let segment_start_ms = segment.start_timestamp_ms;
+        let segment_end_ms = segment.end_timestamp_ms;
+        let result = batch
             .transcribe(segment.samples, language.clone(), vocabulary.as_deref())
             .await
             .with_context(|| format!("Transcription failed on segment {}", i + 1))?;
+        validate_transient_words(&result, segment_start_ms, segment_end_ms)?;
+        let text = result.text;
         let trimmed = text.trim();
         if trimmed.is_empty()
             || (rms < 0.02
@@ -418,7 +453,7 @@ async fn run(id: &str, pool: &SqlitePool, mut request: Request) -> Result<()> {
         }).await??;
         let duration = audio.duration_seconds;
         let recording_start = audio.recording_start;
-        let batch = Batch::new(Control::Job(id.into()), request.parakeet, request.model);
+        let batch = Batch::with_model_ref(Control::Job(id.into()), request.model_ref);
         let segments = transcribe(id, batch, request.language, request.vocabulary, audio).await?;
         publish(
             id,

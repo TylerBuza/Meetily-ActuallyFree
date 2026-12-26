@@ -225,6 +225,11 @@ impl SettingsRepository {
         provider: &str,
         model: &str,
     ) -> std::result::Result<(), sqlx::Error> {
+        if provider == "cohere-local" {
+            return Err(sqlx::Error::Protocol(
+                "Cohere Transcribe 2 is only available for Post-Call/Retranscription".into(),
+            ));
+        }
         sqlx::query(
             r#"
             INSERT INTO transcript_settings (id, provider, model)

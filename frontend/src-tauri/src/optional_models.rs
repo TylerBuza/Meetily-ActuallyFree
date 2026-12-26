@@ -7,12 +7,14 @@ pub const WHISPER_MODEL: &str = "large-v3-turbo-q5_0";
 static WHISPER_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static WHISPER_ACTIVATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static NEMOTRON_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static COHERE_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Held through download activation or uninstall, including across WebView reloads.
 pub fn operation(model: &str) -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
     let lock = match model {
         "whisper" => &WHISPER_OPERATION,
         "nemotron" => &NEMOTRON_OPERATION,
+        "cohere" => &COHERE_OPERATION,
         _ => return Err("Unknown optional model".into()),
     };
     lock.try_lock().map_err(|_| "This model is busy downloading, enabling, or uninstalling".into())
@@ -61,6 +63,10 @@ pub async fn uninstall_optional_model(app: tauri::AppHandle, model: String) -> R
             let _ = app.emit("diarization-engine-changed", "pyannote");
         }
         remove_nemotron_files(&crate::diarization::diarization_user_model_dir()).await?;
+    } else if model == "cohere" {
+        crate::cohere_engine::commands::uninstall_cohere(&app)
+            .await
+            .map_err(|error| error.to_string())?;
     } else {
         crate::whisper_engine::commands::whisper_init().await?;
         let engine = crate::whisper_engine::commands::WHISPER_ENGINE.lock()

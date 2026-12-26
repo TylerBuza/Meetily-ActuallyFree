@@ -556,6 +556,7 @@ jobs:
 
           # Build llama-helper from workspace root
           cargo build --release -p llama-helper $LLAMA_FEATURES
+          cargo build --release -p cohere-helper $LLAMA_FEATURES
 
           # Determine target triple and binary extension
           TARGET="${{ inputs.target }}"
@@ -566,8 +567,9 @@ jobs:
           # Copy binary to binaries directory
           mkdir -p frontend/src-tauri/binaries
           cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-${TARGET}
+          cp target/release/cohere-helper frontend/src-tauri/binaries/cohere-helper-${TARGET}
 
-          echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${TARGET}"
+          echo "Copied llama-helper and cohere-helper to frontend/src-tauri/binaries/"
           ls -la frontend/src-tauri/binaries/
 
       - name: Cache FFmpeg binary
